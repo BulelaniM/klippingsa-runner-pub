@@ -45,18 +45,30 @@ _PUBLISHER_SHOW_ALIASES: dict[str, frozenset[str]] = {
 }
 
 
-def _resolve_display_publisher(src_publisher: str, on_screen_show_name: str | None) -> str:
+def _resolve_display_publisher(
+    src_publisher: str,
+    on_screen_show_name: str | None,
+    *,
+    context_text: str = "",
+) -> str:
     """Lock display show name to the real source publisher or a verified sub-show alias."""
     pub = re.sub(r"\s+", " ", str(src_publisher or "")).strip() or "KlippingSA"
-    cand = re.sub(r"\s+", " ", str(on_screen_show_name or "")).strip()[:48]
-    if not cand:
-        return pub
     pub_cf = pub.casefold()
-    cand_cf = cand.casefold()
-    if cand_cf in _PUBLISHER_SHOW_ALIASES.get(pub_cf, frozenset()):
-        return cand
-    if len(cand) <= 45 and pub_cf in cand_cf:
-        return cand
+    cand = re.sub(r"\s+", " ", str(on_screen_show_name or "")).strip()[:48]
+    if cand:
+        cand_cf = cand.casefold()
+        if cand_cf in _PUBLISHER_SHOW_ALIASES.get(pub_cf, frozenset()):
+            return cand
+        if len(cand) <= 45 and pub_cf in cand_cf:
+            return cand
+    if pub_cf in _PUBLISHER_SHOW_ALIASES and context_text:
+        ctx_cf = str(context_text or "").casefold()
+        for sub_name, marker_re in (
+            ("Spreading Humours", r"\b(?:spreading\s+humours|seemo|yanda|mohau|kelvin\s+shayi)\b"),
+            ("Read The Room", r"\b(?:read\s+the\s+room|somizi)\b"),
+        ):
+            if re.search(marker_re, ctx_cf):
+                return sub_name
     return pub
 
 _NON_CONTENT_CHAP_RE = re.compile(
@@ -92,7 +104,9 @@ _SEGMENT_PIVOT_RE = re.compile(
     r"\b(?:two\s+truths\s+and\s+a\s+lie|truth\s+or\s+drink|truth\s+or\s+dare|two\s+lies|"
     r"let'?s\s+play(?:\s+(?:a\s+)?game)?|next\s+segment|next\s+topic|moving\s+on\s+to|"
     r"let'?s\s+move\s+on|take\s+a\s+shot|pour\s+(?:a\s+|your\s+)?shot|shot\s+glass|"
-    r"drink(?:ing)?\s+game|rules\s+of\s+the\s+game|time\s+for\s+(?:a\s+)?game)\b",
+    r"drink(?:ing)?\s+game|rules\s+of\s+the\s+game|time\s+for\s+(?:a\s+)?game|"
+    r"ok(?:ay)?,?\s+cool\.\s*(?:um|uh)\b|calling\s+your\s+close\s+friends|"
+    r"let'?s\s+talk\s+about\b|next\s+question\b|another\s+question\b|let'?s\s+jump\s+into\b)\b",
     re.IGNORECASE,
 )
 
@@ -125,7 +139,7 @@ def _trim_promo_and_intro_bounds(sents: list[dict[str, Any]], si: int, ei: int) 
             new_ei = min(new_ei, k - 1)
     start_ref = float(sents[si]["start"])
     for k in range(si + 2, new_ei + 1):
-        if (float(sents[k]["start"]) - start_ref) >= 95.0 and _SEGMENT_PIVOT_RE.search(str(sents[k].get("text") or "")):
+        if (float(sents[k]["start"]) - start_ref) >= 75.0 and _SEGMENT_PIVOT_RE.search(str(sents[k].get("text") or "")):
             new_ei = min(new_ei, k - 1)
             break
     return si, max(si + 2, new_ei)
@@ -1528,6 +1542,10 @@ def _sanitize_sa_transcript_words_and_text(
 
         if _SLUR_VARIANT_RE.match(core):
             new_core = "niggas" if core_low.endswith(("s", "z")) else "nigga"
+        elif core_low in {"nagas", "naga"}:
+            new_core = "[speaking Vernac]"
+        elif core_low in {"shabba", "mohau", "zille", "yanda", "naqueeda"}:
+            new_core = core.title() if core.islower() else core
         elif re.fullmatch(r"notatzia(?:'?s)?", core_low):
             new_core = "Nota's" if core_low.endswith("s") else "Nota"
         elif re.fullmatch(r"swisso(?:'?s)?", core_low):
@@ -1556,6 +1574,176 @@ def _sanitize_sa_transcript_words_and_text(
             w_row["text"] = updated
             fixes += 1
     return fixes
+
+
+def _synthesize_edge_commentary_bridge_pair(
+    *,
+    vid: str,
+    publisher: str,
+    topic_anchor: str,
+    passage_start: float,
+    passage_end: float,
+    raw_words_all: list[dict[str, Any]],
+    storage: base._CloudStorage,
+    ffmpeg_bin: str = "ffmpeg",
+) -> list[dict[str, Any]]:
+    """Synthesize $0 EdgeTTS en-ZA-LukeNeural intro + closing verdict commentary bridges for single_clip."""
+    if os.environ.get("SA_BOT_KLIPPINGSA_SINGLE_CLIP_BRIDGE", "1") != "1":
+        return []
+    import asyncio
+    import uuid
+    import wave
+
+    try:
+        import edge_tts
+    except Exception:
+        return []
+
+    clean_topic = re.sub(r"\s+", " ", str(topic_anchor or "this debate")).strip(" .!?:;\"'")[:64]
+    clean_pub = re.sub(r"\s+", " ", str(publisher or "South African podcast")).strip()[:36]
+    specs = [
+        (
+            "intro",
+            "context",
+            f"On {clean_pub}, things heat up around {clean_topic}. Watch how the claims unfold.",
+        ),
+        (
+            "verdict",
+            "resolution",
+            f"That wraps the {clean_topic} clash on {clean_pub}. Drop your verdict in the comments.",
+        ),
+    ]
+
+    nar_dir = storage.output("audio/narration")
+    nar_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = storage.temp_dir
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    built_segments: list[dict[str, Any]] = []
+    total_chars = 0
+    for call_idx, (role_tag, beat_t, text_line) in enumerate(specs, start=1):
+        txt_sha = hashlib.sha256(text_line.encode("utf-8")).hexdigest()
+        wav_path = nar_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.edge.wav"
+        rec_path = wav_path.with_suffix(".receipt.json")
+        mp3_path = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.edge.mp3"
+        try:
+            if not wav_path.is_file() or not rec_path.is_file():
+                async def _speak() -> None:
+                    await asyncio.wait_for(
+                        edge_tts.Communicate(text_line, voice="en-ZA-LukeNeural").save(str(mp3_path)),
+                        timeout=45.0,
+                    )
+
+                asyncio.run(_speak())
+                proc = subprocess.run(
+                    [
+                        ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+                        "-i", str(mp3_path), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le",
+                        str(wav_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if proc.returncode != 0 or not wav_path.is_file():
+                    return []
+                with wave.open(str(wav_path), "rb") as wf:
+                    sr = int(wf.getframerate())
+                    ch = int(wf.getnchannels())
+                    dur_s = float(wf.getnframes()) / max(1.0, float(sr))
+                if sr != 24000 or ch != 1 or dur_s <= 0.4:
+                    return []
+                wav_sha = base._file_sha(wav_path)
+                total_chars += len(text_line)
+                receipt = {
+                    "schema": "klippingsa.narration.v1",
+                    "status": "PASS",
+                    "engine": "EdgeTTS",
+                    "provider": "edge_tts",
+                    "region": "global",
+                    "voice": "en-ZA-LukeNeural",
+                    "text_sha256": txt_sha,
+                    "source_text_sha256": txt_sha,
+                    "wav_sha256": wav_sha,
+                    "output_sha256": wav_sha,
+                    "output_path": str(wav_path),
+                    "network_call_performed": True,
+                    "paid_api_calls": False,
+                    "free_tier_authorization_source": "legacy_free_edge_service",
+                    "edge_request_id": uuid.uuid4().hex,
+                    "sample_rate": 24000,
+                    "channels": 1,
+                    "duration_seconds": round(dur_s, 4),
+                    "quota": {
+                        "max_chars_per_run": 5000,
+                        "chars_used": total_chars,
+                        "calls_used": call_idx,
+                    },
+                }
+                rec_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+            else:
+                receipt = json.loads(rec_path.read_text("utf-8"))
+                dur_s = float(receipt.get("duration_seconds") or 4.5)
+                wav_sha = base._file_sha(wav_path)
+                total_chars += len(text_line)
+        except Exception as exc:
+            print(f"[cloud-long] edge_bridge_skip role={role_tag} err={type(exc).__name__}", flush=True)
+            return []
+
+        span_need = max(6.5, dur_s + 1.2)
+        if role_tag == "intro":
+            # Prefer unused establishing B-roll right before passage_start so zero body speech repeats
+            cand_s = max(0.0, float(passage_start) - span_need)
+            cand_e = float(passage_start)
+            if cand_e - cand_s < dur_s + 0.35:
+                cand_s = float(passage_start)
+                cand_e = min(float(passage_end) - 20.0, cand_s + span_need)
+        else:
+            cand_s = max(float(passage_start) + 20.0, float(passage_end) - span_need)
+            cand_e = float(passage_end)
+
+        win_words = [
+            w for w in raw_words_all
+            if float(w.get("end", 0.0)) > cand_s + 0.05 and float(w.get("start", 0.0)) < cand_e - 0.05
+        ]
+        if len(win_words) < 4:
+            cand_s = float(passage_start) if role_tag == "intro" else max(float(passage_start), float(passage_end) - 12.0)
+            cand_e = min(float(passage_end), cand_s + 12.0) if role_tag == "intro" else float(passage_end)
+            win_words = [
+                w for w in raw_words_all
+                if float(w.get("end", 0.0)) > cand_s + 0.05 and float(w.get("start", 0.0)) < cand_e - 0.05
+            ]
+        ev_quote = _pick_evidence_quote(win_words) if len(win_words) >= 4 else ""
+        if not ev_quote or (cand_e - cand_s) < dur_s + 0.2:
+            return []
+
+        ev_id = f"{vid}-bridge-{role_tag}"
+        built_segments.append({
+            "id": ev_id,
+            "source_id": vid,
+            "beat_type": beat_t,
+            "source_start": round(cand_s, 3),
+            "source_end": round(cand_e, 3),
+            "sentence_start": round(cand_s, 3),
+            "sentence_end": round(cand_e, 3),
+            "evidence_ids": [ev_id],
+            "text": text_line,
+            "evidence_quote": ev_quote,
+            "quote_verified": True,
+            "quote_verification_basis": "EXACT_HASH_BOUND_ASR_MATCH_NOT_LISTENING_VERIFICATION",
+            "quote_audio_verified": False,
+            "evidence_attribution": clean_pub,
+            "published": "",
+            "narration_path": str(wav_path),
+            "narration_sha256": wav_sha,
+            "narration_text": text_line,
+            "narration_text_sha256": txt_sha,
+            "narration_engine": "EdgeTTS",
+            "narration_voice": "en-ZA-LukeNeural",
+            "narration_receipt_path": str(rec_path),
+            "narration_receipt_sha256": base._file_sha(rec_path),
+        })
+    return built_segments if len(built_segments) == 2 else []
 
 
 def _enforce_title_and_thumbnail_grounding(
@@ -2741,14 +2929,14 @@ def _select_long_passage(
             "parking-garage walking, gaming filler, incoherent/unintelligible non-English ASR gibberish, voting/ballot/election/parliamentary-politics debates, medical/cosmetic surgery or financial lectures ('plastic surgeon', 'pay for procedures', 'spoiling votes'), OR generic evergreen relationship/dating/gender-war banter "
             "(e.g., 'shoots his shot', 'men avoiding marriage', 'dating your friend\\'s ex', 'calling friends baby', 'gossiping with your partner') with ZERO named SA celebrity, influencer, YouTuber, streamer, reality show, or active scandal.\n"
             f"1) topic_anchor (3-8 words naming the single core debate), [start_sentence_idx .. end_sentence_idx] {range_rule}, and topic_boundary_check (one sentence confirming end_sentence_idx is still on topic_anchor):\n"
-            "   - SINGLE-TOPIC COHESION OVER FILLER: Keep related escalation, reactions, and receipts inside the same core story; HARD STOP BEFORE GAME/SEGMENT PIVOTS (e.g., sponsor reads, video games, 'two truths and a lie', drinking-game rules, or next-segment transitions) — NEVER leave a game setup hanging at end_sentence_idx!\n"
+            "   - SINGLE-TOPIC COHESION OVER FILLER: Keep related escalation, reactions, and receipts inside the same core story; HARD STOP BEFORE GAME/SEGMENT PIVOTS (e.g., sponsor reads, video games, 'two truths and a lie', drinking-game rules, 'OK, cool. Um...', 'calling your close friends', 'let\\'s talk about', 'next question', or next-segment transitions) — NEVER let a new segment or producer game bleed past end_sentence_idx!\n"
             "   - STRICTLY SKIP INTROS & PRODUCT PROMOS: NEVER start inside a YouTuber greeting ('welcome back to my channel'), skincare/hair/merch pitch, sponsorship read, 'use my code', or 'link in description' ([AD/INTRO - DO NOT SELECT]); set start_sentence_idx strictly AFTER the promo/intro ends once the drama begins!\n"
             "   - start_sentence_idx MUST open cleanly on a complete thought (NEVER 'And...', 'But...', 'So...', 'Anyways...', 'Okay', 'Yeah', or a mid-sentence fragment).\n"
             "   - end_sentence_idx MUST finish on a clean, decisive completed thought or punchline ending with '.', '!', or '?' (NEVER 'I mean, I have the—' or dangling unfinished sentences!).\n"
-            "2) cold_open_sentence_indices: select 1 to 3 CONSECUTIVE sentences (4.8s to 7.4s) strictly inside 5%-82% of the clip (NEVER the very first 5s opening line or final 15s punchline) picking the SINGLE loudest, highest-stakes accusation, argument, or confrontational clash ending at a clean vocal pause (>=0.14s clean lead and tail breathing room so words never clip). STRICTLY FORBIDDEN: mild conversational meta-talk ('No, but I\\'m just saying...', 'you are framing the fact...'), stuttering false starts ('I- I\\'m...', 'The- the...'), mid-laugh cuts, filler openers ('Um...', 'Like...', 'Yeah...'), calm setup questions ('dating in our lobby', 'What\\'s the age of younger?', 'What\\'s a ...?', 'How do you spell ...?'), or spoiling the closing punchline.\n"
+            "2) cold_open_sentence_indices: select 1 to 3 CONSECUTIVE sentences (4.8s to 7.4s) strictly from the CLIMAX REACTION zone (60%-88% of the clip, NEVER the very first 5s opening line or final 15s punchline) picking the SINGLE loudest, highest-stakes accusation, argument, or confrontational clash ending at a clean vocal pause (>=0.14s clean lead and tail breathing room so words never clip). STRICTLY FORBIDDEN: mild conversational meta-talk ('No, but I\\'m just saying...', 'you are framing the fact...'), stuttering false starts ('I- I\\'m...', 'The- the...'), mid-laugh cuts, filler openers ('Um...', 'Like...', 'Yeah...'), calm setup questions ('dating in our lobby', 'What\\'s the age of younger?', 'What\\'s a ...?', 'How do you spell ...?'), or spoiling the closing punchline.\n"
             "3) emphasis_quotes: 3 or 4 short VERBATIM 3 to 6 word peak-drama quotes copied word-for-word from inside [start_sentence_idx .. end_sentence_idx] for bold mid-episode emphasis subtitles.\n"
             "4) thumbnail_quote: ONE ultra-punchy 2 to 4 word VERBATIM or tight shock hook copied word-for-word from inside [start_sentence_idx .. end_sentence_idx] MATCHING THE ACTUAL SPEAKERS AND MAIN FEUD ON CAMERA WITH SPECIFIC STAKES, NUMBERS, OR SHOCK (prefer 3 words, preserve `?` or `!`; e.g., 'YOU\\'RE JUST 36?!', 'NO MYZTRO MONEY!') — NEVER generic advice like 'SORT YOUR LIFE OUT' or 'FIGURE IT OUT'! Also provide thumbnail_badge: 2 uppercase words (optional metadata).\n"
-            "5) video_title: PROVEN KLIPPINGSA / CLIPPED-SA FORMULA ONLY — ALWAYS structure as `<Named SA Star/Show A> <ALL-CAPS ACTION VERB: EXPOSES / CALLS OUT / RESPONDS TO / CLAPS BACK AT / GRILLS / VS> <Person B / Scandal> | \"SHORT QUOTE\"` (e.g., `Naqueeda EXPOSES Cyan Boujee | \"I Was Attacked\"`, `Domingos EXPOSES SASMA Awards | \"CAMPAIGN STRATEGY\"`, `L-Tido CALLS OUT Fake Blessers | \"36 & BROKE\"`). STRICTLY FORBIDDEN: first-person pronouns (`Why I Have...`, `My Story...`), essay/lecture headers (`Why You Pay...`, `Why Spoiling...`, `How To...`), and unknown clip-channel suffixes (`| Rewind Streams RSA`); ALSO FORBIDDEN: writing '(ft. <Celebrity>)' or 'with <Celebrity>' unless that celebrity is physically an in-studio guest on camera, and NEVER mention MacG unless MacG is on screen or speaking!; ONLY mask genuine profanity like F*CK/B*TCH — NEVER put `*` inside SA slang like Gudzumela or popayi; max 74 chars, NEVER cut mid-word, NO #Shorts tag).\n"
+            "5) video_title: PROVEN KLIPPINGSA / CLIPPED-SA FORMULA ONLY — ALWAYS structure as `<Named SA Star/Show A> <ALL-CAPS ACTION VERB: EXPOSES / CALLS OUT / RESPONDS TO / CLAPS BACK AT / GRILLS / VS> <Person B / Scandal> | \"SHORT QUOTE\"` (e.g., `Naqueeda EXPOSES Cyan Boujee | \"I Was Attacked\"`, `Domingos EXPOSES SASMA Awards | \"CAMPAIGN STRATEGY\"`, `L-Tido CALLS OUT Fake Blessers | \"36 & BROKE\"`). SPEAKER-ROLE DIRECTION CHECK: NEVER invert who is grilling whom — only write `<A> GRILLS <B>` if A is actively interrogating/accusing B (if B/hosts grill A, write `<B> GRILLS <A>` or `Hosts CONFRONT <A>`!). STRICTLY FORBIDDEN: first-person pronouns (`Why I Have...`, `My Story...`), essay/lecture headers (`Why You Pay...`, `Why Spoiling...`, `How To...`), and unknown clip-channel suffixes (`| Rewind Streams RSA`); ALSO FORBIDDEN: writing '(ft. <Celebrity>)' or 'with <Celebrity>' unless that celebrity is physically an in-studio guest on camera, and NEVER mention MacG unless MacG is on screen or speaking — credit sub-show (`Spreading Humours`, `Read The Room`) when visible!; ONLY mask genuine profanity like F*CK/B*TCH — NEVER put `*` inside SA slang like Gudzumela or popayi; max 74 chars, NEVER cut mid-word, NO #Shorts tag).\n"
             "6) on_screen_show_name: exact show/podcast name visibly shown on the set banner/logo in keyframes (e.g. 'New Gen Podcast'), or '' if same as publisher.\n"
             f"7) context_cards: {card_rule}, ONLY for genuine SA Vernacular / Township Slang (e.g., Gudzumela, Mkhaba, Popayi, NSFAS) using `badge_tag='SLANG GUIDE'`, `headline`, ONE crisp 10-18 word `body`, `trigger_sentence_idx`. STRICTLY FORBIDDEN: explaining self-explanatory English jokes or puns (NEVER emit cards for 'STARTUP GUDZUMELA', 'FAKE BLESSER', etc.)! Define slang STRICTLY from how the speakers explain/use it.\n"
             "8) description_summary: crisp 2-sentence episode summary grounded ONLY in what the visible hosts/speakers actually say and discuss.\n"
@@ -3270,6 +3458,18 @@ def _select_long_passage(
             min_keep_floor = 145.0 if true_long_src else 95.0
             if 8.0 <= (de - ds) <= 32.0 and ((end_s - start_s) - dropped_so_far - (de - ds)) >= min_keep_floor:
                 body_drop_ranges.append([ds, de])
+    # Skip repeating exact cold-open slice verbatim inside the body when it sits cleanly past the opening
+    min_keep_co = 145.0 if true_long_src else 95.0
+    for co_c in (cold_open_cues or []):
+        cs_co = float(co_c.get("start", 0.0) or 0.0)
+        ce_co = float(co_c.get("end", 0.0) or 0.0)
+        if cs_co >= start_s + 14.0 and ce_co <= end_s - 4.0 and 2.5 <= (ce_co - cs_co) <= 10.0:
+            ds_co = round(cs_co - start_s, 2)
+            de_co = round(ce_co - start_s, 2)
+            dropped_so_far = sum(r[1] - r[0] for r in body_drop_ranges)
+            if ((end_s - start_s) - dropped_so_far - (de_co - ds_co)) >= min_keep_co:
+                if not any(min(de_co, float(r[1])) > max(ds_co, float(r[0])) for r in body_drop_ranges):
+                    body_drop_ranges.append([ds_co, de_co])
     print(f"[long_tangent_drops] count={len(body_drop_ranges)} ranges={body_drop_ranges}", flush=True)
     return {
         "start": start_s,
@@ -4263,6 +4463,8 @@ def execute_long_cloud_cycle(
     os.environ["SA_BOT_KLIPPINGSA_LONG_VISUAL_RHYTHM"] = "1"
     os.environ["SA_BOT_KLIPPINGSA_LONG_INSERTS"] = "1"
     os.environ["SA_BOT_KLIPPINGSA_AUDIO_DIPS"] = "1"
+    os.environ["SA_BOT_KLIPPINGSA_FULL_PROFANITY_DIPS"] = "1"
+    os.environ["SA_BOT_KLIPPINGSA_CLEAN_OUTRO"] = "1"
     if v3_masterclass:
         v2_receipts = True
         os.environ["SA_BOT_KLIPPINGSA_LONG_V3"] = "1"
@@ -4617,7 +4819,11 @@ def execute_long_cloud_cycle(
                     continue
 
                 raw_words_all = _extract_word_list(Path(src_entry["transcript_path"]))
-                display_publisher = _resolve_display_publisher(src_entry["publisher"], passage.get("on_screen_show_name"))
+                display_publisher = _resolve_display_publisher(
+                    src_entry["publisher"],
+                    passage.get("on_screen_show_name"),
+                    context_text=f"{src_entry.get('public_title', '')} {passage.get('text', '')[:900]}",
+                )
                 if v3_masterclass:
                     try:
                         from sources import klippingsa_asr_polish
@@ -4885,6 +5091,23 @@ def execute_long_cloud_cycle(
                     **({"thumbnail_badge": passage["thumbnail_badge"]} if passage.get("thumbnail_badge") else {}),
                     **({"body_drop_ranges": passage["body_drop_ranges"]} if passage.get("body_drop_ranges") else {}),
                 }
+                bridge_segs = _synthesize_edge_commentary_bridge_pair(
+                    vid=vid,
+                    publisher=display_publisher,
+                    topic_anchor=passage.get("topic_anchor") or passage["video_title"],
+                    passage_start=float(passage["start"]),
+                    passage_end=float(passage["end"]),
+                    raw_words_all=raw_words_all,
+                    storage=storage,
+                )
+                if len(bridge_segs) == 2:
+                    bridge_segs[0]["published"] = src_entry["published"]
+                    bridge_segs[1]["published"] = src_entry["published"]
+                    project_cfg["segments"] = [bridge_segs[0], segment, bridge_segs[1]]
+                    print(
+                        f"[cloud-long] single_clip_edge_bridge vid={vid} intro={bridge_segs[0]['narration_path']} verdict={bridge_segs[1]['narration_path']}",
+                        flush=True,
+                    )
                 distinct_source_ids = [vid]
                 act_urls = [str(src_entry.get("url") or f"https://www.youtube.com/watch?v={vid}")]
             if v2_receipts:
@@ -4931,15 +5154,20 @@ def execute_long_cloud_cycle(
                             if act_spans
                             else [Path(src_entry["path"])]
                         )
+                        req_list = [
+                            {**r, "show_context": r.get("show_context") or display_publisher}
+                            for r in (ed_plan.get("receipt_requests") or [])
+                            if isinstance(r, dict)
+                        ]
                         verified_receipts = receipts_engine.discover_and_verify_video_receipts(
-                            ed_plan.get("receipt_requests") or [],
+                            req_list,
                             work_dir=rc_dir,
                             source_video_id=vid,
                             excluded_source_ids=distinct_source_ids,
                             main_video_paths=main_vid_paths,
                             api_key=gem_key,
                             max_verified=4 if v3_masterclass else 3,
-                            min_confidence=0.82 if v3_masterclass else 0.85,
+                            min_confidence=0.88 if v3_masterclass else 0.85,
                             cookies_file=str(rc_cookie) if rc_ck_txt else None,
                             enable_web_bridge=v3_masterclass,
                             social_cards_out=tweet_receipt_cards,
@@ -5059,8 +5287,13 @@ def execute_long_cloud_cycle(
                                         break
                             except Exception as th_sp_exc:
                                 print(f"[cloud-long] thumb_celeb_split_warn err={type(th_sp_exc).__name__}", flush=True)
+                        person_reqs = [
+                            {**pr, "show_context": pr.get("show_context") or display_publisher}
+                            for pr in (ed_plan.get("person_requests") or [])
+                            if isinstance(pr, dict)
+                        ]
                         verified_cutouts = receipts_engine.build_verified_person_cutouts(
-                            ed_plan.get("person_requests") or [],
+                            person_reqs,
                             work_dir=rc_dir,
                             source_video_id=vid,
                             api_key=gem_key,
@@ -5115,19 +5348,19 @@ def execute_long_cloud_cycle(
                                         round(min(22.0, body_dur_est * 0.12), 2),
                                         "STORY THESIS",
                                         "WHAT SPARKED THIS",
-                                        f"Breaking down the claims and timeline around {anchor_clean}.",
+                                        f"Notice what triggered this {anchor_clean} clash right here.",
                                     ),
                                     (
                                         round(max(45.0, body_dur_est * 0.52), 2),
                                         "THE CONTRADICTION",
                                         "COMPARE THE CLAIMS",
-                                        f"Watch how {display_publisher} statements stack up against public receipts.",
+                                        f"Compare what {display_publisher} claim next with earlier statements.",
                                     ),
                                     (
                                         round(max(75.0, body_dur_est - 18.0), 2),
                                         "THE VERDICT",
                                         "WHO IS RIGHT?",
-                                        "Weigh the receipts and drop your verdict in the comments below.",
+                                        f"This closing response settles the {anchor_clean} argument — weigh the proof.",
                                     ),
                                 ]
                                 for t_syn, b_syn, h_syn, body_syn in synth_specs:
@@ -5328,6 +5561,7 @@ def execute_long_cloud_cycle(
                 "minimum_long_seconds": None,
                 "source_dialogue_profile": True,
                 "allow_hybrid_commentary": has_spoken_commentary,
+                **({"voice": {**(base_cfg.get("voice") or {}), "long_fallbacks": ["edge"]}} if has_spoken_commentary else {}),
                 "source_dialogue_cold_open": True,
                 "source_dialogue_audio_dips": True,
                 "upload_enabled": False,

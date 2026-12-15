@@ -459,8 +459,11 @@ def brand_intermediate(output, *, width, height, fps, outro, ffmpeg, montage=Fal
     from PIL import Image, ImageDraw
 
     is_v3_brand = os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1"
+    clean_outro = os.environ.get("SA_BOT_KLIPPINGSA_CLEAN_OUTRO") == "1"
     if outro:
-        if is_v3_brand and body_duration_s is not None:
+        if clean_outro:
+            seconds = 2.0
+        elif is_v3_brand and body_duration_s is not None:
             bd = float(body_duration_s)
             if bd < 180.0:
                 seconds = OUTRO_V3_SHORT_SECONDS
@@ -481,7 +484,7 @@ def brand_intermediate(output, *, width, height, fps, outro, ffmpeg, montage=Fal
     wordmark_png = brand_dir / "klippingsa_wordmark.png"
     music_bed = brand_dir / "klippingsa_music_bed.m4a"
 
-    if outro and outro_clip.is_file():
+    if outro and outro_clip.is_file() and not clean_outro:
         pad_s = float(seconds) + 1.0
         v_fade_d = 0.85 if float(seconds) >= 8 else 1.05
         a_fade_d = 1.00 if float(seconds) >= 8 else 1.15

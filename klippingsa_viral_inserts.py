@@ -545,7 +545,14 @@ def plan_insert_cues(
     timeline = _word_timeline(cut_words, source_start)
     if not timeline or duration < 6.0:
         return []
-    keys = klippingsa_gemini_pool.get_api_keys(str(api_key or "").strip())
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and not str(api_key or "").strip()
+        and os.environ.get("KLIPPINGSA_VIRAL_INSERTS_ALLOW_ENV_IN_TEST") != "1"
+    ):
+        keys = []
+    else:
+        keys = klippingsa_gemini_pool.get_api_keys(str(api_key or "").strip())
     if keys:
         transcript_lines = " ".join(f"[{t:.2f}]{w}" for t, w in timeline)
         format_label = "16:9 KlippingSA South African creator/streamer/celeb/podcast drama video" if is_long else "viral South African creator, streamer, celebrity, or podcast YouTube Short"
@@ -1382,22 +1389,47 @@ def prepare_viral_inserts(
             "kind": "whoosh",
         })
 
+    no_short_obj = (not is_long) and os.environ.get("SA_BOT_KLIPPINGSA_NO_SHORT_OBJECT_STICKERS") == "1"
+    seg_src_path = Path(str(seg.get("source_path") or "")) if (not is_long and seg.get("source_path")) else None
+    if seg_src_path is not None and not seg_src_path.is_file():
+        seg_src_path = None
     for cue in cues[:max_ins]:
-        card_path = render_insert_card_png(cue, cache_dir, api_key=api_key)
         kind = cue["card_kind"]
+        if no_short_obj and kind == "object":
+            continue
+        card_path = render_insert_card_png(cue, cache_dir, api_key=api_key)
         with Image.open(card_path) as im:
-            card_w, _ = im.size
+            card_w, card_h = im.size
+        tl_start = round(cue["start"] + body_offset, 3)
+        tl_end = round(cue["end"] + body_offset, 3)
         if is_long:
             x = max(24, int(width) - card_w - 44)
             y = max(56, int(height * 0.085))
         elif kind == "notification":
             x = max(16, (int(width) - card_w) // 2)
-            y = max(195, int(height * 0.115))
+            y = max(165, int(height * 0.095))
+            if seg_src_path is not None:
+                try:
+                    from klippingsa_web_receipts import pick_face_safe_card_slot
+                    slot = pick_face_safe_card_slot(
+                        seg_src_path,
+                        src_start + float(cue["start"]),
+                        max(1.8, tl_end - tl_start),
+                        card_w,
+                        card_h,
+                        canvas_w=int(width),
+                        canvas_h=int(height),
+                        allow_center=False,
+                        fallback_min_overlap=False,
+                    )
+                    if slot is None:
+                        continue
+                    x, y = int(slot["x"]), max(165, min(int(height * 0.24), int(slot["y"])))
+                except Exception:
+                    pass
         else:
             x = max(24, int(width) - card_w - 36)
             y = max(215, int(height * 0.125))
-        tl_start = round(cue["start"] + body_offset, 3)
-        tl_end = round(cue["end"] + body_offset, 3)
         inserts.append({
             "path": str(card_path),
             "sha256": _sha256_file(card_path),
@@ -1417,6 +1449,32 @@ def prepare_viral_inserts(
                 "time": tl_start,
                 "volume": 0.24 if is_long else _SFX_VOLUMES.get(sfx_kind, 0.22),
                 "kind": sfx_kind,
+            })
+
+    if not is_long and no_short_obj and not inserts and duration >= 8.0:
+        safe_head = _clean_text(project.get("clip_headline") or project.get("short_editorial_thesis") or "Mzansi Reaction", 42)
+        safe_sub = _clean_text(project.get("source_context_label") or "Studio Claim Breakdown", 52)
+        fb_cue = {
+            "card_kind": "notification",
+            "title": safe_head,
+            "subtitle": safe_sub,
+            "visual_prompt": "",
+        }
+        fb_path = render_insert_card_png(fb_cue, cache_dir, api_key="")
+        with Image.open(fb_path) as fim:
+            fw, _ = fim.size
+        fb_start = round(min(max(4.5, duration * 0.22), max(4.5, duration - 4.0)), 3)
+        fb_end = round(min(duration - 0.6, fb_start + 2.6), 3)
+        if fb_end > fb_start + 1.2:
+            inserts.append({
+                "path": str(fb_path),
+                "sha256": _sha256_file(fb_path),
+                "start": fb_start,
+                "end": fb_end,
+                "x": max(16, (int(width) - fw) // 2),
+                "y": max(168, int(height * 0.095)),
+                "title": safe_head,
+                "card_kind": "notification",
             })
 
     print(f"[viral_inserts] is_long={is_long} cues={len(cues)} inserts={len(inserts)} sfx={len(sfx_list)}", flush=True)

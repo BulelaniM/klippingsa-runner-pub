@@ -1413,21 +1413,37 @@ def _default_verify_receipt(
     api_key: str = "",
 ) -> dict[str, Any]:
     prompt = (
-        "STRICT VISUAL PROOF GATE.\n"
+        "STRICT VISUAL + TOPIC PROOF GATE.\n"
         f"Referenced claim: {req.get('claim_summary', '')}\n"
         f"Verification question: {req.get('verification_question', '')}\n"
+        f"Show / Podcast context: {req.get('show_context', '')}\n"
         f"Candidate title: {cand_meta.get('title', '')}\n"
-        f"Candidate channel: {cand_meta.get('channel', '')}\n\n"
+        f"Candidate channel: {cand_meta.get('channel', '')}\n"
+        f"Candidate URL: {cand_meta.get('url', '')}\n\n"
         "Inspect this 6-frame contact sheet (tiles 0..5, top-left=0 to bottom-right=5) from the candidate video.\n"
-        "Set verified_match=true and confidence>=0.85 ONLY if you visually verify this footage unambiguously shows the exact named person/subject in the referenced context (clear recognizable appearance, not mislabeled).\n"
-        "COPYRIGHT / TV DRAMA / MUSIC VIDEO GATE: STRICTLY REJECT (verified_match=false, confidence<=0.10) any copyrighted South African or international TV drama / soap opera / telenovela (e.g., e.tv, Isitha - The Enemy, Skeem Saam, Generations, Mzansi Magic, DStv, Showmax, Netflix, SABC scripted drama) and any official music video footage unless the claim explicitly requires an official trailer. Accept ONLY authentic podcast interviews, creator clips, social media videos, press/event appearances, or live streams unmistakably showing the exact named person/subject.\n"
+        "Set verified_match=true, topic_relevant=true, and confidence>=0.88 ONLY if you visually verify BOTH:\n"
+        "  (a) This footage unambiguously shows the EXACT South African public figure/creator (NEVER a namesake overseas artist like Jamaican musician Shabba Ranks or an unrelated person with the same first name/nickname),\n"
+        "  (b) The footage/post EXPLICITLY relates to the specific spoken claim above.\n"
+        "CONCERT / STAGE / MUSIC VIDEO GATE: STRICTLY REJECT (verified_match=false, topic_relevant=false, confidence<=0.10) any live music concert, stage performance, artist holding a concert microphone on stage, festival performance, DJ set, or music video — UNLESS the Referenced claim explicitly asks about a live concert.\n"
+        "UNRELATED TIKTOK / REPOST GATE: STRICTLY REJECT (verified_match=false, topic_relevant=false, confidence<=0.10) unrelated gossip/commentary TikTok reposts (e.g. random BBL/cosmetic/unrelated creator clips or channels like @tido_network) that do NOT directly depict the exact named subject and referenced incident.\n"
+        "COPYRIGHT / TV DRAMA GATE: STRICTLY REJECT (verified_match=false, confidence<=0.10) any copyrighted South African or international TV drama / soap opera / telenovela (e.g., e.tv, Isitha - The Enemy, Skeem Saam, Generations, Mzansi Magic, DStv, Showmax, Netflix, SABC scripted drama). Accept ONLY authentic podcast interviews, creator clips, social media videos, press/event appearances, or live streams unmistakably showing the exact named person AND topic.\n"
         "ANTI-CHAOS / ANTI-BRAWL GATE: STRICTLY REJECT (verified_match=false) street/club fights, physical brawls, chaotic shaky crowd scenes, random dancing/twerking clips, or generic news B-roll UNLESS the Referenced claim above EXPLICITLY asks about a fight or brawl.\n"
         "Set best_frame_index (0..5) to the tile that clearest shows the referenced moment. "
-        "If there is ANY doubt whatsoever, set verified_match=false and confidence<0.50."
+        "If there is ANY doubt about identity OR topic relevance whatsoever, set verified_match=false, topic_relevant=false, and confidence<0.50."
     )
     return _gemini_pro_json_call(
         [_inline_jpeg_part(sheet_path), {"text": prompt}],
-        _receipt_verify_schema(),
+        {
+            "type": "OBJECT",
+            "properties": {
+                "verified_match": {"type": "BOOLEAN"},
+                "topic_relevant": {"type": "BOOLEAN"},
+                "confidence": {"type": "NUMBER"},
+                "best_frame_index": {"type": "INTEGER"},
+                "reason": {"type": "STRING"},
+            },
+            "required": ["verified_match", "confidence", "reason"],
+        },
         api_key=api_key,
     )
 
@@ -1652,6 +1668,51 @@ _PLATFORM_BADGE_MAP = {
     "youtube": "YOUTUBE",
 }
 
+_SA_BARE_NICKNAME_RE = re.compile(
+    r"^(?:shabba|nota|zille|yanda|mohau|naqueeda|macg|sol|sino|tido|bonita|sonwabile|kelvin|seemo|ghost|cyan)$",
+    re.I,
+)
+
+
+def _infer_media_platform(url: str, declared: str = "", direct_url: str = "") -> str:
+    """Infer authentic social/video platform from URL rather than trusting a generic container tag."""
+    u = f"{url} {direct_url}".lower()
+    if "tiktok.com" in u or "tiktokcdn" in u:
+        return "tiktok"
+    if "instagram.com" in u or "cdninstagram" in u:
+        return "instagram"
+    if "facebook.com" in u or "fb.watch" in u or "fbcdn.net" in u:
+        return "facebook"
+    if "youtube.com" in u or "youtu.be" in u:
+        return "youtube"
+    if "kick.com" in u:
+        return "kick"
+    if "x.com/" in u or "twitter.com/" in u or "twimg.com" in u:
+        return "x"
+    d = str(declared or "").strip().lower()
+    if d in _PLATFORM_BADGE_MAP:
+        return d
+    return d or "web"
+
+
+def _qualify_sa_search_query(query: str, *, show_context: str = "") -> str:
+    """Qualify bare SA nicknames/short queries with 'South Africa' and podcast/show context."""
+    q = re.sub(r"\s+", " ", str(query or "")).strip()
+    if not q:
+        return ""
+    low = q.casefold()
+    toks = re.findall(r"[a-z0-9]+", low)
+    needs_sa = ("south africa" not in low and "mzansi" not in low and (
+        len(toks) <= 2 or any(_SA_BARE_NICKNAME_RE.match(t) for t in toks)
+    ))
+    out = q
+    sc = re.sub(r"\s+", " ", str(show_context or "")).strip()
+    if sc and sc.casefold() not in low and len(out.split()) <= 4:
+        out = f"{out} {sc}"
+    if needs_sa:
+        out = f"{out} South Africa"
+    return out
+
 
 def compute_image_dhash(img: Image.Image) -> int:
     """Compute a 64-bit difference hash (dHash) for fast perceptual duplicate-frame detection."""
@@ -1743,6 +1804,7 @@ def _try_verify_video_candidate(
     min_confidence: float,
     downloader: Callable[[dict[str, Any], Path], Path | None],
     verifier: Callable[[Path, dict[str, Any], dict[str, Any]], dict[str, Any]],
+    strict_live: bool = False,
 ) -> dict[str, Any] | None:
     if _is_blocked_corporate_candidate(cand):
         return None
@@ -1755,6 +1817,16 @@ def _try_verify_video_candidate(
     dur = float(cand.get("duration") or 0.0)
     min_dur = 3.0 if tag == "web" else 6.0
     if dur and (dur < min_dur or dur > 3600.0):
+        return None
+
+    cand_title_low = str(cand.get("title") or "").casefold()
+    cand_chan_low = str(cand.get("channel") or "").casefold()
+    cand_url_low = str(cand.get("url") or "").casefold()
+    req_blob_low = f"{req.get('claim_summary', '')} {req.get('display_label', '')} {req.get('verification_question', '')}".casefold()
+    # Hard pre-filter obvious unrelated international lookalikes (e.g. Shabba Ranks) & unrelated TikTok gossip reposters
+    if "shabba ranks" in f"{cand_title_low} {cand_chan_low}" and "shabba ranks" not in req_blob_low:
+        return None
+    if re.search(r"@?tido[_\s-]*network", f"{cand_title_low} {cand_chan_low} {cand_url_low}") and "tido" not in req_blob_low:
         return None
 
     slice_path = base_dir / f"cand_{tag}_{idx}_{c_idx}.mp4"
@@ -1775,16 +1847,16 @@ def _try_verify_video_candidate(
 
     verdict = verifier(sheet, req, cand) or {}
     is_match = bool(verdict.get("verified_match", False))
+    if verdict.get("topic_relevant") is False:
+        is_match = False
     try:
         conf = float(verdict.get("confidence", 0.0) or 0.0)
     except Exception:
         conf = 0.0
     reason_str = str(verdict.get("reason") or "")
     reason_low = reason_str.casefold()
-    cand_title_low = str(cand.get("title") or "").casefold()
-    req_blob_low = f"{req.get('claim_summary', '')} {req.get('display_label', '')} {req.get('verification_question', '')}".casefold()
     _COPYRIGHT_RECEIPT_RE = re.compile(
-        r"\b(?:soap\s+opera|television\s+drama|tv\s+drama|telenovela|e\.?tv|isitha|skeem\s+saam|netflix|showmax|dstv|mzansi\s+magic|official\s+music\s+video|music\s+video)\b",
+        r"\b(?:soap\s+opera|television\s+drama|tv\s+drama|telenovela|e\.?tv|isitha|skeem\s+saam|netflix|showmax|dstv|mzansi\s+magic|official\s+music\s+video|music\s+video|live\s+concert|concert\s+stage|stage\s+performance|shabba\s+ranks|reggae|dancehall|bbl\s+surgery|unrelated\s+tiktok|different\s+person|wrong\s+person)\b",
         re.I,
     )
     if is_match:
@@ -1798,10 +1870,11 @@ def _try_verify_video_candidate(
         if re.search(rf"\bnot\s+(?:the\s+|rapper\s+|dj\s+|artist\s+|producer\s+)?(?:{tok_alt})\b", reason_low):
             is_match = False
     print(
-        f"[receipt_dbg] req={idx} tag={tag} cid={cid} match={is_match} conf={conf:.2f} reason={_clean_text(reason_str, 80)!r}",
+        f"[receipt_dbg] req={idx} tag={tag} cid={cid} match={is_match} topic_rel={verdict.get('topic_relevant', True)} conf={conf:.2f} reason={_clean_text(reason_str, 80)!r}",
         flush=True,
     )
-    eff_conf = max(float(min_confidence or 0.0), 0.82) if tag == "web" else float(min_confidence or 0.0)
+    min_floor = 0.88 if strict_live else (0.82 if tag == "web" else 0.0)
+    eff_conf = max(float(min_confidence or 0.0), min_floor)
     if not (is_match and conf >= eff_conf):
         return None
 
@@ -1815,7 +1888,11 @@ def _try_verify_video_candidate(
     if final_pip is None:
         return None
 
-    plat_raw = str(cand.get("platform") or ("youtube" if tag == "yt" else "web")).strip()
+    plat_raw = _infer_media_platform(
+        str(cand.get("url") or ""),
+        str(cand.get("platform") or ("youtube" if tag == "yt" else "web")),
+        str(cand.get("direct_video_url") or ""),
+    )
     plat_lbl = _PLATFORM_BADGE_MAP.get(plat_raw.lower(), plat_raw.upper())
     raw_sub = _clean_badge_sublabel(req, str(cand.get("channel") or cand.get("title") or ""))
     badge_sub = _clean_text(f"{raw_sub} • via {plat_lbl}" if tag == "web" else raw_sub, 72)
@@ -1924,7 +2001,8 @@ def discover_and_verify_video_receipts(
         return rows
 
     for idx, req in enumerate(receipt_requests or []):
-        queries = [
+        show_ctx = str(req.get("show_context") or "").strip()
+        raw_qs = [
             q
             for q in (
                 str(req.get("search_query") or "").strip(),
@@ -1932,6 +2010,11 @@ def discover_and_verify_video_receipts(
             )
             if q
         ]
+        queries = (
+            list(dict.fromkeys(_qualify_sa_search_query(q, show_context=show_ctx) for q in raw_qs))
+            if search_fn is None
+            else raw_qs
+        )
         if not queries:
             continue
 
@@ -1955,6 +2038,7 @@ def discover_and_verify_video_receipts(
                     min_confidence=min_confidence,
                     downloader=downloader,
                     verifier=verifier,
+                    strict_live=(verify_fn is None),
                 )
                 if matched_receipt is not None:
                     verified.append(matched_receipt)
@@ -1993,22 +2077,24 @@ def discover_and_verify_video_receipts(
             if not tw_obj:
                 no_vid_tweet_urls.add(tw_url)
                 continue
+            inferred_plat = _infer_media_platform(tw_url, str(tw_obj.get("platform") or ""))
+            tw_plat_lbl = _PLATFORM_BADGE_MAP.get(inferred_plat, inferred_plat.upper() or "X / TWITTER")
             resolved_tweets.append(tw_obj)
             if collected_tweets_out is not None:
                 collected_tweets_out.append({
                     **tw_obj,
-                    "platform": str(tw_obj.get("platform") or "X / TWITTER"),
+                    "platform": tw_plat_lbl,
                     "author": tw_obj.get("handle") or tw_obj.get("author_name") or "@x",
                     "likes": int(tw_obj.get("likes") or 0),
                 })
             if tw_obj.get("video_url"):
                 x_cand = {
-                    "id": f"xvid_{abs(hash(tw_url)) & 0xFFFFFF:06x}",
+                    "id": f"{inferred_plat}vid_{abs(hash(tw_url)) & 0xFFFFFF:06x}",
                     "url": tw_url,
                     "direct_video_url": str(tw_obj["video_url"]),
-                    "platform": "x",
+                    "platform": inferred_plat,
                     "title": _clean_text(tw_obj.get("text") or req.get("claim_summary") or "", 80),
-                    "channel": str(tw_obj.get("handle") or tw_obj.get("author_name") or "@x"),
+                    "channel": str(tw_obj.get("handle") or tw_obj.get("author_name") or f"@{inferred_plat}"),
                     "duration": float(tw_obj.get("video_duration") or 30.0),
                 }
                 web_video_cands = [x_cand] + [c for c in web_video_cands if c.get("url") != tw_url]
@@ -2021,7 +2107,7 @@ def discover_and_verify_video_receipts(
                     photo_pool.insert(0, {
                         "url": x_ph,
                         "article_title": _clean_text(tw_obj.get("text") or req.get("display_label") or "", 80),
-                        "publisher": f"X • {tw_obj.get('handle') or '@x'}",
+                        "publisher": f"{tw_plat_lbl} • {tw_obj.get('handle') or '@post'}",
                         "alt": str(req.get("display_label") or ""),
                         "meta_priority": True,
                     })
@@ -2068,6 +2154,7 @@ def discover_and_verify_video_receipts(
                     min_confidence=min_confidence,
                     downloader=downloader,
                     verifier=verifier,
+                    strict_live=(verify_fn is None),
                 )
                 if matched_receipt is not None:
                     verified.append(matched_receipt)
@@ -2093,6 +2180,7 @@ def discover_and_verify_video_receipts(
                         min_confidence=min_confidence,
                         downloader=downloader,
                         verifier=verifier,
+                        strict_live=(verify_fn is None),
                     )
                     if matched_receipt is not None:
                         verified.append(matched_receipt)
@@ -2296,14 +2384,18 @@ def ensure_transformative_pacing_coverage(
     pub_label = ", ".join(str(p).strip() for p in (publishers or []) if str(p).strip()) or "the creators"
     clean_topic = _clean_text(topic_anchor or "the public feud", 64)
     callout_angles = (
-        ("TIMELINE CHECK", "FOLLOW THE CLAIMS", f"Track how {pub_label} describe the timeline behind {clean_topic}."),
-        ("THE CONTRADICTION", "CLAIM VS RECEIPTS", f"Notice how the public statements in {clean_topic} shift here."),
-        ("TWO SIDES", "WEIGH BOTH ACCOUNTS", f"Compare what {pub_label} say next against earlier claims."),
-        ("THE VERDICT", "WHO HELD ACCOUNTABLE?", f"Watch the turning point in {clean_topic} — decide who has receipts."),
+        ("TIMELINE CHECK", "FOLLOW THE CLAIMS", f"Look closely at how {pub_label} lay out the timeline in {clean_topic}."),
+        ("THE CONTRADICTION", "CLAIM VS RECEIPTS", f"Notice how the key claims around {clean_topic} shift here."),
+        ("TWO SIDES", "WEIGH BOTH ACCOUNTS", f"Compare what {pub_label} argue next against what was said earlier."),
+        ("THE VERDICT", "WHO HAS RECEIPTS?", f"This moment turns the {clean_topic} debate — decide who proved it."),
     )
 
+    used_badges = {str(c.get("badge_tag") or c.get("author") or "").strip().upper() for c in out_cards}
+    unused_angles = [a for a in callout_angles if a[0] not in used_badges] or list(callout_angles)
+
     def _make_callout(trig_t: float, idx: int) -> dict[str, Any]:
-        badge, head, body = callout_angles[idx % len(callout_angles)]
+        pool = unused_angles if idx < len(unused_angles) else callout_angles
+        badge, head, body = pool[idx % len(pool)]
         card: dict[str, Any] = {
             "card_kind": "editorial_callout",
             "trigger_time_s": round(trig_t, 2),
@@ -2909,7 +3001,12 @@ def build_verified_person_cutouts(
         if len(cutouts) >= max_cutouts:
             break
         person = _clean_text(req.get("person_name", ""), 48)
-        query = str(req.get("search_query") or f"{person} South Africa").strip()
+        show_ctx = _clean_text(req.get("show_context") or req.get("context_note") or "", 40)
+        raw_q = str(req.get("search_query") or "").strip()
+        if raw_q:
+            query = _qualify_sa_search_query(raw_q, show_context=show_ctx) if search_fn is None else raw_q
+        else:
+            query = _qualify_sa_search_query(person, show_context=show_ctx or "South Africa podcast")
         if not person:
             continue
         slug = re.sub(r"[^a-z0-9]+", "_", person.lower()).strip("_") or f"person_{idx}"
@@ -2966,7 +3063,9 @@ def build_verified_person_cutouts(
         # 3. Search YouTube thumbnails / injected searcher
         if built_row is None:
             candidates = searcher(query) or []
-            if not candidates and "interview" not in query.lower():
+            if not candidates and search_fn is None and "podcast" not in query.lower():
+                candidates = searcher(f"{person} South Africa podcast interview") or []
+            elif not candidates and "interview" not in query.lower():
                 candidates = searcher(f"{person} interview") or []
             for c_idx, cand in enumerate(candidates[:4]):
                 cid = str(cand.get("id") or "").strip()
@@ -3005,13 +3104,17 @@ def build_verified_person_cutouts(
                         seen_wurls.add(u)
                         web_photos.append(u)
                 bundle = web_mod.discover_sa_web_sources(
-                    f"{person} South Africa",
-                    alt_query=person,
-                    max_videos=0,
-                    max_tweets=0,
-                    max_photos=5,
+                    {
+                        "display_label": person,
+                        "search_query": f"{person} South Africa",
+                        "alt_search_query": f"{person} {show_ctx or 'podcast'} South Africa".strip(),
+                        "show_context": show_ctx,
+                        "claim_summary": note or f"{person} South Africa podcast appearance",
+                    },
+                    api_key=api_key,
+                    max_articles=4,
                 )
-                for ph in (bundle or {}).get("photos") or []:
+                for ph in (bundle or {}).get("photo_urls") or []:
                     u = str(ph.get("url") or "").strip()
                     if u and u not in seen_wurls:
                         seen_wurls.add(u)

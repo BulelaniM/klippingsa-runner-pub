@@ -406,6 +406,8 @@ def _patch_cloud_runtime() -> _CloudStorage:
         "SA_BOT_KLIPPINGSA_VIRAL_INSERTS": "1",
         "SA_BOT_KLIPPINGSA_VIRAL_AUDIO_BED": "0",
         "SA_BOT_KLIPPINGSA_JUMP_CUT_SILENCES": "0",
+        "SA_BOT_KLIPPINGSA_NO_STACK_PANES": "1",
+        "SA_BOT_KLIPPINGSA_NO_SHORT_OBJECT_STICKERS": "1",
         "SA_BOT_KLIPPINGSA_FREE_AV_REVIEW": "1",
         "SA_BOT_KLIPPINGSA_HARSH_AV_GATE": "1",
         "SA_BOT_KLIPPINGSA_HARSH_AV_MIN_SCORE": "70",
@@ -1130,17 +1132,39 @@ _SHORT_COMMERCIAL_MUSIC_RE = re.compile(
 _SHORT_MUSIC_CUE_RE = re.compile(r"(?:\[\s*(?:music|singing|song|instrumental)\s*\]|\(\s*(?:music|singing)\s*\)|♪)", re.IGNORECASE)
 
 
+def _resolve_short_display_publisher(publisher: str, title_ctx: str = "") -> str:
+    """Resolve umbrella networks (e.g. MacG) to the real SA sub-show (Spreading Humours / Read The Room)."""
+    pub = re.sub(r"\s+", " ", str(publisher or "")).strip() or "KlippingSA"
+    if pub.casefold() in {"macg", "podcast and chill", "podcast and chill with macg", "podcast and chill network"}:
+        low = str(title_ctx or "").casefold()
+        if re.search(r"\b(?:spreading\s+humours|seemo|yanda|mohau|kelvin\s+shayi|shabba)\b", low):
+            return "Spreading Humours"
+        if re.search(r"\b(?:read\s+the\s+room|somizi)\b", low):
+            return "Read The Room"
+    return pub
+
+
 def _extract_short_subject_and_focus(clean_head: str, source_title: str, publisher: str) -> tuple[str, str]:
     base_txt = clean_head or re.split(r"\s*[|—–]\s*", str(source_title or ""), 1)[0].strip() or str(publisher or "Mzansi")
     base_txt = re.split(r"\s*[|—–]\s*", base_txt, 1)[0].strip()
     entities = re.findall(r"\b[A-Z][A-Za-z0-9'’-]{1,18}(?:\s+[A-Z][A-Za-z0-9'’-]{1,18})?", base_txt)
-    stop_ent = {"the", "this", "that", "why", "who", "what", "how", "when", "watch", "live", "shorts", "mzansi", "south", "africa"}
+    stop_ent = {
+        "the", "this", "that", "why", "who", "what", "how", "when", "where", "watch", "live",
+        "shorts", "mzansi", "south", "africa", "will", "would", "can", "could", "did", "does",
+        "do", "is", "are", "was", "were", "has", "have", "had", "should", "may", "might", "must",
+        "shall", "let", "here", "there", "never", "always", "every",
+    }
     picked_ent = ""
     for ent in entities:
-        low = ent.casefold().strip()
-        if low in stop_ent or low.split()[0] in stop_ent:
+        parts = ent.strip().split()
+        while parts and parts[0].casefold() in stop_ent:
+            parts.pop(0)
+        if not parts:
             continue
-        picked_ent = ent.strip()
+        cand_ent = " ".join(parts).strip()
+        if cand_ent.casefold() in stop_ent:
+            continue
+        picked_ent = cand_ent
         break
     if not picked_ent:
         picked_ent = re.sub(r"\s+", " ", str(publisher or "Mzansi")).strip() or "Mzansi"
@@ -1692,13 +1716,15 @@ def _prepare_source_evidence(
     if isinstance(meta.get("timestamp"), (int, float)):
         pub_at = dt.datetime.fromtimestamp(float(meta["timestamp"]), dt.timezone.utc).isoformat()
 
-    publisher = str(meta.get("publisher") or meta.get("channel") or meta.get("uploader") or publisher_hint or "MacG")
+    raw_publisher = str(meta.get("publisher") or meta.get("channel") or meta.get("uploader") or publisher_hint or "MacG")
+    raw_public_title = str(meta.get("public_title") or meta.get("title") or search_anchor)
+    publisher = _resolve_short_display_publisher(raw_publisher, f"{raw_public_title} {search_anchor}")
     source_entry = {
         "source_id": vid,
         "url": url,
         "publisher": publisher,
         "publisher_id": meta.get("channel_id") or meta.get("publisher_id"),
-        "public_title": str(meta.get("public_title") or meta.get("title") or search_anchor),
+        "public_title": raw_public_title,
         "published": str(meta.get("published") or pub_iso),
         "published_at": pub_at,
         "source_time_offset": 0.0,
@@ -2054,11 +2080,16 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
 
             ev_data = json.loads(ev_path.read_text("utf-8"))
             src0 = ev_data["sources"][0]
+            disp_pub = _resolve_short_display_publisher(
+                str(src0.get("publisher") or cand["publisher_hint"] or ""),
+                f"{src0.get('public_title', '')} {cand.get('search_anchor', '')}",
+            )
+            src0["publisher"] = disp_pub
             pub_date = str(src0.get("published") or dt.date.today().isoformat())
             trace = {
                 "topic": cand["search_anchor"],
                 "search_anchor": cand["search_anchor"],
-                "short_context_label": f"Credit: {src0['publisher']} | {pub_date}",
+                "short_context_label": f"Credit: {disp_pub} | {pub_date}",
                 "queries": [{"match_terms": []}],
                 "source_checks": [{"report_path": str(ev_path)}],
             }

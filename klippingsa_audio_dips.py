@@ -1,5 +1,6 @@
 """Translate aligned transcript words into bounded, sample-accurate audio dips."""
 import math
+import os
 import re
 from array import array
 from wave import open as wave_open
@@ -7,7 +8,7 @@ from wave import open as wave_open
 
 DEFAULT_TERMS = frozenset({
     'fuck', 'fucks', 'fucked', 'fucking', 'fucker', 'motherfucker', 'motherfucking',
-    'shit', 'shitty', 'bullshit', 'bitch', 'bitches', 'asshole', 'cunt', 'dickhead',
+    'shit', 'shits', 'shitty', 'bullshit', 'bitch', 'bitches', 'asshole', 'assholes', 'cunt', 'dickhead',
     'poes', 'doos', 'fok', 'fokken', 'kak', 'naai', 'naaier',
     'nigger', 'niggers', 'nigga', 'niggas', 'niggaz', 'kaffir', 'kafir', 'faggot',
     'fuckin', 'motherfuckin',
@@ -18,21 +19,34 @@ ALWAYS_DIP_SLURS = frozenset({
     'nigger', 'niggers', 'nigga', 'niggas', 'niggaz', 'kaffir', 'kafir', 'faggot',
 })
 
+_MASKED_PROFANITY_DIP_RE = re.compile(
+    r'^(?:f+[*\-_]+c?k+\w*|f+\*{2,}|s+h[*\-_]+t+\w*|b[*\-_]+t?c+h+\w*|a[*\-_]+s+h+o+l+e*|n+[*\-_]+g+[aez]+\w*)$',
+    re.I,
+)
 
-def aligned_dips(words, *, source_start, duration, output_start, kind, extra_terms=(), pad: float = 0.025):
-    """Return intervals in segment time; general profanity stops at 00:30, slurs are dipped full-video."""
-    limit = min(duration, 30 - output_start) if kind == 'long' else duration
+
+def aligned_dips(words, *, source_start, duration, output_start, kind, extra_terms=(), pad: float = 0.025,
+                 full_video_profanity: bool | None = None):
+    """Return intervals in segment time; full-video profanity enabled when env/arg set."""
+    use_full = (
+        os.environ.get('SA_BOT_KLIPPINGSA_FULL_PROFANITY_DIPS') == '1'
+        if full_video_profanity is None
+        else bool(full_video_profanity)
+    )
+    limit = duration if (use_full or kind != 'long') else min(duration, 30 - output_start)
     if limit <= 0 and not words:
         return []
     terms = DEFAULT_TERMS | {str(term).casefold() for term in extra_terms}
     pad_s = max(0.0, float(pad))
     intervals = []
     for row in words:
-        token = str(row.get('word') or row.get('text') or '').casefold()
+        raw_token = str(row.get('word') or row.get('text') or '').strip()
+        token = raw_token.casefold()
         word_tokens = re.findall(r'[^\W_]+', token)
-        if not terms.intersection(word_tokens):
+        is_masked = bool(_MASKED_PROFANITY_DIP_RE.match(token.strip('.,!?;:\"\'()[]')))
+        if not is_masked and not terms.intersection(word_tokens):
             continue
-        word_limit = duration if ALWAYS_DIP_SLURS.intersection(word_tokens) else limit
+        word_limit = duration if (use_full or ALWAYS_DIP_SLURS.intersection(word_tokens)) else limit
         if word_limit <= 0:
             continue
         start, end = float(row['start']), float(row['end'])

@@ -1606,15 +1606,40 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
         lock_shot_crops(observations, width, height)
         if active_framing:
             _consolidate_crops_to_limit(observations, width, height, max_crops=6)
-        for row in observations:
-            if row["crop_pixels"] is None and not row.get("pane_crops"):
-                if active_framing and float(row["start"]) < 4.0:
-                    continue
-                panes = reaction_panes(row["face_samples"], width, height, edge_ok=active_framing)
-                if panes and not (active_framing and (
-                        _panes_severely_overlap(panes) or not _valid_active_stack(row["face_samples"], height))):
-                    row.update(pane_crops=panes, recovery="ALL_VISIBLE_SUBJECTS_STACK")
-        lock_reaction_panes(observations, width, height, edge_ok=active_framing)
+        no_stack_panes = os.environ.get("SA_BOT_KLIPPINGSA_NO_STACK_PANES") == "1"
+        if not no_stack_panes:
+            for row in observations:
+                if row["crop_pixels"] is None and not row.get("pane_crops"):
+                    if active_framing and float(row["start"]) < 4.0:
+                        continue
+                    panes = reaction_panes(row["face_samples"], width, height, edge_ok=active_framing)
+                    if panes and not (active_framing and (
+                            _panes_severely_overlap(panes) or not _valid_active_stack(row["face_samples"], height))):
+                        row.update(pane_crops=panes, recovery="ALL_VISIBLE_SUBJECTS_STACK")
+            lock_reaction_panes(observations, width, height, edge_ok=active_framing)
+        else:
+            for row in observations:
+                row.pop("pane_crops", None)
+                if row.get("crop_pixels") is None:
+                    faces = [f for f in (row.get("face_samples") or ()) if isinstance(f, (list, tuple)) and len(f) >= 4]
+                    if faces:
+                        fx, fy, fw, fh = max(faces, key=lambda box: float(box[2]) * float(box[3]))
+                        cx = float(fx) + float(fw) * 0.5
+                        cy = float(fy) + float(fh) * 0.5
+                    else:
+                        cx, cy = width * 0.5, height * 0.42
+                    ch_s = int(height) - (int(height) % 2)
+                    cw_s = int(round(ch_s * 9.0 / 16.0))
+                    cw_s -= cw_s % 2
+                    if cw_s > width:
+                        cw_s = int(width) - (int(width) % 2)
+                        ch_s = int(round(cw_s * 16.0 / 9.0))
+                        ch_s -= ch_s % 2
+                    sx = max(0, min(int(width) - cw_s, int(round(cx - cw_s * 0.5))))
+                    sy = max(0, min(int(height) - ch_s, int(round(cy - ch_s * 0.4))))
+                    sx -= sx % 2
+                    sy -= sy % 2
+                    row.update(crop_pixels=[sx, sy, cw_s, ch_s], recovery="SINGLE_PORTRAIT_NO_STACK")
         if active_framing:
             _replace_brief_stacks(observations, width, height)
             _recover_active_broll_and_gaps(observations, width, height)
@@ -1713,7 +1738,7 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
     plan = {"enabled": True, "source_sha256": source_sha, "source_dimensions": [width, height],
             "reviewed_source_start": start, "reviewed_source_end": end, "top_label": "",
             "reviewer": "Automated local mouth-motion and face-containment checks",
-            "portrait_crop_only": True, "allow_stacked_panes": True, "shots": render_shots,
+            "portrait_crop_only": True, "allow_stacked_panes": (os.environ.get("SA_BOT_KLIPPINGSA_NO_STACK_PANES") != "1"), "shots": render_shots,
             "visual_evidence": {"path": str(receipt_path), "sha256": file_sha(receipt_path)}}
     if caption_safe_y is not None:
         plan["caption_safe_y_ratio"] = caption_safe_y

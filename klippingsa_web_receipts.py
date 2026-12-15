@@ -739,13 +739,18 @@ def discover_sa_web_sources(
     """Combine SA WordPress embeds + live X/TikTok/IG/FB search + Bing/Google News ZA RSS."""
     raw_alt_q = str(req.get("alt_search_query") or "").strip()
     raw_srch_q = str(req.get("search_query") or "").strip()
+    show_ctx = str(req.get("show_context") or "").strip()
     lbl_title = re.sub(r"\s+", " ", str(req.get("display_label") or "")).strip().title()
     query = raw_alt_q or raw_srch_q
     if lbl_title and query:
         lbl_toks = [t.casefold() for t in re.findall(r"[A-Za-z0-9]{2,}", lbl_title)]
         q_low = query.casefold()
         if any(t not in q_low for t in lbl_toks) or len(query.split()) <= 1:
-            query = f"{lbl_title} South Africa"
+            query = f"{lbl_title} {show_ctx} South Africa".strip()
+        elif "south africa" not in q_low and "mzansi" not in q_low and len(query.split()) <= 3:
+            query = f"{query} {show_ctx} South Africa".strip()
+    elif query and "south africa" not in query.casefold() and "mzansi" not in query.casefold() and len(query.split()) <= 3:
+        query = f"{query} {show_ctx} South Africa".strip()
     claim = str(req.get("claim_summary") or "").strip()
     if not query:
         return {"video_urls": [], "tweet_urls": [], "photo_urls": []}
@@ -753,6 +758,8 @@ def discover_sa_web_sources(
     social_q = _clean_text(raw_srch_q or query, 64)
     if lbl_title and lbl_title.casefold() not in social_q.casefold():
         social_q = _clean_text(f"{lbl_title} {social_q}", 64)
+    if "south africa" not in social_q.casefold() and "mzansi" not in social_q.casefold() and len(social_q.split()) <= 3:
+        social_q = _clean_text(f"{social_q} {show_ctx or 'podcast'} South Africa", 64)
     wp_q = _clean_text(lbl_title or social_q, 64)
 
     live_defaults = grounded_fn is None and rss_fn is None

@@ -180,10 +180,15 @@ def _is_format_unavailable_err(detail: str) -> bool:
     return "requested format is not available" in low or "no video formats found" in low
 
 
+_EXCLUDED_FOREIGN_RECAP_PUBS = frozenset({"bachelor fantake", "scru face jean"})
+
+
 def _is_excluded_feeder_source(pub: str, title: str, cid: str, *, sr: Any, lr: Any) -> bool:
     """Return True if source is corporate IP, blocked/clipper-hub channel/publisher, or YPP-unsafe topic."""
     pub_cf = str(pub or "").strip().casefold()
     cid_s = str(cid or "").strip()
+    if pub_cf and pub_cf in _EXCLUDED_FOREIGN_RECAP_PUBS:
+        return True
     if sr.is_corporate_copyright_source(pub, title, cid_s):
         return True
     is_hub_fn = getattr(sr, "is_clipper_hub_source", None)
@@ -238,10 +243,11 @@ def _download_long_slice_cookieless(
 
     # Primary: partial section remux download (zero full-file download, zero local CPU re-encoding)
     # NOTE: do NOT pass --max-filesize here, or yt-dlp checks full-video Content-Length and rejects >1h podcasts!
-    if dur > 780.0 and (win_end - win_start) >= 240.0:
+    if dur > 780.0 and (win_end - win_start) >= 180.0:
         section_spec = f"*{int(win_start)}-{int(win_end)}"
         mp4_path.unlink(missing_ok=True)
-        sec_timeout = 540 if (win_end - win_start) > 420.0 else 360
+        span_s = win_end - win_start
+        sec_timeout = 180 if span_s <= 365.0 else (480 if span_s > 420.0 else 300)
         try:
             sec_proc = subprocess.run(
                 [
@@ -611,6 +617,9 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_LAST_TRANSCRIPT_NET_TS = 0.0
+
+
 def _prefetch_transcript_json(
     vid: str,
     mp4_path: Path,
@@ -620,6 +629,7 @@ def _prefetch_transcript_json(
     max_duration_s: float | None = None,
 ) -> Path | None:
     """Pre-fetch $0 YouTube json3 transcript on residential PC and persist transcript.json beside media."""
+    global _LAST_TRANSCRIPT_NET_TS
     if not mp4_path.is_file():
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -640,27 +650,49 @@ def _prefetch_transcript_json(
         except Exception:
             pass
 
-    try:
-        from tools.klippingsa_zero_budget_runner import fetch_youtube_json3_transcript
+    from tools.klippingsa_zero_budget_runner import fetch_youtube_json3_transcript
 
-        payload = fetch_youtube_json3_transcript(
-            vid,
-            out_dir=cache_dir,
-            source_sha256=media_sha,
-            time_offset_s=float(time_offset_s or 0.0),
-            max_duration_s=max_duration_s,
-        )
-        if not payload.get("words") or not payload.get("segments"):
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    for attempt in range(2):
+        if not in_pytest and _LAST_TRANSCRIPT_NET_TS > 0.0:
+            gap = time.monotonic() - _LAST_TRANSCRIPT_NET_TS
+            if gap < 2.5:
+                time.sleep(2.5 - gap)
+        _LAST_TRANSCRIPT_NET_TS = time.monotonic()
+        try:
+            call_kwargs: dict[str, Any] = {
+                "out_dir": cache_dir,
+                "source_sha256": media_sha,
+                "time_offset_s": float(time_offset_s or 0.0),
+                "max_duration_s": max_duration_s,
+            }
+            if attempt == 1:
+                def _run_with_extractor_args(cmd: list[str], **kw: Any) -> Any:
+                    patched = list(cmd)
+                    if "--extractor-args" not in patched and len(patched) >= 2:
+                        patched = [patched[0], "--extractor-args", "youtube:player_client=web_safari,web", *patched[1:]]
+                    return subprocess.run(patched, **kw)
+
+                call_kwargs["run"] = _run_with_extractor_args
+
+            payload = fetch_youtube_json3_transcript(vid, **call_kwargs)
+            if not payload.get("words") or not payload.get("segments"):
+                return None
+            tr_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(
+                f"[feeder] transcript_prefetched vid={vid} words={len(payload['words'])} segs={len(payload['segments'])}",
+                flush=True,
+            )
+            return tr_path
+        except Exception as exc:
+            err_s = str(exc)
+            if attempt == 0 and ("429" in err_s or "too many requests" in err_s.casefold()):
+                if not in_pytest:
+                    time.sleep(6.0)
+                continue
+            print(f"[feeder] transcript_prefetch_skip vid={vid} err={err_s[:120]}", flush=True)
             return None
-        tr_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(
-            f"[feeder] transcript_prefetched vid={vid} words={len(payload['words'])} segs={len(payload['segments'])}",
-            flush=True,
-        )
-        return tr_path
-    except Exception as exc:
-        print(f"[feeder] transcript_prefetch_skip vid={vid} err={str(exc)[:120]}", flush=True)
-        return None
+    return None
 
 
 def _is_bundle_clip_traction_ok(view_count: int, vph: float, *, is_watchlist: bool) -> bool:
@@ -670,6 +702,169 @@ def _is_bundle_clip_traction_ok(view_count: int, vph: float, *, is_watchlist: bo
     if view_count <= 0 and vph <= 0.0:
         return True
     return view_count >= 150 or vph >= 15.0
+
+
+def _synthesize_fallback_bundles_from_staged(
+    staged_long: list[dict[str, Any]],
+    *,
+    long_cache_root: Path,
+    short_cache_root: Path | None = None,
+    bundle_cache_root: Path,
+    fire_topics: dict[str, Any] | None,
+    seen_urls: set[str],
+    rejected_vids: dict[str, Any],
+    now_ts: float,
+    sr: Any,
+    lr: Any,
+    require_hd_fn: Any,
+    max_bundles: int = 2,
+) -> list[dict[str, Any]]:
+    """Synthesize clean multi-clip story_bundles from already-staged 1080p clips on shared topics/entities."""
+    pool_rows: list[dict[str, Any]] = []
+    seen_vids: set[str] = set()
+
+    def _add_row(vid: str, c_dir: Path, meta: dict[str, Any], *, mp4_name: str | None = None) -> None:
+        if not vid or vid in seen_vids or vid in rejected_vids:
+            return
+        mp4_p = c_dir / (mp4_name or f"{vid}_1080p.mp4")
+        if not mp4_p.is_file():
+            return
+        url = str(meta.get("url") or f"https://www.youtube.com/watch?v={vid}")
+        pub = str(meta.get("publisher") or meta.get("channel") or "").strip()
+        ttl = str(meta.get("public_title") or meta.get("title") or "").strip()
+        cid = str(meta.get("channel_id") or meta.get("publisher_id") or "").strip()
+        pub_at = str(meta.get("published_at") or meta.get("published") or "")
+        if (
+            not ttl
+            or url in seen_urls
+            or not _is_fresh_pub(pub_at, max_days=7.0, now_ts=now_ts)
+            or _is_excluded_feeder_source(pub, ttl, cid, sr=sr, lr=lr)
+            or sr._is_off_niche_title(ttl)
+        ):
+            return
+        try:
+            require_hd_fn(mp4_p)
+        except Exception:
+            return
+        seen_vids.add(vid)
+        pool_rows.append({"vid": vid, "cache_dir": c_dir, "mp4_path": mp4_p, "meta": meta})
+
+    for row in staged_long:
+        _add_row(str(row.get("vid") or "").strip(), Path(row["cache_dir"]), dict(row["meta"]))
+    if long_cache_root.is_dir():
+        for mp in sorted(long_cache_root.glob("*/meta.json")):
+            try:
+                _add_row(mp.parent.name.strip(), mp.parent, json.loads(mp.read_text("utf-8")))
+            except Exception:
+                continue
+    if short_cache_root is not None and short_cache_root.is_dir():
+        for mp in sorted(short_cache_root.glob("*/meta.json")):
+            try:
+                svid = mp.parent.name.strip()
+                smeta = json.loads(mp.read_text("utf-8"))
+                _add_row(svid, mp.parent, smeta, mp4_name=f"{svid}.mp4")
+            except Exception:
+                continue
+
+    if len(pool_rows) < 2:
+        return []
+
+    stop_toks = {
+        "south", "africa", "african", "mzansi", "podcast", "chill", "episode", "shows", "reacts",
+        "drama", "story", "video", "today", "latest", "about", "after", "their", "almost", "smashed",
+        "wedding", "cousin", "brand", "watch", "official", "full", "interview", "online",
+    }
+
+    def _row_tokens(m: dict[str, Any]) -> set[str]:
+        txt = f"{m.get('public_title') or m.get('title') or ''} {m.get('search_anchor') or ''}".casefold()
+        return {t for t in re.findall(r"[a-z0-9]{4,}", txt) if t not in stop_toks}
+
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    for ht in (fire_topics or {}).get("hot_topics") or []:
+        ht_s = str(ht).strip()
+        ht_toks = {t for t in re.findall(r"[a-z0-9]{4,}", ht_s.casefold()) if t not in stop_toks}
+        if not ht_toks:
+            continue
+        matched: list[dict[str, Any]] = []
+        seen_cids: set[str] = set()
+        for r in pool_rows:
+            cid = str(r["meta"].get("channel_id") or r["meta"].get("publisher_id") or r["vid"]).strip()
+            if cid in seen_cids:
+                continue
+            rtoks = _row_tokens(r["meta"])
+            if len(ht_toks & rtoks) >= 1 and any(len(t) >= 5 for t in (ht_toks & rtoks)):
+                seen_cids.add(cid)
+                matched.append(r)
+        if len(matched) >= 2:
+            groups.append((ht_s, matched))
+
+    if not groups:
+        token_buckets: dict[str, list[dict[str, Any]]] = {}
+        for r in pool_rows:
+            for t in _row_tokens(r["meta"]):
+                if len(t) >= 5:
+                    token_buckets.setdefault(t, []).append(r)
+        for tok, rows in sorted(token_buckets.items(), key=lambda kv: len(kv[1]), reverse=True):
+            matched = []
+            seen_cids = set()
+            for r in rows:
+                cid = str(r["meta"].get("channel_id") or r["meta"].get("publisher_id") or r["vid"]).strip()
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                matched.append(r)
+            if len(matched) >= 2:
+                groups.append((f"SA Entertainment: {tok.title()}", matched))
+                break
+
+    out_bundles: list[dict[str, Any]] = []
+    seen_sigs: set[frozenset[str]] = set()
+    for topic_label, rows in groups:
+        if len(out_bundles) >= max_bundles:
+            break
+        picks = rows[:4]
+        sig = frozenset(r["vid"] for r in picks)
+        if sig in seen_sigs or len(picks) < 2:
+            continue
+        seen_sigs.add(sig)
+        slug = re.sub(r"[^a-z0-9]+", "_", topic_label.lower()).strip("_")[:24] or "sa_bundle"
+        bid = f"{slug}_{hashlib.sha256(topic_label.encode('utf-8')).hexdigest()[:8]}"
+        b_dir = bundle_cache_root / bid
+        clips_meta: list[dict[str, Any]] = []
+        for r in picks:
+            cvid = r["vid"]
+            cl_dir = b_dir / "clips" / cvid
+            cl_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(r["mp4_path"], cl_dir / f"{cvid}_1080p.mp4")
+            th_p = r["cache_dir"] / "source_thumb.jpg"
+            if th_p.is_file():
+                shutil.copy2(th_p, cl_dir / "source_thumb.jpg")
+            tr_p = r["cache_dir"] / "transcript.json"
+            if tr_p.is_file():
+                shutil.copy2(tr_p, cl_dir / "transcript.json")
+            cmeta = dict(r["meta"])
+            cmeta["search_anchor"] = topic_label
+            (cl_dir / "meta.json").write_text(json.dumps(cmeta, ensure_ascii=False, indent=2), encoding="utf-8")
+            clips_meta.append(cmeta)
+        b_meta = {
+            "schema_v": 5,
+            "bundle_id": bid,
+            "topic": topic_label,
+            "query": topic_label,
+            "combined_heat": round(sum(float(c.get("views_per_hour") or 0.0) for c in clips_meta), 2),
+            "clips": clips_meta,
+            "staged_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        (b_dir / "bundle.json").write_text(json.dumps(b_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[feeder] bundle_synthesized_from_staged id={bid} clips={[c['source_id'] for c in clips_meta]}", flush=True)
+        out_bundles.append({
+            "bundle_id": bid,
+            "topic": topic_label,
+            "query": topic_label,
+            "cache_dir": b_dir,
+            "meta": b_meta,
+        })
+    return out_bundles
 
 
 def _merge_unique_candidates(primary: list[dict[str, Any]], secondary: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -752,8 +947,8 @@ def run_feeder(
         fire_topics = lr._fetch_sa_fire_topics_live(FEEDER_ROOT / "state")
     radar_res = tr.discover_trending_youtube_clips(
         fire_topics,
-        max_age_hours=72.0,
-        max_results_per_topic=10,
+        max_age_hours=96.0,
+        max_results_per_topic=12,
         max_total=36,
         max_queries=10,
         yt=yt_no_search,
@@ -761,19 +956,19 @@ def run_feeder(
         seen_titles=seen_titles,
         seen_vids=set(rejected_vids.keys()) | set(getattr(sr, "CONTROL_IDS", ())),
     )
-    if len(radar_res.get("story_bundles") or []) < 2:
+    if len(radar_res.get("story_bundles") or []) == 0:
         wide_radar = tr.discover_trending_youtube_clips(
             fire_topics,
-            max_age_hours=120.0,
+            max_age_hours=144.0,
             max_results_per_topic=12,
-            max_total=44,
-            max_queries=12,
+            max_total=36,
+            max_queries=6,
             yt=yt_no_search,
             seen_urls=seen_urls,
             seen_titles=seen_titles,
             seen_vids=set(rejected_vids.keys()) | set(getattr(sr, "CONTROL_IDS", ())),
         )
-        if len(wide_radar.get("story_bundles") or []) > len(radar_res.get("story_bundles") or []):
+        if wide_radar.get("story_bundles"):
             radar_res["story_bundles"] = wide_radar["story_bundles"]
         radar_res["clips"] = _merge_unique_candidates(list(radar_res.get("clips") or []), list(wide_radar.get("clips") or []))
         radar_res["long_candidates"] = _merge_unique_candidates(list(radar_res.get("long_candidates") or []), list(wide_radar.get("long_candidates") or []))
@@ -1201,7 +1396,7 @@ def run_feeder(
                     if sl_cid:
                         seen_b_cids.add(sl_cid)
                     print(f"[feeder] bundle_reuse_long id={bid} vid={vid} pub={sl_meta.get('publisher')!r}", flush=True)
-                    if len(staged_b_clips) >= 3:
+                    if len(staged_b_clips) >= 4:
                         break
                     continue
 
@@ -1223,7 +1418,7 @@ def run_feeder(
                 or sr._is_off_niche_title(mtitle, require_sa_for_international=(mcid in intl_cids))
                 or sr._NON_CLIP_TRENDING_RE.search(mtitle)
                 or sr._NON_CLIP_TRENDING_RE.search(mpub)
-                or dur < 90.0
+                or dur < 60.0
                 or (mtitle and mtitle.casefold() in seen_titles)
             ):
                 continue
@@ -1289,7 +1484,7 @@ def run_feeder(
             staged_b_clips.append(cl_meta)
             if mcid:
                 seen_b_cids.add(mcid)
-            if len(staged_b_clips) >= 3:
+            if len(staged_b_clips) >= 4:
                 break
 
         if len(staged_b_clips) >= 2:
@@ -1365,6 +1560,28 @@ def run_feeder(
                 break
             staged_bundles.append(bf_bun)
             print(f"[feeder] bundle_cache_backfill id={bf_bun['bundle_id']} clips={len(bf_bun['meta']['clips'])}", flush=True)
+
+    if len(staged_bundles) < 2:
+        existing_bids = {str(b.get("bundle_id") or "") for b in staged_bundles}
+        for syn_bun in _synthesize_fallback_bundles_from_staged(
+            staged_long,
+            long_cache_root=long_cache_root,
+            short_cache_root=FEEDER_ROOT / "cache/short",
+            bundle_cache_root=bundle_cache_root,
+            fire_topics=fire_topics,
+            seen_urls=seen_urls,
+            rejected_vids=rejected_vids,
+            now_ts=now_ts,
+            sr=sr,
+            lr=lr,
+            require_hd_fn=require_hd_video,
+            max_bundles=max(1, 2 - len(staged_bundles)),
+        ):
+            if str(syn_bun.get("bundle_id") or "") not in existing_bids:
+                staged_bundles.append(syn_bun)
+                existing_bids.add(str(syn_bun.get("bundle_id") or ""))
+            if len(staged_bundles) >= 2:
+                break
 
     # 2. Stage Shorts Queue (+ legacy backfill on D:\)
     staged_shorts: list[dict[str, Any]] = []

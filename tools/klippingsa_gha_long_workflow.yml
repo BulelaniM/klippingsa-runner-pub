@@ -108,6 +108,7 @@ jobs:
             pyyaml \
             requests \
             beautifulsoup4 \
+            edge-tts \
             isodate
           python -c "import kaggle; print('kaggle ok')"
 

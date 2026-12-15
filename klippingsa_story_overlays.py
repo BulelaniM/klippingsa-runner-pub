@@ -745,37 +745,38 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                                 cap_events[-1] = (cap_events[-1][0], round(target_end, 3), cap_events[-1][2])
                         for start, end, text in cap_events:
                             events.append((start, 0, f"Dialogue: 0,{_time(start)},{_time(end)},Caption,,0,0,0,,{text}"))
+                    thesis_raw = _safe_text(project.get("short_editorial_thesis"), 46) if smart_captions else ""
                     label = _safe_text(project.get("source_context_label"), 65)
                     if label:
                         if smart_captions:
                             clean_label = re.sub(r"\s*\|\s*\d{4}-\d{2}-\d{2}\s*$", "", label).strip() or label
                             label_end = min(output_end, output_start + 4.0)
-                            text = f"{{\\an7\\fs{max(26, int(h * .015))}\\bord3\\pos({max(54, int(w * .055))},{max(160, int(h * .105))})}}{clean_label}"
+                            lbl_y = max(116, int(h * .062)) if thesis_raw else max(160, int(h * .105))
+                            text = f"{{\\an7\\fs{max(26, int(h * .015))}\\bord3\\pos({max(54, int(w * .055))},{lbl_y})}}{clean_label}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(label_end)},Label,,0,0,0,,{text}"))
                         else:
                             label_end = min(output_end, output_start + 4)
                             text = f"{{\\an8\\fs{int(h * .025)}\\bord4\\pos({w // 2},{int(h * .09)})}}{label}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(label_end)},Label,,0,0,0,,{text}"))
                     if smart_captions:
+                        if thesis_raw:
+                            thesis_end = min(output_end, output_start + 3.6)
+                            thesis_y = max(172, int(h * 0.095))
+                            thesis_sz = max(30, int(h * 0.017))
+                            thesis_txt = f"{{\\an8\\fs{thesis_sz}\\1c&H0047D0FF&\\pos({w // 2},{thesis_y})\\fad(100,220)}}{thesis_raw.upper()}"
+                            events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(thesis_end)},Hook,,0,0,0,,{thesis_txt}"))
                         raw_headline = str(project.get("clip_headline") or "")
                         headline = _wrap_headline(
                             raw_headline.upper() if viral_style else raw_headline,
                             max_line=24 if viral_style else 24,
                             max_total=46 if viral_style else 54,
                         )
-                        if headline:
+                        if headline and (not thesis_raw or headline.replace("\n", " ").casefold() not in thesis_raw.casefold()):
                             head_end = min(output_end, output_start + (2.4 if viral_style else 3.5))
-                            head_y = int(h * (.132 if viral_style else .125))
+                            head_y = max(238, int(h * .145)) if thesis_raw else int(h * (.132 if viral_style else .125))
                             fade_tag = "\\fad(100,220)" if viral_style else ""
                             head_text = f"{{\\an8\\pos({w // 2},{head_y}){fade_tag}}}{headline}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(head_end)},Hook,,0,0,0,,{head_text}"))
-                        thesis_raw = _safe_text(project.get("short_editorial_thesis"), 46)
-                        if thesis_raw:
-                            thesis_end = min(output_end, output_start + 3.6)
-                            thesis_y = int(h * 0.068)
-                            thesis_sz = max(30, int(h * 0.017))
-                            thesis_txt = f"{{\\an8\\fs{thesis_sz}\\1c&H0047D0FF&\\pos({w // 2},{thesis_y})\\fad(100,220)}}{thesis_raw.upper()}"
-                            events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(thesis_end)},Hook,,0,0,0,,{thesis_txt}"))
                         debate_raw = _safe_text(project.get("short_debate_prompt"), 52)
                         if debate_raw and output_end - output_start >= 6.0:
                             deb_start = max(output_start + 3.8, round(output_end - 3.2, 3))
@@ -826,7 +827,7 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         except (TypeError, ValueError):
                             long_y_ratio = 0.85
                         max_y_ratio = 0.83 if os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1" else 0.89
-                        long_y_ratio = max(0.74, min(max_y_ratio, long_y_ratio))
+                        long_y_ratio = max(0.72, min(max_y_ratio, long_y_ratio))
                         ls_anchor = (w // 2, int(h * long_y_ratio))
                         dodge_spans = [
                             (float(sp[0]), float(sp[1]))
@@ -837,18 +838,27 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                             project.get("audio_dips_enabled") is True
                             or os.environ.get("SA_BOT_KLIPPINGSA_AUDIO_DIPS") == "1"
                         )
+                        full_profanity = bool(
+                            project.get("full_profanity_dips") is True
+                            or os.environ.get("SA_BOT_KLIPPINGSA_FULL_PROFANITY_DIPS") == "1"
+                        )
                         ls_extra = tuple(project.get("audio_dip_extra_terms") or ())
                         ls_groups = _word_groups(ls_words, max_chars=34, smart=True)
                         for g_i, group in enumerate(ls_groups):
                             g_mid = (float(group[0]["start"]) + float(group[-1]["end"])) * 0.5 - start
                             in_dodge = any((sp_s - 0.35) <= g_mid <= (sp_e + 0.35) for sp_s, sp_e in dodge_spans)
-                            grp_anchor = (w // 2, int(h * 0.68)) if in_dodge else ls_anchor
+                            grp_anchor = (w // 2, int(h * 0.67)) if in_dodge else ls_anchor
                             cap_evs = _caption_events(
                                 group, width=w, height=h, accent=accent, anchor=grp_anchor,
-                                mask_profanity=(ls_mask and float(group[0]["start"]) < 30.0),
+                                mask_profanity=(ls_mask and (full_profanity or float(group[0]["start"]) < 30.0)),
                                 mask_slurs=ls_mask,
                                 extra_dip_terms=ls_extra, viral_style=False,
                             )
+                            if cap_evs and in_dodge:
+                                cap_evs = [
+                                    (a, b, re.sub(r"^(\{[^}]*\})", r"\1{\\4c&HC8000000&\\3c&H00000000&\\bord5}", cap_txt, count=1))
+                                    for a, b, cap_txt in cap_evs
+                                ]
                             if cap_evs:
                                 next_lim = (float(ls_groups[g_i + 1][0]["start"]) - 0.04) if (g_i + 1 < len(ls_groups)) else (end - 0.04)
                                 last_s, last_e, last_t = cap_evs[-1]

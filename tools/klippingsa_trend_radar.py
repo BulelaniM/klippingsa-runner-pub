@@ -96,8 +96,10 @@ _STRICT_NOISE_RE = re.compile(
     r"school\s+calendar|financial(?:ly)?\s+responsible|galaxy\s+a27|datanairepayday|"
     r"canal\s+walk|telkom|samsungsa|outage|"
     r"uzalo|skeem\s+saam|generations|umkhokha|inimba|inyosi|nyala\s*o|telenovela|"
-    r"official\s+music\s+video|official\s+audio|lyric\s+video|full\s+album|album\s+stream|"
-    r"gta\s*[56]|minecraft|roblox|efootball|gameplay\s+walkthrough)\b|\s-\s*topic$)",
+    r"official\s+music\s+video|official\s+audio|audio\s+only|lyric\s+video|full\s+album|album\s+stream|"
+    r"gta\s*[56]|minecraft|roblox|efootball|gameplay\s+walkthrough|"
+    r"type\s+beat|instrumental|remix|visualizer|prod\.?\s+by)\b|"
+    r"\[free\]|\b[a-z0-9_]+(?:\s+[a-z0-9_]+){0,2}\s+x\s+[a-z0-9_]+(?:\s+[a-z0-9_]+){0,2}\s+x\s+[a-z0-9_]+\b|\s-\s*topic$)",
     re.IGNORECASE,
 )
 _UNSAFE_YPP_RE = re.compile(
@@ -121,7 +123,7 @@ _SA_CONTEXT_RE = re.compile(
 _FOREIGN_NON_SA_RE = re.compile(
     r"(?:🇳🇬|\b(?:nigeria(?:ns?)?|naija|tinubu|peter\s+obi|inec|naira|efcc|nollywood|lagos|abuja|"
     r"portable|gehgeh|honest\s+bunch|glitch\s+africa|very\s+dark\s+man|peller|carter\s+efe|"
-    r"bobrisky|speed\s+darlington|tunde\s+ednut|bachelor\s+fantake)\b)",
+    r"bobrisky|speed\s+darlington|tunde\s+ednut|bachelor\s+fantake|scru\s+face\s+jean)\b)",
     re.IGNORECASE,
 )
 _ENTERTAINMENT_DRAMA_RE = re.compile(
@@ -522,7 +524,7 @@ def _compact_search_query(raw_text: str, *, append_sa: bool = True) -> str:
     head = re.sub(r"[\"'“”‘’#/@|()\[\]&]+", " ", head)
     toks = [t for t in head.split() if len(t) >= 2 and t.casefold() not in {"and", "the", "for", "with"}]
     q = " ".join(toks[:5]).strip()
-    if q and ((append_sa and not _SA_CONTEXT_RE.search(q)) or len(toks) <= 1):
+    if q and not _SA_CONTEXT_RE.search(q) and (append_sa or len(toks) <= 1):
         q = f"{q} South Africa"
     return q[:64].strip()
 
@@ -785,9 +787,16 @@ def _ytdlp_flat_search(query: str, *, max_results: int = 10, this_week_only: boo
         targets.append(f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(q)}&sp=EgQIAhAB")
     targets.append(f"ytsearch{max(1, int(max_results))}:{q}")
 
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for target in targets:
         cmd = [
             "yt-dlp",
+            "--ignore-config",
+            "--no-cache-dir",
+            "--force-ipv4",
+            "--socket-timeout",
+            "15",
             "--flat-playlist",
             "--playlist-end",
             str(max(1, int(max_results))),
@@ -802,18 +811,23 @@ def _ytdlp_flat_search(query: str, *, max_results: int = 10, this_week_only: boo
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=22,
+                timeout=30,
                 check=False,
             )
             if proc.returncode != 0 or not proc.stdout.strip():
                 continue
             payload = json.loads(proc.stdout)
             entries = [e for e in (payload.get("entries") or []) if isinstance(e, dict)]
-            if entries:
-                return entries
+            for e in entries:
+                eid = str(e.get("id") or "").strip()
+                if eid and eid not in seen_ids:
+                    seen_ids.add(eid)
+                    merged.append(e)
+            if len(merged) >= 3:
+                return merged
         except Exception:
             continue
-    return []
+    return merged
 
 
 def _fetch_channel_rss_entries(channel_id: str) -> dict[str, dict[str, Any]]:
@@ -955,7 +969,7 @@ def discover_trending_youtube_clips(
         q, anchor = pair
         return q, anchor, _ytdlp_flat_search(q, max_results=max_results_per_topic, this_week_only=True)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for q, anchor, entries in pool.map(_search_worker, query_pairs):
             for ent in entries:
                 vid = str(ent.get("id") or "").strip()
