@@ -108,12 +108,15 @@ def _published_within(source, *, now, window_hours):
 
 
 def _passages(words, anchors, subject, review_anchors=(), *, min_seconds=6, max_seconds=45,
-              source_led=False, verified_audio_ends=()):
+              source_led=False, verified_audio_ends=(), clean_hooks_override=None):
     words = [word for word in words if float(word["end"]) > float(word["start"])]
     audio_ends = set(verified_audio_ends) if source_led else set()
     def terminal(word):
         return bool(END.search(word["word"].strip()) or round(float(word["end"]), 6) in audio_ends)
-    clean_hooks = source_led and os.environ.get("SA_BOT_KLIPPINGSA_CLEAN_HOOK_STARTS") == "1"
+    if clean_hooks_override is None:
+        clean_hooks = source_led and os.environ.get("SA_BOT_KLIPPINGSA_CLEAN_HOOK_STARTS") == "1"
+    else:
+        clean_hooks = bool(source_led and clean_hooks_override)
     allow_zero = bool(source_led and words and (
         not clean_hooks or float(words[0]["start"]) >= 0.4 or str(words[0]["word"]).strip()[:1].isupper()
     ))
@@ -338,7 +341,10 @@ def review_short(root, trace, *, editor=run, dialogue_batch=False):
     now = datetime.now(SAST)
     anchors = set().union(*(set(item.get("match_terms", [])) for item in trace["queries"]))
 
-    def _prepare_source_led(src, src_payload):
+    source_led_payloads = []
+    source_led_strict_only = [True]
+
+    def _prepare_source_led(src, src_payload, *, clean_hooks_override=None):
         src_rows = _transcript_rows(src_payload)
         source_led_rows[src["transcript_sha256"]] = src_rows
         if os.environ.get("SA_BOT_KLIPPINGSA_SEMANTIC_BOUNDARIES") == "1":
@@ -353,10 +359,26 @@ def review_short(root, trace, *, editor=run, dialogue_batch=False):
                 return None, {"status": "HOLD", "reason": "SOURCE_LED_AUDIO_BOUNDARY_FAILED",
                               "issue": type(exc).__name__, "rendered": []}
         source_led_max_s = 60
+        added = []
         for sc, st, en, txt in _passages(
                 src_rows, set(), set(), min_seconds=30, max_seconds=source_led_max_s, source_led=True,
-                verified_audio_ends=audio_ends):
-            source_led_candidates.append({"score": sc, "source": src, "start": st, "end": en, "text": txt})
+                verified_audio_ends=audio_ends, clean_hooks_override=clean_hooks_override):
+            added.append({"score": sc, "source": src, "start": st, "end": en, "text": txt})
+        if (
+            not added
+            and clean_hooks_override is None
+            and os.environ.get("SA_BOT_KLIPPINGSA_CLEAN_HOOK_STARTS") == "1"
+        ):
+            for sc, st, en, txt in _passages(
+                    src_rows, set(), set(), min_seconds=30, max_seconds=source_led_max_s, source_led=True,
+                    verified_audio_ends=audio_ends, clean_hooks_override=False):
+                added.append({"score": sc, "source": src, "start": st, "end": en, "text": txt})
+            if added:
+                source_led_strict_only[0] = False
+        elif clean_hooks_override is False:
+            source_led_strict_only[0] = False
+        source_led_candidates.extend(added)
+        source_led_payloads.append((src, src_payload))
         return src, None
 
     primary_only = os.environ.get("SA_BOT_KLIPPINGSA_PRIMARY_STUDIOS_ONLY") == "1"
@@ -511,10 +533,39 @@ def review_short(root, trace, *, editor=run, dialogue_batch=False):
                 return True
             return False
 
+        def _retry_relaxed_hooks(first_exc):
+            if not source_led_strict_only[0] or os.environ.get("SA_BOT_KLIPPINGSA_CLEAN_HOOK_STARTS") != "1":
+                return False
+            issue_code = (str(first_exc) if str(first_exc).startswith(("SOURCE_LED_", "SEMANTIC_BOUNDARY_"))
+                          else type(first_exc).__name__)
+            if issue_code not in {
+                    "SOURCE_LED_CONTEXT_MISSING",
+                    "SOURCE_LED_SELECTION_COUNT_INVALID",
+                    "SOURCE_LED_NO_COMPLETE_CANDIDATES",
+                    "SOURCE_LED_SETUP_PAYOFF_EVIDENCE_MISSING",
+                    "SOURCE_LED_SUPPORTING_QUOTE_UNGROUNDED"}:
+                return False
+            prev_keys = {(c["source"]["media_sha256"], round(float(c["start"]), 3), round(float(c["end"]), 3))
+                         for c in source_led_candidates}
+            rebuilt = []
+            for src, src_payload in source_led_payloads:
+                src_rows = source_led_rows.get(src["transcript_sha256"]) or _transcript_rows(src_payload)
+                for sc, st, en, txt in _passages(
+                        src_rows, set(), set(), min_seconds=30, max_seconds=60, source_led=True,
+                        clean_hooks_override=False):
+                    rebuilt.append({"score": sc, "source": src, "start": st, "end": en, "text": txt})
+            new_keys = {(c["source"]["media_sha256"], round(float(c["start"]), 3), round(float(c["end"]), 3))
+                        for c in rebuilt}
+            if not rebuilt or new_keys.issubset(prev_keys):
+                return False
+            source_led_strict_only[0] = False
+            source_led_candidates[:] = rebuilt
+            return True
+
         try:
             _run_source_led_selection()
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            if _retry_alt_window(exc):
+            if _retry_alt_window(exc) or _retry_relaxed_hooks(exc):
                 try:
                     semantic_boundary_selection = None
                     source_led_selection = None

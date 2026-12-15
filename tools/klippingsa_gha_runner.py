@@ -2091,23 +2091,49 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
             mm = qr_media0.get("multimodal_review") or {}
             av_score = mm.get("total")
             qr_findings = qr.get("findings") or []
+            sl_issue = res.get("source_led_issue")
+            sl_report = res.get("source_led_selection_report")
             hold_reason = (
                 res.get("reason")
-                or res.get("source_led_issue")
+                or sl_issue
                 or mm.get("reason")
                 or (", ".join(str(f.get("code") or f.get("message") or "") for f in qr_findings if isinstance(f, dict)) or None)
             )
             print(
                 f"[cloud] review_short_done vid={vid} status={res.get('status')} ready={res.get('production_ready')} "
-                f"av_score={av_score} mm_status={mm.get('status')} reason={hold_reason} elapsed={time.monotonic()-c_t0:.1f}s",
+                f"av_score={av_score} mm_status={mm.get('status')} reason={hold_reason} issue={sl_issue} elapsed={time.monotonic()-c_t0:.1f}s",
                 flush=True,
             )
+            sl_diag: dict[str, Any] = {}
+            if sl_report:
+                try:
+                    rpt = json.loads(Path(str(sl_report)).read_text("utf-8"))
+                    resp_obj = rpt.get("response") or {}
+                    resp_body = {}
+                    if isinstance(resp_obj.get("content"), str) and resp_obj["content"].strip().startswith("{"):
+                        try:
+                            resp_body = json.loads(resp_obj["content"])
+                        except Exception:
+                            resp_body = {}
+                    sl_diag = {
+                        "candidate_count": rpt.get("candidate_count"),
+                        "validation_issue": rpt.get("validation_issue"),
+                        "editorial_category": resp_body.get("editorial_category"),
+                        "missing_context": resp_body.get("missing_context"),
+                        "rejection_reason": str(resp_body.get("rejection_reason") or "")[:160],
+                        "provider_errors": rpt.get("provider_errors"),
+                    }
+                    print(f"[cloud] source_led_diag vid={vid} diag={json.dumps(sl_diag, ensure_ascii=False)}", flush=True)
+                except Exception:
+                    pass
             if not rendered or res.get("production_ready") is not True:
                 attempts.append({
                     "vid": vid,
                     "stage": "render_or_av",
                     "status": res.get("status"),
                     "reason": hold_reason,
+                    "source_led_issue": sl_issue,
+                    "source_led_diag": sl_diag or None,
                     "av_score": av_score,
                     "mm_attempts": mm.get("attempts"),
                 })

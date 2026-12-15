@@ -506,7 +506,15 @@ def _call_multimodal_selector(root, messages, candidates):
             "thinkingConfig": {"thinkingLevel": "LOW"},
         },
     }
-    cascade = [model] + [m for m in klippingsa_gemini_pool.DEFAULT_MODEL_CASCADE if m != model] if model else list(klippingsa_gemini_pool.DEFAULT_MODEL_CASCADE)
+    raw_cascade = [model] if model else []
+    raw_cascade.extend(
+        m for m in (*klippingsa_gemini_pool.WORKING_FREE_MODELS, *klippingsa_gemini_pool.DEFAULT_MODEL_CASCADE)
+        if m != model
+    )
+    cascade = [
+        m for m in dict.fromkeys(raw_cascade)
+        if re.search(r"gemini-(?:3|[4-9])", m, re.I)
+    ] or ["gemini-3-flash-preview"]
     try:
         raw, used_model, _used_k = klippingsa_gemini_pool.generate_content(
             body,
@@ -650,6 +658,58 @@ def validate_selection(content: str, candidates: list[dict], *, rows_by_transcri
             "supporting_quotes": selections[0]["supporting_quotes"]}
 
 
+def _call_gemini_pool_text_fallback(root, messages):
+    """Rotate across the Gemini key pool with gemini-3+-flash if LLMRouter fails on a single key."""
+    if os.environ.get("SA_BOT_KLIPPINGSA_SOURCE_LED_FREE_LLM_AUTHORIZED") != "1":
+        return None
+    configured_gemini = str(os.environ.get("GEMINI_MODEL", "gemini-3.8-flash") or "").strip()
+    if not re.match(r"^gemini-(?:3(?:\.\d+)?|[4-9](?:\.\d+)?)-flash(?:[-.]|$)", configured_gemini, re.I):
+        return None
+    from dotenv import dotenv_values
+    from klippingsa_story_paths import Storage
+
+    storage = Storage(root)
+    credentials = dotenv_values(storage.root / ".env")
+    paid_authorized = os.environ.get("SA_BOT_KLIPPINGSA_PAID_GEMINI") == "1"
+    paid_key = str(os.environ.get("KLIPPINGSA_PAID_GEMINI_API_KEY") or credentials.get("KLIPPINGSA_PAID_GEMINI_API_KEY") or "").strip()
+    free_key = str(os.environ.get("GEMINI_API_KEY") or credentials.get("GEMINI_API_KEY") or "").strip()
+    primary = paid_key if (paid_authorized and paid_key) else free_key
+    pool_keys = klippingsa_gemini_pool.get_api_keys(primary, env_file=storage.root / ".env")
+    if not pool_keys:
+        return None
+    prompt_text = "\n\n".join(f"{str(m.get('role', 'user')).upper()}: {m.get('content', '')}" for m in messages)
+    body = {
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": _selection_json_schema(),
+            "thinkingConfig": {"thinkingLevel": "LOW"},
+        },
+    }
+    raw_models = [configured_gemini, *klippingsa_gemini_pool.WORKING_FREE_MODELS]
+    models = [
+        m for m in dict.fromkeys(raw_models)
+        if re.match(r"^gemini-(?:3(?:\.\d+)?|[4-9](?:\.\d+)?)-flash(?:[-.]|$)", m, re.I)
+    ] or ["gemini-3-flash-preview"]
+    try:
+        raw, used_model, _used_k = klippingsa_gemini_pool.generate_content(
+            body,
+            primary_key=pool_keys[0],
+            models=models,
+            timeout=90.0,
+            env_file=storage.root / ".env",
+        )
+        content = klippingsa_gemini_pool.extract_text(raw)
+        if not content.strip():
+            return None
+        json.loads(content)
+        return {"provider": "gemini_flash", "model": used_model, "content": content}
+    except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError, RuntimeError):
+        return None
+
+
 def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, rows_by_transcript=None,
            dialogue_batch=False):
     candidates = contextual_candidates(raw_candidates)
@@ -671,15 +731,19 @@ def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, r
         try:
             response = call(messages)
         except RuntimeError as exc:
-            write_json(proof, {"status": "PROVIDER_UNAVAILABLE", "messages": messages,
-                               "candidate_count": len(candidates),
-                               "provider_errors": getattr(exc, "provider_errors", []),
-                               "safe_retry": getattr(exc, "safe_retry", None)})
-            held = ValueError("SOURCE_LED_PROVIDER_UNAVAILABLE")
-            held.provider_errors = getattr(exc, "provider_errors", [])
-            held.safe_retry = getattr(exc, "safe_retry", None)
-            held.selection_report = str(proof)
-            raise held from exc
+            pool_resp = _call_gemini_pool_text_fallback(root, messages) if router_call is None else None
+            if pool_resp is not None:
+                response = pool_resp
+            else:
+                write_json(proof, {"status": "PROVIDER_UNAVAILABLE", "messages": messages,
+                                   "candidate_count": len(candidates),
+                                   "provider_errors": getattr(exc, "provider_errors", []),
+                                   "safe_retry": getattr(exc, "safe_retry", None)})
+                held = ValueError("SOURCE_LED_PROVIDER_UNAVAILABLE")
+                held.provider_errors = getattr(exc, "provider_errors", [])
+                held.safe_retry = getattr(exc, "safe_retry", None)
+                held.selection_report = str(proof)
+                raise held from exc
     write_json(proof, {"status": "RESPONSE_RECEIVED", "messages": messages,
                        "candidate_count": len(candidates), "response": response})
     if not isinstance(response, dict) or not isinstance(response.get("content"), str):
@@ -697,23 +761,29 @@ def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, r
         if mm_response is not None and str(exc) in {
             "SOURCE_LED_SUPPORTING_QUOTE_UNGROUNDED",
             "SOURCE_LED_CANDIDATE_ID_INVALID",
+            "SOURCE_LED_SETUP_PAYOFF_EVIDENCE_MISSING",
         }:
+            fb_response = None
             try:
                 fb_response = _call_authorized_router(root, messages)
-                fb_model = str(fb_response.get("model", ""))
-                if (isinstance(fb_response, dict) and isinstance(fb_response.get("content"), str)
-                        and fb_response.get("provider") in {"gemini_flash", "groq"}):
-                    validated = validate_selection(fb_response["content"], candidates,
-                                                   rows_by_transcript=rows_by_transcript or {},
-                                                   dialogue_batch=dialogue_batch)
-                    write_json(proof, {"status": "RESPONSE_RECEIVED_FALLBACK", "messages": messages,
-                                       "candidate_count": len(candidates), "multimodal_issue": str(exc),
-                                       "response": fb_response})
-                    validated["provider"] = fb_response["provider"]
-                    validated["model"] = fb_model
-                    return validated
             except (RuntimeError, ValueError):
-                pass
+                fb_response = _call_gemini_pool_text_fallback(root, messages)
+            if fb_response is not None:
+                try:
+                    fb_model = str(fb_response.get("model", ""))
+                    if (isinstance(fb_response, dict) and isinstance(fb_response.get("content"), str)
+                            and fb_response.get("provider") in {"gemini_flash", "groq"}):
+                        validated = validate_selection(fb_response["content"], candidates,
+                                                       rows_by_transcript=rows_by_transcript or {},
+                                                       dialogue_batch=dialogue_batch)
+                        write_json(proof, {"status": "RESPONSE_RECEIVED_FALLBACK", "messages": messages,
+                                           "candidate_count": len(candidates), "multimodal_issue": str(exc),
+                                           "response": fb_response})
+                        validated["provider"] = fb_response["provider"]
+                        validated["model"] = fb_model
+                        return validated
+                except (RuntimeError, ValueError):
+                    pass
         write_json(proof, {"status": "SELECTION_HELD", "messages": messages,
                            "candidate_count": len(candidates), "response": response,
                            "validation_issue": str(exc)})
