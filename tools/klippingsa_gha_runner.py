@@ -403,6 +403,7 @@ def _patch_cloud_runtime() -> _CloudStorage:
         "SA_BOT_KLIPPINGSA_VIRAL_CAPTION_STYLE": "1",
         "SA_BOT_KLIPPINGSA_CLEAN_HOOK_STARTS": "1",
         "SA_BOT_KLIPPINGSA_AUDIO_DIPS": "1",
+        "SA_BOT_KLIPPINGSA_FULL_PROFANITY_DIPS": "1",
         "SA_BOT_KLIPPINGSA_VIRAL_INSERTS": "1",
         "SA_BOT_KLIPPINGSA_VIRAL_AUDIO_BED": "0",
         "SA_BOT_KLIPPINGSA_JUMP_CUT_SILENCES": "0",
@@ -1956,6 +1957,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
     storage = _patch_cloud_runtime()
     persist = PERSIST_ROOT
     state_dir = persist / "state"
+    (state_dir / "latest_short_preview.jpg").unlink(missing_ok=True)
     import klippingsa_neural_director as nd
     import klippingsa_story_first as story_first
     from sources.klippingsa_trace_short import review_short
@@ -2122,6 +2124,38 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
             mm = qr_media0.get("multimodal_review") or {}
             av_score = mm.get("total")
             qr_findings = qr.get("findings") or []
+            av_findings = [
+                {
+                    k: f[k]
+                    for k in ("code", "severity", "start", "end", "message", "kind")
+                    if k in f and f[k] is not None
+                }
+                for f in qr_findings
+                if isinstance(f, dict)
+            ][:10]
+            mm_resp = mm.get("response") if isinstance(mm.get("response"), dict) else {}
+            mm_summary = {
+                "status": mm.get("status"),
+                "total": av_score,
+                "model_used": mm.get("model_used"),
+                "reason": mm.get("reason") or mm_resp.get("reason"),
+                "hard_gate_failures": mm_resp.get("hard_gate_failures"),
+                "rubric_scores": {
+                    k: v.get("score")
+                    for k, v in (mm.get("rubric") or {}).items()
+                    if isinstance(v, dict)
+                },
+                "critical_or_major_obs": [
+                    {
+                        "start": o.get("start"),
+                        "end": o.get("end"),
+                        "severity": o.get("severity"),
+                        "text": str(o.get("text") or "")[:120],
+                    }
+                    for o in (mm.get("observations") or [])
+                    if isinstance(o, dict) and o.get("severity") in ("critical", "major")
+                ][:5],
+            } if (mm or av_findings) else None
             sl_issue = res.get("source_led_issue")
             sl_report = res.get("source_led_selection_report")
             hold_reason = (
@@ -2135,6 +2169,12 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                 f"av_score={av_score} mm_status={mm.get('status')} reason={hold_reason} issue={sl_issue} elapsed={time.monotonic()-c_t0:.1f}s",
                 flush=True,
             )
+            if not rendered or res.get("production_ready") is not True:
+                print(
+                    f"[cloud] short_hold_diag vid={vid} av_findings={json.dumps(av_findings, ensure_ascii=False)} "
+                    f"mm_summary={json.dumps(mm_summary, ensure_ascii=False)}",
+                    flush=True,
+                )
             sl_diag: dict[str, Any] = {}
             if sl_report:
                 try:
@@ -2166,6 +2206,8 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                     "source_led_issue": sl_issue,
                     "source_led_diag": sl_diag or None,
                     "av_score": av_score,
+                    "av_findings": av_findings or None,
+                    "mm_summary": mm_summary,
                     "mm_attempts": mm.get("attempts"),
                 })
                 _record_recent_hold(persist, recent_holds, vid=vid, reason=hold_reason, av_score=av_score)
@@ -2182,14 +2224,24 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                 source_title=str(src0.get("public_title") or ""),
             )
             if not trans_ok:
-                attempts.append({"vid": vid, "stage": "transformative_short_gate", "status": "HOLD", "reason": trans_reason})
+                print(
+                    f"[cloud] short_hold_diag vid={vid} stage=transformative_short_gate reason={trans_reason} "
+                    f"av_findings={json.dumps(av_findings, ensure_ascii=False)} mm_summary={json.dumps(mm_summary, ensure_ascii=False)}",
+                    flush=True,
+                )
+                attempts.append({"vid": vid, "stage": "transformative_short_gate", "status": "HOLD", "reason": trans_reason, "av_findings": av_findings or None, "mm_summary": mm_summary})
                 _record_recent_hold(persist, recent_holds, vid=vid, reason=trans_reason, av_score=av_score)
                 _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
                 continue
             min_av_score = float(os.environ.get("SA_BOT_KLIPPINGSA_HARSH_AV_MIN_SCORE") or 70)
             if float(av_score or 0) < min_av_score:
                 fail_tag = f"harsh_av_below_{int(min_av_score)}"
-                attempts.append({"vid": vid, "stage": "harsh_av_score", "status": "HOLD", "av_score": av_score})
+                print(
+                    f"[cloud] short_hold_diag vid={vid} stage=harsh_av_score reason={fail_tag} "
+                    f"av_findings={json.dumps(av_findings, ensure_ascii=False)} mm_summary={json.dumps(mm_summary, ensure_ascii=False)}",
+                    flush=True,
+                )
+                attempts.append({"vid": vid, "stage": "harsh_av_score", "status": "HOLD", "av_score": av_score, "av_findings": av_findings or None, "mm_summary": mm_summary})
                 _record_recent_hold(persist, recent_holds, vid=vid, reason=fail_tag, av_score=av_score)
                 _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
                 continue

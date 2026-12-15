@@ -711,6 +711,151 @@ def _call_gemini_pool_text_fallback(root, messages):
         return None
 
 
+def _recover_supporting_quotes_selection(
+    content: str,
+    candidates: list[dict],
+    *,
+    rows_by_transcript: dict,
+    dialogue_batch: bool = False,
+):
+    """Snap paraphrased/punctuation-drifted supporting quotes to verbatim transcript words in the chosen candidate."""
+    try:
+        result = json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    if (
+        result.get("editorial_category") != "CONVERSATIONAL_STORY_OR_DEBATE"
+        or result.get("is_promotion_or_announcement") is not False
+        or result.get("missing_context") is not False
+    ):
+        return None
+    rationale = result.get("editorial_rationale")
+    if (
+        not isinstance(rationale, str)
+        or not rationale.strip()
+        or len(rationale.strip()) > 240
+        or "\n" in rationale
+        or "\r" in rationale
+        or len(re.findall(r"[.!?](?:\s|$)", rationale.strip())) > 1
+    ):
+        return None
+    selected_ids = result.get("selected_candidate_ids")
+    required_count = 2 if dialogue_batch else 1
+    if (
+        not isinstance(selected_ids, list)
+        or len(selected_ids) != required_count
+        or any(not isinstance(item, str) for item in selected_ids)
+        or len(set(selected_ids)) != len(selected_ids)
+    ):
+        return None
+    by_id = {c["candidate_id"]: c for c in candidates}
+    selected = [by_id.get(item) for item in selected_ids]
+    if any(c is None for c in selected):
+        return None
+    source = selected[0]["source"]
+    if (
+        result.get("source_sha256") != source["media_sha256"]
+        or result.get("transcript_sha256") != source["transcript_sha256"]
+    ):
+        return None
+    topic = result.get("neutral_topic")
+    subject_payoff = result.get("self_contained_subject_payoff")
+    if not isinstance(topic, str) or not topic.strip() or not isinstance(subject_payoff, str) or not subject_payoff.strip():
+        return None
+    quotes = result.get("supporting_quotes")
+    if not isinstance(quotes, list) or len(quotes) < 2 * required_count:
+        return None
+    rows = rows_by_transcript.get(source["transcript_sha256"])
+    if not isinstance(rows, list):
+        return None
+
+    sorted_rows = sorted(rows, key=lambda item: (float(item["start"]), float(item["end"])))
+
+    def _pick_verbatim(slice_rows: list[dict], hint_quote: str, cand_s: float, cand_e: float):
+        if len(slice_rows) < 4:
+            return None
+        slice_lo = float(slice_rows[0]["start"])
+        slice_hi = float(slice_rows[-1]["end"])
+        if hint_quote:
+            exact = _exact_quote_bounds(rows, hint_quote, max(cand_s, slice_lo), min(cand_e, slice_hi))
+            if exact:
+                return hint_quote, exact
+        hint_toks = set(_norm(hint_quote).split())
+        best = None
+        for span_len in (6, 5, 4):
+            if len(slice_rows) < span_len:
+                continue
+            for idx in range(len(slice_rows) - span_len + 1):
+                sub = slice_rows[idx : idx + span_len]
+                phrase = " ".join(str(r.get("word", r.get("text", ""))).strip() for r in sub).strip()
+                norm_toks = _norm(phrase).split()
+                if len(norm_toks) < 4:
+                    continue
+                overlap = len(hint_toks.intersection(norm_toks))
+                bounds = _exact_quote_bounds(rows, phrase, cand_s, cand_e)
+                if not bounds:
+                    continue
+                score = (overlap, 1 if span_len in (5, 6) else 0, -idx)
+                if best is None or score > best[0]:
+                    best = (score, phrase, bounds)
+        if best is not None:
+            return best[1], best[2]
+        return None
+
+    repaired_quotes = []
+    for candidate in selected:
+        cid = candidate["candidate_id"]
+        cand_s, cand_e = float(candidate["start"]), float(candidate["end"])
+        cand_quotes = [
+            q for q in quotes
+            if isinstance(q, dict)
+            and (q.get("candidate_id") == cid or (not dialogue_batch and q.get("role") in {"setup", "payoff"}))
+        ]
+        hints = {str(q.get("role")): str(q.get("quote") or "") for q in cand_quotes if q.get("role") in {"setup", "payoff"}}
+        if set(hints) != {"setup", "payoff"}:
+            return None
+        win_rows = [
+            r for r in sorted_rows
+            if cand_s <= float(r["start"]) <= float(r["end"]) <= cand_e
+            and _norm(r.get("word", r.get("text", ""))).split()
+        ]
+        if len(win_rows) < 8:
+            return None
+        mid_idx = max(4, min(len(win_rows) - 4, len(win_rows) // 2))
+        setup_res = _pick_verbatim(win_rows[:mid_idx], hints["setup"], cand_s, cand_e)
+        if setup_res is None:
+            return None
+        setup_q, setup_bounds = setup_res
+        payoff_slice = [r for r in win_rows if float(r["start"]) >= float(setup_bounds["end"])]
+        if len(payoff_slice) < 4:
+            setup_res = _pick_verbatim(win_rows[: len(win_rows) - 4], hints["setup"], cand_s, cand_e)
+            if setup_res is None:
+                return None
+            setup_q, setup_bounds = setup_res
+            payoff_slice = [r for r in win_rows if float(r["start"]) >= float(setup_bounds["end"])]
+        payoff_res = _pick_verbatim(payoff_slice, hints["payoff"], cand_s, cand_e)
+        if payoff_res is None:
+            return None
+        payoff_q, _payoff_bounds = payoff_res
+        repaired_quotes.append({"candidate_id": cid, "role": "setup", "quote": setup_q})
+        repaired_quotes.append({"candidate_id": cid, "role": "payoff", "quote": payoff_q})
+
+    repaired = {**result, "supporting_quotes": repaired_quotes}
+    try:
+        validated = validate_selection(
+            json.dumps(repaired),
+            candidates,
+            rows_by_transcript=rows_by_transcript,
+            dialogue_batch=dialogue_batch,
+        )
+        validated["supporting_quotes_recovered"] = True
+        return validated
+    except ValueError:
+        return None
+
+
 def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, rows_by_transcript=None,
            dialogue_batch=False):
     candidates = contextual_candidates(raw_candidates)
@@ -759,12 +904,13 @@ def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, r
                                        rows_by_transcript=rows_by_transcript or {},
                                        dialogue_batch=dialogue_batch)
     except ValueError as exc:
+        fb_response = None
+        fb_exc = None
         if mm_response is not None and str(exc) in {
             "SOURCE_LED_SUPPORTING_QUOTE_UNGROUNDED",
             "SOURCE_LED_CANDIDATE_ID_INVALID",
             "SOURCE_LED_SETUP_PAYOFF_EVIDENCE_MISSING",
         }:
-            fb_response = None
             try:
                 fb_response = _call_authorized_router(root, messages)
             except (RuntimeError, ValueError):
@@ -783,8 +929,66 @@ def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, r
                         validated["provider"] = fb_response["provider"]
                         validated["model"] = fb_model
                         return validated
-                except (RuntimeError, ValueError):
+                except ValueError as inner_exc:
+                    fb_exc = inner_exc
+                except RuntimeError:
                     pass
+        if str(exc) == "SOURCE_LED_SUPPORTING_QUOTE_UNGROUNDED" or (
+            fb_exc is not None and str(fb_exc) == "SOURCE_LED_SUPPORTING_QUOTE_UNGROUNDED"
+        ):
+            for cand_resp in ([fb_response, response] if fb_response is not None else [response]):
+                if isinstance(cand_resp, dict) and isinstance(cand_resp.get("content"), str):
+                    recovered = _recover_supporting_quotes_selection(
+                        cand_resp["content"],
+                        candidates,
+                        rows_by_transcript=rows_by_transcript or {},
+                        dialogue_batch=dialogue_batch,
+                    )
+                    if recovered is not None:
+                        write_json(proof, {"status": "RESPONSE_RECOVERED_QUOTES", "messages": messages,
+                                           "candidate_count": len(candidates), "multimodal_issue": str(exc),
+                                           "response": cand_resp})
+                        recovered["provider"] = cand_resp.get("provider", response["provider"])
+                        recovered["model"] = str(cand_resp.get("model") or model)
+                        return recovered
+        if (
+            len(candidates) >= 6
+            and not dialogue_batch
+            and str(exc) in {"SOURCE_LED_SUPPORTING_QUOTE_UNGROUNDED", "SOURCE_LED_CANDIDATE_ID_INVALID"}
+        ):
+            try:
+                bad_ids = set(json.loads(response["content"]).get("selected_candidate_ids") or [])
+            except Exception:
+                bad_ids = set()
+            alt_candidates = [c for c in candidates if c.get("candidate_id") not in bad_ids]
+            if alt_candidates:
+                alt_messages = _prompt(trace, alt_candidates, rows_by_transcript, dialogue_batch=dialogue_batch)
+                alt_call = router_call or (lambda msgs: _call_authorized_router(root, msgs))
+                alt_resp = None
+                try:
+                    alt_resp = alt_call(alt_messages)
+                except RuntimeError:
+                    alt_resp = _call_gemini_pool_text_fallback(root, alt_messages) if router_call is None else None
+                if (isinstance(alt_resp, dict) and isinstance(alt_resp.get("content"), str)
+                        and alt_resp.get("provider") in {"gemini_flash", "groq"}):
+                    try:
+                        validated = validate_selection(alt_resp["content"], alt_candidates,
+                                                       rows_by_transcript=rows_by_transcript or {},
+                                                       dialogue_batch=dialogue_batch)
+                    except ValueError:
+                        validated = _recover_supporting_quotes_selection(
+                            alt_resp["content"],
+                            alt_candidates,
+                            rows_by_transcript=rows_by_transcript or {},
+                            dialogue_batch=dialogue_batch,
+                        )
+                    if validated is not None:
+                        write_json(proof, {"status": "RESPONSE_RETRIED_NEXT_CANDIDATE", "messages": alt_messages,
+                                           "candidate_count": len(alt_candidates), "prior_issue": str(exc),
+                                           "response": alt_resp})
+                        validated["provider"] = alt_resp["provider"]
+                        validated["model"] = str(alt_resp.get("model") or "")
+                        return validated
         write_json(proof, {"status": "SELECTION_HELD", "messages": messages,
                            "candidate_count": len(candidates), "response": response,
                            "validation_issue": str(exc)})

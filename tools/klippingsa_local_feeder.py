@@ -669,8 +669,9 @@ def _prefetch_transcript_json(
             if attempt == 1:
                 def _run_with_extractor_args(cmd: list[str], **kw: Any) -> Any:
                     patched = list(cmd)
-                    if "--extractor-args" not in patched and len(patched) >= 2:
-                        patched = [patched[0], "--extractor-args", "youtube:player_client=web_safari,web", *patched[1:]]
+                    extra = ["--ignore-no-formats-error", "--extractor-args", "youtube:player_client=web_safari,web"]
+                    if len(patched) >= 2:
+                        patched = [patched[0], *extra, *patched[1:]]
                     return subprocess.run(patched, **kw)
 
                 call_kwargs["run"] = _run_with_extractor_args
@@ -867,6 +868,80 @@ def _synthesize_fallback_bundles_from_staged(
     return out_bundles
 
 
+def _backfill_shorts_from_staged_long(
+    staged_shorts: list[dict[str, Any]],
+    *,
+    staged_long: list[dict[str, Any]],
+    long_cache_root: Path,
+    max_shorts: int,
+    seen_short_vids: set[str],
+    seen_urls: set[str],
+    seen_titles: set[str],
+    rejected_vids: dict[str, Any],
+    now_ts: float,
+    sr: Any,
+    lr: Any,
+    require_hd_fn: Any,
+) -> list[dict[str, Any]]:
+    """Backfill Shorts queue from verified 1080p drama clips in staged_long / cache/long."""
+    if len(staged_shorts) >= max_shorts:
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    seen_local = set(seen_short_vids)
+
+    def _consider(vid: str, cache_dir: Path, meta: dict[str, Any]) -> None:
+        if not vid or vid in seen_local or vid in rejected_vids:
+            return
+        mp4_p = cache_dir / f"{vid}_1080p.mp4"
+        if not mp4_p.is_file():
+            return
+        url = str(meta.get("url") or f"https://www.youtube.com/watch?v={vid}").strip()
+        title = str(meta.get("public_title") or meta.get("title") or "").strip()
+        pub = str(meta.get("publisher") or meta.get("channel") or "").strip()
+        cid = str(meta.get("channel_id") or meta.get("publisher_id") or "").strip()
+        pub_at = str(meta.get("published_at") or meta.get("published") or "")
+        if (
+            not title
+            or url in seen_urls
+            or title.casefold() in seen_titles
+            or not _is_fresh_pub(pub_at, max_days=7.0, now_ts=now_ts)
+            or _is_excluded_feeder_source(pub, title, cid, sr=sr, lr=lr)
+            or sr._is_off_niche_title(title)
+            or sr._NON_CLIP_TRENDING_RE.search(title)
+            or sr._NON_CLIP_TRENDING_RE.search(pub)
+            or int(meta.get("drama_score") or 75) < 60
+        ):
+            return
+        try:
+            require_hd_fn(mp4_p)
+        except Exception:
+            return
+        seen_local.add(vid)
+        smeta = dict(meta)
+        smeta["backfilled_from"] = "staged_long"
+        candidates.append({"vid": vid, "mp4": mp4_p, "meta": smeta, "polished": None})
+
+    for row in staged_long:
+        _consider(str(row.get("vid") or "").strip(), Path(row["cache_dir"]), dict(row["meta"]))
+    if len(staged_shorts) + len(candidates) < max_shorts and long_cache_root.is_dir():
+        for mp in sorted(long_cache_root.glob("*/meta.json")):
+            try:
+                _consider(mp.parent.name.strip(), mp.parent, json.loads(mp.read_text("utf-8")))
+            except Exception:
+                continue
+
+    added: list[dict[str, Any]] = []
+    for row in candidates:
+        if len(staged_shorts) >= max_shorts:
+            break
+        staged_shorts.append(row)
+        seen_short_vids.add(row["vid"])
+        added.append(row)
+        print(f"[feeder] short_backfill_from_long vid={row['vid']} pub={row['meta'].get('publisher')!r}", flush=True)
+    return added
+
+
 def _merge_unique_candidates(primary: list[dict[str, Any]], secondary: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
     seen_vids: set[str] = set()
@@ -941,45 +1016,10 @@ def run_feeder(
     dna = json.loads(dna_path.read_text("utf-8")) if dna_path.is_file() else {}
     director = nd.KlippingSANeuralDirector(FEEDER_ROOT / "state", dna=dna)
 
-    # 1. Zero-quota SA Entertainment Trend Radar + Clean 1080p Slices
+    # 1. Zero-quota SA Entertainment Trend Radar + Watchlist Seed Bundle Discovery
     fire_topics = tr.fetch_live_sa_trends(max_topics=12, state_dir=FEEDER_ROOT / "state")
     if not (fire_topics.get("hot_topics") or fire_topics.get("search_queries")):
         fire_topics = lr._fetch_sa_fire_topics_live(FEEDER_ROOT / "state")
-    radar_res = tr.discover_trending_youtube_clips(
-        fire_topics,
-        max_age_hours=96.0,
-        max_results_per_topic=12,
-        max_total=36,
-        max_queries=10,
-        yt=yt_no_search,
-        seen_urls=seen_urls,
-        seen_titles=seen_titles,
-        seen_vids=set(rejected_vids.keys()) | set(getattr(sr, "CONTROL_IDS", ())),
-    )
-    if len(radar_res.get("story_bundles") or []) == 0:
-        wide_radar = tr.discover_trending_youtube_clips(
-            fire_topics,
-            max_age_hours=144.0,
-            max_results_per_topic=12,
-            max_total=36,
-            max_queries=6,
-            yt=yt_no_search,
-            seen_urls=seen_urls,
-            seen_titles=seen_titles,
-            seen_vids=set(rejected_vids.keys()) | set(getattr(sr, "CONTROL_IDS", ())),
-        )
-        if wide_radar.get("story_bundles"):
-            radar_res["story_bundles"] = wide_radar["story_bundles"]
-        radar_res["clips"] = _merge_unique_candidates(list(radar_res.get("clips") or []), list(wide_radar.get("clips") or []))
-        radar_res["long_candidates"] = _merge_unique_candidates(list(radar_res.get("long_candidates") or []), list(wide_radar.get("long_candidates") or []))
-        radar_res["short_candidates"] = _merge_unique_candidates(list(radar_res.get("short_candidates") or []), list(wide_radar.get("short_candidates") or []))
-    print(
-        f"[feeder] trend_radar topics={len(fire_topics.get('hot_topics') or [])} "
-        f"long={len(radar_res.get('long_candidates') or [])} "
-        f"short={len(radar_res.get('short_candidates') or [])} "
-        f"bundles={len(radar_res.get('story_bundles') or [])}",
-        flush=True,
-    )
 
     wl_long_cands = lr._discover_long_candidates(
         yt_no_search,
@@ -989,6 +1029,33 @@ def run_feeder(
         fire_topics=fire_topics,
         use_viral_search=False,
     )
+    raw_short_cands = sr._discover_fresh_candidates(
+        yt_no_search,
+        seen_urls=seen_urls,
+        seen_titles=seen_titles,
+        max_candidates=24,
+        fire_topics=fire_topics,
+    )
+    radar_res = tr.discover_trending_youtube_clips(
+        fire_topics,
+        max_age_hours=120.0,
+        max_results_per_topic=12,
+        max_total=40,
+        max_queries=10,
+        yt=yt_no_search,
+        seen_urls=seen_urls,
+        seen_titles=seen_titles,
+        seen_vids=set(rejected_vids.keys()) | set(getattr(sr, "CONTROL_IDS", ())),
+        seed_candidates=[*wl_long_cands, *raw_short_cands],
+    )
+    print(
+        f"[feeder] trend_radar topics={len(fire_topics.get('hot_topics') or [])} "
+        f"long={len(radar_res.get('long_candidates') or [])} "
+        f"short={len(radar_res.get('short_candidates') or [])} "
+        f"bundles={len(radar_res.get('story_bundles') or [])}",
+        flush=True,
+    )
+
     long_cands = _merge_unique_candidates(
         list(radar_res.get("long_candidates") or []),
         wl_long_cands,
@@ -1235,13 +1302,6 @@ def run_feeder(
                 print(f"[feeder] long_cache_backfill vid={bf_row['vid']} pub={bf_row['meta'].get('publisher')!r}", flush=True)
 
     # Discover Shorts metadata up front (prioritizing zero-quota Trend Radar Shorts + watchlist Shorts)
-    raw_short_cands = sr._discover_fresh_candidates(
-        yt_no_search,
-        seen_urls=seen_urls,
-        seen_titles=seen_titles,
-        max_candidates=24,
-        fire_topics=fire_topics,
-    )
     combined_short_cands = _merge_unique_candidates(
         list(radar_res.get("short_candidates") or []),
         list(raw_short_cands),
@@ -1784,6 +1844,23 @@ def run_feeder(
                 staged_short_ch_counts[bf_cid] = staged_short_ch_counts.get(bf_cid, 0) + 1
             print(f"[feeder] short_cache_backfill vid={bf_row['vid']} pub={bf_row['meta'].get('publisher')!r}", flush=True)
 
+    # Backfill from verified 1080p drama clips in staged_long / cache/long when Shorts < max_shorts (8-10 target)
+    if len(staged_shorts) < max_shorts:
+        _backfill_shorts_from_staged_long(
+            staged_shorts,
+            staged_long=staged_long,
+            long_cache_root=long_cache_root,
+            max_shorts=max_shorts,
+            seen_short_vids=seen_short_vids,
+            seen_urls=seen_urls,
+            seen_titles=seen_titles,
+            rejected_vids=rejected_vids,
+            now_ts=now_ts,
+            sr=sr,
+            lr=lr,
+            require_hd_fn=require_hd_video,
+        )
+
     # 3. Assemble Kaggle dataset on D:\
     ds_dir = FEEDER_ROOT / "dataset"
     if ds_dir.exists():
@@ -1854,8 +1931,8 @@ def run_feeder(
             vid,
             row["mp4"],
             cache_dir=row["mp4"].parent,
-            time_offset_s=0.0,
-            max_duration_s=None,
+            time_offset_s=float(row["meta"].get("source_time_offset") or 0.0),
+            max_duration_s=(float(row["meta"].get("slice_target_seconds") or 0.0) or None),
         )
         if tr_q is not None and tr_q.is_file():
             shutil.copy2(tr_q, dst / "transcript.json")

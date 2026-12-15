@@ -576,8 +576,22 @@ def check_flow(edl: dict[str, Any], *, root: str | Path | None = None,
                 _issue(issues, "SHORT_EVIDENCE_MISSING", "Short must inherit source evidence IDs from its parent story.", label)
         elif project.get("source_dialogue_profile") is True:
             from klippingsa_source_dialogue import validate_long
-            for issue in validate_long(project):
-                _issue(issues, "SOURCE_DIALOGUE_INVALID", issue, label)
+            hybrid_commentary = bool(
+                kind == "long" and (project.get("allow_hybrid_commentary") is True or edl.get("allow_hybrid_commentary") is True)
+            )
+            if hybrid_commentary:
+                src_only = [
+                    s for s in segments
+                    if isinstance(s, dict) and not (s.get("narration_path") or s.get("narration_text"))
+                ]
+                if not src_only:
+                    _issue(issues, "SOURCE_DIALOGUE_INVALID", "Hybrid commentary long-form requires at least one source dialogue segment.", label)
+                else:
+                    for issue in validate_long({**project, "segments": src_only}):
+                        _issue(issues, "SOURCE_DIALOGUE_INVALID", issue, label)
+            else:
+                for issue in validate_long(project):
+                    _issue(issues, "SOURCE_DIALOGUE_INVALID", issue, label)
             if project.get("source_dialogue_mode") == "conversation_with_receipts" and project.get("verified_receipt_sequence") is not True and (
                     any(beat not in SPINE for beat in beats) or set(beats) != set(SPINE)
                     or list(beats) != sorted(beats, key=SPINE.index)):

@@ -1702,18 +1702,54 @@ def _synthesize_edge_commentary_bridge_pair(
             cand_s = max(float(passage_start) + 20.0, float(passage_end) - span_need)
             cand_e = float(passage_end)
 
+        from cut_scorer import is_inside_word
+
         win_words = [
             w for w in raw_words_all
-            if float(w.get("end", 0.0)) > cand_s + 0.05 and float(w.get("start", 0.0)) < cand_e - 0.05
+            if float(w.get("start", 0.0)) >= cand_s and float(w.get("end", 0.0)) <= cand_e
+            and str(w.get("word") or "").strip()
         ]
         if len(win_words) < 4:
             cand_s = float(passage_start) if role_tag == "intro" else max(float(passage_start), float(passage_end) - 12.0)
             cand_e = min(float(passage_end), cand_s + 12.0) if role_tag == "intro" else float(passage_end)
             win_words = [
                 w for w in raw_words_all
-                if float(w.get("end", 0.0)) > cand_s + 0.05 and float(w.get("start", 0.0)) < cand_e - 0.05
+                if float(w.get("start", 0.0)) >= cand_s and float(w.get("end", 0.0)) <= cand_e
+                and str(w.get("word") or "").strip()
             ]
-        ev_quote = _pick_evidence_quote(win_words) if len(win_words) >= 4 else ""
+        if len(win_words) < 4:
+            win_words = [
+                w for w in raw_words_all
+                if float(w.get("end", 0.0)) > cand_s + 0.05 and float(w.get("start", 0.0)) < cand_e - 0.05
+                and str(w.get("word") or "").strip()
+            ]
+        if len(win_words) < 4:
+            return []
+        cand_s = round(min(cand_s, float(win_words[0]["start"])), 3)
+        cand_e = round(max(cand_e, float(win_words[-1]["end"])), 3)
+        # Snap away any word straddling [cand_s, cand_e] so story_first/flow_check never hit CUT_INSIDE_WORD or GROUNDING_WINDOW_EXCLUDES_WORD
+        for _ in range(3):
+            straddlers_s = [w for w in raw_words_all if float(w.get("start", 0.0)) < cand_s < float(w.get("end", 0.0))]
+            straddlers_e = [w for w in raw_words_all if float(w.get("start", 0.0)) < cand_e < float(w.get("end", 0.0))]
+            if not straddlers_s and not straddlers_e and not is_inside_word(cand_s, raw_words_all) and not is_inside_word(cand_e, raw_words_all):
+                break
+            if straddlers_s:
+                cand_s = round(min(cand_s, min(float(w["start"]) for w in straddlers_s)), 3)
+            if straddlers_e:
+                cand_e = round(max(cand_e, max(float(w["end"]) for w in straddlers_e)), 3)
+        win_words = [
+            w for w in raw_words_all
+            if float(w.get("end", 0.0)) > float(w.get("start", 0.0))
+            and float(w.get("end", 0.0)) > cand_s and float(w.get("start", 0.0)) < cand_e
+            and str(w.get("word") or "").strip()
+        ]
+        if (
+            len(win_words) < 4
+            or cand_s > float(win_words[0]["start"]) + 0.001
+            or cand_e < float(win_words[-1]["end"]) - 0.001
+        ):
+            return []
+        ev_quote = _pick_evidence_quote(win_words)
         if not ev_quote or (cand_e - cand_s) < dur_s + 0.2:
             return []
 
@@ -3288,8 +3324,16 @@ def _select_long_passage(
             break
         chosen_i += 1
 
+    def _sent_start_t(idx_i: int) -> float:
+        sw = sents[idx_i].get("words") or []
+        return float(sw[0]["start"]) if sw else float(sents[idx_i].get("start", 0.0))
+
+    def _sent_end_t(idx_j: int) -> float:
+        sw = sents[idx_j].get("words") or []
+        return float(sw[-1]["end"]) if sw else float(sents[idx_j].get("end", 0.0))
+
     def _sent_end_gap(idx_j: int) -> float:
-        w_end = float(sents[idx_j]["words"][-1]["end"])
+        w_end = _sent_end_t(idx_j)
         nxt = [float(w["start"]) for w in words if float(w["start"]) >= w_end - 0.001]
         return (min(nxt) - w_end) if nxt else 0.50
 
@@ -3305,15 +3349,15 @@ def _select_long_passage(
 
     end_min_dur = 95.0
     end_max_dur = 410.0 if true_long_src else (340.0 if total_avail_dur >= 260.0 else (285.0 if is_v3_sel else 360.0))
-    base_end = float(sents[chosen_j]["words"][-1]["end"])
+    base_end = _sent_end_t(chosen_j)
     if _sent_end_gap(chosen_j) < 0.38 or is_inside_word(base_end, words) or not _is_clean_end_sent(chosen_j):
-        base_start = float(sents[chosen_i]["words"][0]["start"])
+        base_start = _sent_start_t(chosen_i)
         picked_clean = False
         for req_gap in (0.38, 0.24, 0.14):
             for delta in (-1, -2, 1, -3, 2):
                 cand_j = chosen_j + delta
                 if chosen_i + 2 <= cand_j < len(sents):
-                    cand_end = float(sents[cand_j]["words"][-1]["end"])
+                    cand_end = _sent_end_t(cand_j)
                     cand_dur = cand_end - base_start
                     if (
                         end_min_dur <= cand_dur <= end_max_dur
@@ -3324,15 +3368,15 @@ def _select_long_passage(
                         chosen_j = cand_j
                         picked_clean = True
                         break
-            if picked_clean or _sent_end_gap(chosen_j) >= req_gap and _is_clean_end_sent(chosen_j) and not is_inside_word(float(sents[chosen_j]["words"][-1]["end"]), words):
+            if picked_clean or _sent_end_gap(chosen_j) >= req_gap and _is_clean_end_sent(chosen_j) and not is_inside_word(_sent_end_t(chosen_j), words):
                 break
     if not sentence_completeness(str(sents[chosen_j]["text"] or ""))[0]:
-        base_start = float(sents[chosen_i]["words"][0]["start"])
+        base_start = _sent_start_t(chosen_i)
         best_sc_j: tuple[float, int] | None = None
         for delta in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6):
             cand_j = chosen_j + delta
             if chosen_i + 2 <= cand_j < len(sents):
-                cand_end = float(sents[cand_j]["words"][-1]["end"])
+                cand_end = _sent_end_t(cand_j)
                 cand_dur = cand_end - base_start
                 if (
                     end_min_dur <= cand_dur <= end_max_dur
@@ -3345,7 +3389,9 @@ def _select_long_passage(
         if best_sc_j is not None:
             chosen_j = best_sc_j[1]
 
-    selected_words = [w for k in range(chosen_i, chosen_j + 1) for w in sents[k]["words"]]
+    selected_words = [w for k in range(chosen_i, chosen_j + 1) for w in (sents[k].get("words") or [])]
+    if not selected_words:
+        return None
     raw_start_s = float(selected_words[0]["start"])
     prev_ends = [float(w["end"]) for w in words if float(w["end"]) <= raw_start_s + 0.001]
     if prev_ends:
@@ -3443,21 +3489,22 @@ def _select_long_passage(
             te = int(tr.get("end_sentence_idx", -1))
         except (TypeError, ValueError):
             continue
+        if not ((chosen_i + 2) <= ti <= te <= (chosen_j - 2) and 0 <= ti <= te < len(sents)):
+            continue
         while ti - 1 >= chosen_i + 2 and _META_TANGENT_RE.search(str(sents[ti - 1].get("text") or "")):
             ti -= 1
-        if (chosen_i + 2) <= ti <= te <= (chosen_j - 2):
-            sent_a = float(sents[ti]["start"])
-            sent_b = float(sents[te]["end"])
-            prev_w_end = max((float(w["end"]) for w in selected_words if float(w["end"]) <= sent_a + 0.001), default=start_s)
-            nxt_w_start = min((float(w["start"]) for w in selected_words if float(w["start"]) >= sent_b - 0.001), default=end_s)
-            if (sent_a - prev_w_end) < 0.06 or (nxt_w_start - sent_b) < 0.06:
-                continue
-            ds = round(sent_a - start_s, 2)
-            de = round(sent_b - start_s, 2)
-            dropped_so_far = sum(r[1] - r[0] for r in body_drop_ranges)
-            min_keep_floor = 145.0 if true_long_src else 95.0
-            if 8.0 <= (de - ds) <= 32.0 and ((end_s - start_s) - dropped_so_far - (de - ds)) >= min_keep_floor:
-                body_drop_ranges.append([ds, de])
+        sent_a = float(sents[ti]["start"])
+        sent_b = float(sents[te]["end"])
+        prev_w_end = max((float(w["end"]) for w in selected_words if float(w["end"]) <= sent_a + 0.001), default=start_s)
+        nxt_w_start = min((float(w["start"]) for w in selected_words if float(w["start"]) >= sent_b - 0.001), default=end_s)
+        if (sent_a - prev_w_end) < 0.06 or (nxt_w_start - sent_b) < 0.06:
+            continue
+        ds = round(sent_a - start_s, 2)
+        de = round(sent_b - start_s, 2)
+        dropped_so_far = sum(r[1] - r[0] for r in body_drop_ranges)
+        min_keep_floor = 145.0 if true_long_src else 95.0
+        if 8.0 <= (de - ds) <= 32.0 and ((end_s - start_s) - dropped_so_far - (de - ds)) >= min_keep_floor:
+            body_drop_ranges.append([ds, de])
     # Skip repeating exact cold-open slice verbatim inside the body when it sits cleanly past the opening
     min_keep_co = 145.0 if true_long_src else 95.0
     for co_c in (cold_open_cues or []):
@@ -5103,6 +5150,7 @@ def execute_long_cloud_cycle(
                 if len(bridge_segs) == 2:
                     bridge_segs[0]["published"] = src_entry["published"]
                     bridge_segs[1]["published"] = src_entry["published"]
+                    project_cfg["allow_hybrid_commentary"] = True
                     project_cfg["segments"] = [bridge_segs[0], segment, bridge_segs[1]]
                     print(
                         f"[cloud-long] single_clip_edge_bridge vid={vid} intro={bridge_segs[0]['narration_path']} verdict={bridge_segs[1]['narration_path']}",

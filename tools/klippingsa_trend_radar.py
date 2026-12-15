@@ -698,6 +698,41 @@ def _synthesize_trends_with_gemini(
     }
 
 
+def fetch_sa_watchlist_rss_headlines(*, max_age_hours: float = 96.0, limit: int = 16) -> list[dict[str, str]]:
+    """Zero-quota fetch of fresh SA creator/podcast upload titles from watchlist Atom RSS feeds."""
+    watchlist = _load_watchlist_channels()
+    cids = [
+        (name, cfg["channel_id"])
+        for name, cfg in watchlist.items()
+        if cfg.get("long_form_eligible") is not False
+    ]
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        rss_maps = list(pool.map(_fetch_channel_rss_entries, [cid for _n, cid in cids]))
+    for (pub_name, cid), cmap in zip(cids, rss_maps):
+        for vid, ent in cmap.items():
+            ttl = _clean_line(ent.get("title") or "", 180)
+            pub_at = str(ent.get("published_at") or "").strip()
+            if not ttl or ttl.casefold() in seen:
+                continue
+            if _parse_age_hours(pub_at, now_ts=now_ts) > float(max_age_hours):
+                continue
+            if is_excluded_youtube_source(pub_name, ttl, cid):
+                continue
+            seen.add(ttl.casefold())
+            out.append({
+                "title": f"{pub_name}: {ttl}",
+                "link": f"https://www.youtube.com/watch?v={vid}",
+                "source": f"Watchlist RSS ({pub_name})",
+                "pub_date": pub_at,
+            })
+            if len(out) >= max(1, int(limit)):
+                return out
+    return out
+
+
 def fetch_live_sa_trends(
     max_topics: int = 12,
     *,
@@ -722,18 +757,20 @@ def fetch_live_sa_trends(
         except Exception:
             pass
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_gtrends = pool.submit(fetch_google_trends_za_rss, limit=20)
         f_gnews = pool.submit(fetch_google_news_sa_entertainment, limit=28)
         f_x = pool.submit(fetch_x_twitter_sa_trends, limit=35)
         f_ddg = pool.submit(fetch_ddg_sa_drama_snippets, limit=14)
         f_tt = pool.submit(fetch_tiktok_ig_sa_drama, limit=14)
+        f_wl = pool.submit(fetch_sa_watchlist_rss_headlines, max_age_hours=96.0, limit=16)
 
         gtrends_items = f_gtrends.result()
         gnews_items = f_gnews.result()
         x_trends = f_x.result()
         ddg_items = f_ddg.result()
         tt_items = f_tt.result()
+        wl_items = f_wl.result()
 
     combined_items: list[dict[str, str]] = []
     for gt in gtrends_items:
@@ -741,6 +778,7 @@ def fetch_live_sa_trends(
         if gt.get("context"):
             label = f"{label}: {gt['context']}"
         combined_items.append({"title": label, "link": "", "source": "Google Trends ZA"})
+    combined_items.extend(wl_items)
     combined_items.extend(gnews_items)
     combined_items.extend(ddg_items)
     combined_items.extend(tt_items)
@@ -765,6 +803,7 @@ def fetch_live_sa_trends(
             "x_twitter_trends": len(x_trends),
             "ddg_drama": len(ddg_items),
             "tiktok_ig_drama": len(tt_items),
+            "watchlist_rss": len(wl_items),
         },
         "used_gemini": bool(synth.get("used_gemini")),
     }
@@ -931,6 +970,42 @@ def _extract_queries_from_topics(topics: dict[str, Any] | Sequence[str], *, max_
     return pairs[: max(1, int(max_queries))]
 
 
+def _extract_seed_queries_from_candidates(
+    seed_candidates: Sequence[dict[str, Any]] | None,
+    *,
+    max_seed_queries: int = 4,
+) -> list[tuple[str, str]]:
+    """Extract clean entity-focused search queries from top watchlist/queued drama candidates."""
+    if not seed_candidates:
+        return []
+    out: list[tuple[str, str]] = []
+    seen_q: set[str] = set()
+    ordered = sorted(
+        [c for c in seed_candidates if isinstance(c, dict)],
+        key=lambda c: (-int(c.get("drama_score") or 60), -float(c.get("viral_heat") or 0.0)),
+    )
+    for sc in ordered:
+        ttl = str(sc.get("title") or sc.get("public_title") or "").strip()
+        if not ttl or is_excluded_trend_text(ttl):
+            continue
+        # Prefer named entities / capitalized multi-word spans or before '|'
+        head = ttl.split("|", 1)[0].strip()
+        caps = [
+            tok for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9'-]{2,}\b", head)
+            if tok.casefold() not in _TREND_STOPWORDS
+            and tok.upper() not in {"WATCH", "SHARES", "REVEALS", "SPEAKS", "ALMOST", "SMASHED", "COUSIN", "CONFESSES"}
+            and (tok[0].isupper() or tok.isupper())
+        ]
+        q_raw = " ".join(caps[:4]) if len(caps) >= 2 else head
+        cq = _compact_search_query(q_raw, append_sa=True)
+        if cq and cq.casefold() not in seen_q:
+            seen_q.add(cq.casefold())
+            out.append((cq, ttl[:120]))
+        if len(out) >= max_seed_queries:
+            break
+    return out
+
+
 def discover_trending_youtube_clips(
     topics: dict[str, Any] | Sequence[str],
     *,
@@ -946,9 +1021,15 @@ def discover_trending_youtube_clips(
     seen_vids: set[str] | None = None,
     include_watchlist_rss: bool = True,
     max_queries: int = 8,
+    seed_candidates: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Match live SA entertainment topics to fresh (<=72h) YouTube clips with ZERO YouTube search.list quota."""
     query_pairs = _extract_queries_from_topics(topics, max_queries=max_queries)
+    seen_qp = {q.casefold() for q, _a in query_pairs}
+    for sq, sa in _extract_seed_queries_from_candidates(seed_candidates, max_seed_queries=4):
+        if sq.casefold() not in seen_qp:
+            seen_qp.add(sq.casefold())
+            query_pairs.append((sq, sa))
     watchlist = _load_watchlist_channels()
     watchlist_cids = {cfg["channel_id"] for cfg in watchlist.values()}
     seen_urls_l = seen_urls or set()
@@ -1235,7 +1316,23 @@ def discover_trending_youtube_clips(
         })
 
     clips.sort(key=lambda c: (len(c.get("matched_queries") or []), float(c.get("viral_heat") or 0.0)), reverse=True)
-    bundles = build_story_bundles_from_candidates(clips, topics, max_bundles=8)
+    seed_extra = [
+        dict(sc)
+        for sc in (seed_candidates or [])
+        if isinstance(sc, dict)
+        and str(sc.get("vid") or "").strip()
+        and str(sc.get("vid") or "").strip() not in {c["vid"] for c in clips}
+        and not is_excluded_youtube_source(
+            str(sc.get("publisher_hint") or ""),
+            str(sc.get("title") or ""),
+            str(sc.get("channel_id") or ""),
+        )
+    ]
+    bundles = build_story_bundles_from_candidates(
+        [*clips, *seed_extra],
+        topics if not query_pairs else {"hot_topics": [a for _q, a in query_pairs], "search_queries": [q for q, _a in query_pairs]},
+        max_bundles=8,
+    )
     clips = clips[: max(1, int(max_total))]
 
     long_cands = [c for c in clips if float(c.get("duration_s") or 0.0) >= 220.0 or float(c.get("duration_s") or 0.0) == 0.0]
