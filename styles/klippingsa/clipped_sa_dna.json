@@ -1,0 +1,95 @@
+{
+  "schema": "KLIPPINGSA_CLIPPED_SA_DNA_V1",
+  "source_channel_name": "CLIPPED SA",
+  "seed_video_id": "kOZtjpSYaJ0",
+  "updated_at": "2026-12-01T18:24:39.993527+00:00",
+  "sample_count": 12,
+  "median_duration_s": 842.5,
+  "median_views_per_hour": 411.11,
+  "median_like_ratio": 0.0081,
+  "target_cold_open_s": 7.0,
+  "target_cuts_per_min": 6.5,
+  "target_pip_scale": 0.37,
+  "top_entities": [
+    "ghost hlubi",
+    "macg",
+    "cassper",
+    "cyan boujee",
+    "sonwabile",
+    "naquueda",
+    "open chats",
+    "open chats party",
+    "billiato",
+    "che",
+    "cyan",
+    "cyan boujee for",
+    "dressing",
+    "farieda",
+    "get him",
+    "gugu",
+    "his",
+    "mpho popps",
+    "munaka",
+    "mysol",
+    "not sorry podcast",
+    "nota",
+    "nota for",
+    "peanuts"
+  ],
+  "title_patterns": [
+    "EXPOSED",
+    "REACTS",
+    "CALLS OUT",
+    "TRUTH ABOUT"
+  ],
+  "editorial_directives": [
+    "Use clean native 16:9 studio/creator footage with zero blurred vertical pillarboxes or third-party watermarks.",
+    "Open immediately on the sharpest conflict, accusation, or emotional reveal within 7s.",
+    "Keep screen uncluttered: mobile-legible PiP receipts only for verifiable moments and ultra-rare fan contradictions only on multi-comment consensus."
+  ],
+  "source_channel_id": "UCRxTqhtf0tY9-YwzNHK8iLw",
+  "recent_benchmarks": [
+    {
+      "id": "mPlo7O75xb0",
+      "title": "Peanuts & LSG REACT To Sonwabile & Ghost Hlubi\u2019s FIGHT At Open Chats Party",
+      "duration_s": 995.0,
+      "views": 6890,
+      "views_per_hour": 124.29
+    },
+    {
+      "id": "KOku2McW2hQ",
+      "title": "Ghost Hlubi & Sonwabile\u2019s FULL F*GHT At Open Chats Party",
+      "duration_s": 970.0,
+      "views": 119354,
+      "views_per_hour": 1975.36
+    },
+    {
+      "id": "Q78L_d-jfzM",
+      "title": "Dr Che VS Unisa | MacG SPEAKS With Him",
+      "duration_s": 494.0,
+      "views": 150220,
+      "views_per_hour": 1485.99
+    },
+    {
+      "id": "KX7v7gafmfY",
+      "title": "Cassper SPEAKS OUT On His FRUSTRATION With MacG | \u201cHE IS THE EMOTIONAL ONE!\u201d",
+      "duration_s": 678.0,
+      "views": 14404,
+      "views_per_hour": 120.01
+    },
+    {
+      "id": "ukWw6gTBdgI",
+      "title": "Cassper FINALLY RESPONDS To MacG DISSING Billiato",
+      "duration_s": 835.0,
+      "views": 43958,
+      "views_per_hour": 329.91
+    },
+    {
+      "id": "nSY_OqHKeZ4",
+      "title": "MacG CALLS OUT Cyan Boujee For ASSAULTING Naquueda | \u201cSHE IS JEALOUS\u201d",
+      "duration_s": 935.0,
+      "views": 95330,
+      "views_per_hour": 491.51
+    }
+  ]
+}

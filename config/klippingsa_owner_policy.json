@@ -1,0 +1,12 @@
+{
+  "channel": "klippingsa",
+  "required": true,
+  "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+  "reference_manifest": "private/owner_voice/active_reference.json",
+  "allow_unrelated_narrator_fallback": false,
+  "speaker_identity_approval_required": true,
+  "wit_target": 0.35,
+  "maximum_voice_repairs_per_chunk": 1,
+  "maximum_review_passes": 2,
+  "publish_enabled": false
+}

@@ -1,0 +1,9 @@
+timezone: Africa/Johannesburg
+discovery_ticks: ['08:00', '15:00']
+bank_cutoff: '20:00'
+stage_seconds:
+  discovery: 600
+  acquisition: 900
+  enrichment: 600
+  assembly: 900
+  review: 900

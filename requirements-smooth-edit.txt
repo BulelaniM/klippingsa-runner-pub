@@ -1,0 +1,3 @@
+# Optional local word-level transcription. CPU mode used by cut_scorer.py.
+faster-whisper>=1.0.0
+# Optional computer-vision histogram inspection is already provided by requirements-vision.txt.

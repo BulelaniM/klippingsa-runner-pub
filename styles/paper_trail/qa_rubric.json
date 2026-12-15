@@ -1,0 +1,58 @@
+{
+  "channel": "paper_trail",
+  "status": "DRAFT_NOT_HUMAN_APPROVED",
+  "measured_control_features": {
+    "scene.median_shot_seconds": {
+      "median_observed": 5.9575,
+      "min_observed": 4.08,
+      "max_observed": 7.835,
+      "sample_count": 2
+    },
+    "scene.cuts_per_minute": {
+      "median_observed": 6.75,
+      "min_observed": 2.75,
+      "max_observed": 10.75,
+      "sample_count": 2
+    },
+    "loudness.integrated_lufs": {
+      "median_observed": -18.35,
+      "min_observed": -18.9,
+      "max_observed": -17.8,
+      "sample_count": 2
+    },
+    "visual.luma_mean": {
+      "median_observed": 0.4038,
+      "min_observed": 0.3279,
+      "max_observed": 0.4797,
+      "sample_count": 2
+    },
+    "visual.luma_std": {
+      "median_observed": 0.2374,
+      "min_observed": 0.2067,
+      "max_observed": 0.2681,
+      "sample_count": 2
+    },
+    "visual.edge_strength": {
+      "median_observed": 0.0645,
+      "min_observed": 0.0599,
+      "max_observed": 0.069,
+      "sample_count": 2
+    },
+    "visual.bottom_edge_density": {
+      "median_observed": 0.0726,
+      "min_observed": 0.0693,
+      "max_observed": 0.0758,
+      "sample_count": 2
+    }
+  },
+  "candidate_numeric_parity_threshold": 0.85,
+  "numeric_score_is_not_visual_semantic_approval": true,
+  "requires": [
+    "distinct_source_intervals",
+    "caption_visual_review",
+    "voice_and_soundbite_review",
+    "source_rights",
+    "independent_editorial_judge",
+    "owner_approval"
+  ]
+}

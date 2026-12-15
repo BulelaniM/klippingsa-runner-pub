@@ -1,0 +1,2 @@
+# Optional media tooling; yt-dlp and FFmpeg must also be available to the bot.
+Pillow>=10.0.0

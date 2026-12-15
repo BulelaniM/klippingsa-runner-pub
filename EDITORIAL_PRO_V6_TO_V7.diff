@@ -1,0 +1,597 @@
+--- a/bot.py
++++ b/bot.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-sa_viral_bot Editorial Pro v6.0: private-first, concurrent multi-format South African video production pipeline.
++sa_viral_bot Editorial Pro v7.0: private-first, concurrent multi-format South African video production pipeline.
+ 
+     python bot.py doctor   # checks everything is installed and working
+     python bot.py auth     # one-time YouTube login
+@@ -39,7 +39,7 @@
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "6.0"
++PIPELINE_VERSION = "7.0"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+@@ -50,7 +50,7 @@
+     "parallel_rendering": True, "max_parallel_renders": 2, "ffmpeg_threads_per_render": 2,
+     "make_compilation": True, "make_documentary": True, "documentary_min_sources": 4,
+     "documentary_min_moments": 16, "documentary_min_distinct_minutes": 8.0,
+-    "documentary_target_seconds": 600, "hot_clip_max_seconds": 55, "teaser_max_seconds": 58,
++    "documentary_target_seconds": 600, "hot_clip_max_seconds": 55, "teaser_max_seconds": 45,
+     "reaction_overlays": True, "reaction_overlay_max_per_video": 2, "sentence_max_seconds": 75,
+     "audio_aware_clip_ends": True, "clip_preroll_seconds": 0.45, "clip_postroll_seconds": 1.8, "clip_max_tail_seconds": 5.0,
+     "clip_tail_silence_threshold_db": -38, "clip_tail_silence_min_seconds": 0.22,
+@@ -59,6 +59,9 @@
+     "reject_ui_silent_segments": True, "ui_silent_min_segment_seconds": 5.0,
+     "ui_silent_ratio_threshold": 0.55, "qa_flag_long_silence_seconds": 2.5,
+     "matte_background_color": "0x111318",
++    "encoder_crf": 18, "encoder_preset": "veryfast",
++    "loading_sfx_enabled": True, "loading_sfx_volume": 0.08,
++    "teaser_end_slate_seconds": 1.65, "caption_chunk_words_short": 4, "caption_chunk_words_long": 7,
+     "burn_captions": True, "thumbnail": True,
+     "visual_analysis": True, "visual_scan_mode": "keyframes", "visual_sample_interval_seconds": 0.75, "make_contact_sheets": True,
+     "contact_sheet_max_frames": 48, "face_aware_punch_ins": True,
+@@ -1260,7 +1263,7 @@
+ DOC_RESEARCH_SYS = """You are a documentary research producer. Use web search to create a research dossier, not a script.
+ Return a readable dossier with 8-15 numbered references [R1], [R2]... Each reference must include the exact source URL, publisher/organisation, title, date when available, and what specific claim it supports. Prefer primary documents, direct interviews, official statements, reputable journalism and original records. Distinguish confirmed facts, allegations, opinions and disputed claims. Note disagreements and unknowns. Never fabricate quotations, source titles, dates or URLs. If adequate sources cannot be found, state that clearly."""
+ 
+-DOC_SCRIPT_SYS = """You are a senior documentary writer. Write a properly researched, paced, source-aware documentary episode from the supplied dossier and source transcript excerpts.
++DOC_SCRIPT_SYS = """You are a senior documentary writer. Write a properly researched, paced, source-aware documentary deep dive from the supplied dossier and source transcript excerpts. The result must add original explanation, chronology, definitions, competing interpretations and implications; do not simply stitch source footage together.
+ Requirements:
+ - Produce 10-14 narration beats in coherent chapter order, approximately 950-1350 total spoken words for an episode targeting about 8-11 minutes at natural narration pace.
+ - Every factual beat must reference one or more supplied research IDs (R1, R2...) in research_refs and one or more transcript moment IDs in evidence_mids where relevant.
+@@ -1372,7 +1375,7 @@
+     research_lines = "\n".join(f"- [R{i+1}] {url}" for i, url in enumerate(urls[:20]))
+     desc = clean(str(doc.get("description", f"A researched documentary about {topic['topic']}.")), 1500)
+     desc += "\n\nResearch reference index:\n" + research_lines
+-    return {"id": "documentary", "tier": 5, "label": "Research documentary", "profile": "long",
++    return {"id": "documentary", "tier": 5, "label": "Research documentary deep dive", "profile": "long",
+             "title": clean(str(doc.get("title", topic["topic"] + ": The Full Story")), 95),
+             "description": desc[:4800], "tags": [clean(str(t), 30) for t in doc.get("tags", [])[:15]],
+             "items": outputs, "research_dossier": dossier, "research_urls": urls[:20],
+@@ -1544,8 +1547,13 @@
+                         continue
+                     moment = next((m for m in sel_long if m.get("mid") == item.get("mid")), None)
+                     reaction = editorial_formats.choose_reaction(moment) if moment else None
+-                    if reaction and int(item.get("importance", 5)) >= 8:
+-                        item["reaction"] = reaction; stickers += 1
++                    if reaction == "loading":
++                        item["reaction"] = reaction
++                        item["effect"] = "loading"
++                        stickers += 1
++                    elif reaction and int(item.get("importance", 5)) >= 8:
++                        item["reaction"] = reaction
++                        stickers += 1
+             output_spec("story", 3, "Story edit (existing format)", "long", story_items,
+                         script["title_long"], script["description_long"] + credit_block + rights_note,
+                         thumbnail=True, target_seconds=target_long_seconds())
+@@ -1562,6 +1570,8 @@
+                 item = clip(m, m["s"], m["e"])
+                 if CFG.get("reaction_overlays", True):
+                     item["reaction"] = editorial_formats.choose_reaction(m)
++                    if item.get("reaction") == "loading":
++                        item["effect"] = "loading"
+                 source = source_by_id.get(m["vid"], {})
+                 title = (m.get("summary") or m.get("text") or topic["topic"]).strip()
+                 if m.get("who") and str(m["who"]).lower() not in title.lower():
+@@ -1576,7 +1586,7 @@
+         # Tier 2: no-voiceover teaser assembled only from complete transcript sentences.
+         if CFG.get("make_teaser", True) and CFG.get("make_short", True):
+             teaser_moments = choose_teaser_moments(ms, caps,
+-                max_seconds=float(CFG.get("teaser_max_seconds", 58)), max_clips=5)
++                max_seconds=float(CFG.get("teaser_max_seconds", 45)), max_clips=4)
+             if len(teaser_moments) >= 3:
+                 teaser_items = []
+                 max_stickers = max(0, int(CFG.get("reaction_overlay_max_per_video", 2)))
+@@ -1584,18 +1594,24 @@
+                 for j, m in enumerate(teaser_moments):
+                     item = clip(m, m["teaser_s"], m["teaser_e"])
+                     item["max_tail_seconds"] = 1.9
+-                    if j == 0:
+-                        item["overlay_text"] = "COMING SOON"
+-                        item["overlay_seconds"] = 2.4
+-                    if j == len(teaser_moments) - 1:
+-                        item["overlay_text"] = "FULL HIGHLIGHTS COMING SOON"
+-                        item["overlay_seconds"] = 2.8
+                     if editorial_formats is not None and sticker_count < max_stickers:
+                         reaction = editorial_formats.choose_reaction(m)
+                         if reaction:
+-                            item["reaction"] = reaction; sticker_count += 1
++                            item["reaction"] = reaction
++                            if reaction == "loading":
++                                item["effect"] = "loading"
++                            sticker_count += 1
+                     teaser_items.append(item)
+-                teaser_title = f"Coming Soon: {topic['topic']}"
++                # The teaser should sell the actual moments, not interrupt them with repeated labels.
++                # One compact end label appears only over the final tail, never across the opening hook.
++                if editorial_formats is not None:
++                    editorial_formats.apply_teaser_end_slate(
++                        teaser_items,
++                        label="FULL CONVERSATION SOON",
++                        pre_roll=float(CFG.get("clip_preroll_seconds", 0.45)),
++                        post_roll=1.9,
++                        duration=float(CFG.get("teaser_end_slate_seconds", 1.65)))
++                teaser_title = f"First Look: {topic['topic']}"
+                 teaser_desc = (f"A no-voiceover preview of selected moments from the upcoming video about {topic['topic']}.\n"
+                                "Statements are excerpts from their original contexts; the full video includes more context."
+                                + credit_block + rights_note)
+@@ -1665,8 +1681,15 @@
+         threads = max(1, min(8, int(CFG.get("ffmpeg_threads_per_render", 2))))
+     except (TypeError, ValueError):
+         threads = 2
+-    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+-            "-threads", str(threads), "-video_track_timescale", "30000", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k"]
++    try:
++        crf = max(16, min(23, int(CFG.get("encoder_crf", 18))))
++    except (TypeError, ValueError):
++        crf = 18
++    preset = str(CFG.get("encoder_preset", "fast")).lower()
++    if preset not in {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"}:
++        preset = "fast"
++    return ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
++            "-threads", str(threads), "-video_track_timescale", "30000", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k"]
+ 
+ 
+ def fontfile():
+@@ -1733,7 +1756,7 @@
+     f = CACHE / f"{vid}.mp4"
+     if not f.exists():
+         ytdlp_download(f"https://www.youtube.com/watch?v={vid}", str(CACHE / f"{vid}.%(ext)s"),
+-                       "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
++                       "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+                        extra=["--merge-output-format", "mp4"])
+     return f
+ 
+@@ -1746,23 +1769,61 @@
+     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+ 
+ 
+-def make_ass(lines, s, e, cut_start, kind, path):
++def _split_caption_phrase(text, max_words):
++    """Split a long cue into compact 2–5/7-word phrases while preserving original wording."""
++    words = str(text or "").split()
++    if len(words) <= max_words:
++        return [str(text).strip()] if str(text).strip() else []
++    chunks, cur = [], []
++    # Prefer a natural phrase boundary before reaching the word cap.
++    for word in words:
++        cur.append(word)
++        if len(cur) >= max_words:
++            chunks.append(" ".join(cur)); cur = []
++    if cur:
++        if chunks and len(cur) == 1:
++            chunks[-1] += " " + cur[0]
++        else:
++            chunks.append(" ".join(cur))
++    return chunks
++
++
++def make_ass(lines, s, e, cut_start, kind, path, alternate_position=False):
++    """Burn concise, timed generated captions; move them to the top safe zone when source subtitles are baked in."""
+     W, H = LAYOUT[kind][:2]
+-    size, mv = (66, 300) if kind == "short" else (46, 70)
++    short = kind == "short"
++    size = (58 if short else 42)
++    words_per_line = max(2, min(7, int(CFG.get("caption_chunk_words_short" if short else "caption_chunk_words_long", 4 if short else 7))))
++    alignment = 8 if alternate_position else 2  # ASS: top-center when source already carries lower subtitles
++    mv = (255 if short else 95) if alternate_position else (315 if short else 75)
++    margin = 58 if short else 65
+     head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\nWrapStyle: 0\n\n[V4+ Styles]\n"
+             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+             "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+             "MarginR, MarginV, Encoding\nStyle: Default,Arial,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,"
+-            "100,100,0,0,1,4,1,2,70,70,%d,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
+-            "MarginV, Effect, Text\n") % (W, H, size, mv)
++            "100,100,0,0,1,4,1,%d,%d,%d,%d,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
++            "MarginV, Effect, Text\n") % (W, H, size, alignment, margin, margin, mv)
+     ev = []
+-    for ls, le, t in lines:
++    for ls, le, text in lines:
+         if le <= s or ls >= e:
+             continue
+-        a, b = max(ls, s) - cut_start, min(le, e + 0.5) - cut_start
+-        if b - a >= 0.2:
+-            txt = re.sub(r"[{}\\]", "", t)
+-            ev.append(f"Dialogue: 0,{ass_t(a)},{ass_t(b)},Default,,0,0,0,,{txt}")
++        a, b = max(float(ls), float(s)) - cut_start, min(float(le), float(e) + 0.35) - cut_start
++        span = b - a
++        clean_text = re.sub(r"[{}\\]", "", str(text or "")).strip()
++        if span < 0.22 or not clean_text:
++            continue
++        chunks = _split_caption_phrase(clean_text, words_per_line)
++        if len(chunks) <= 1 or span < 0.85:
++            ev.append(f"Dialogue: 0,{ass_t(a)},{ass_t(b)},Default,,0,0,0,,{clean_text}")
++            continue
++        weights = [max(1, len(x.split())) for x in chunks]
++        total = sum(weights) or 1
++        cursor = a
++        for ix, (chunk, weight) in enumerate(zip(chunks, weights)):
++            nxt = b if ix == len(chunks)-1 else cursor + span * weight / total
++            if nxt - cursor >= 0.18:
++                ev.append(f"Dialogue: 0,{ass_t(cursor)},{ass_t(nxt)},Default,,0,0,0,,{chunk}")
++            cursor = nxt
+     Path(path).parent.mkdir(parents=True, exist_ok=True)
+     Path(path).write_text(head + "\n".join(ev) + "\n", "utf-8")
+     return bool(ev)
+@@ -1789,7 +1850,11 @@
+     if not name or not CFG.get("reaction_overlays", True):
+         return None
+     folder = ROOT / "assets" / "reactions"
+-    path = folder / f"{name}.png"
++    # Keep old EDL/state keys compatible, but render our original text-meme artwork rather than generic emoji faces.
++    asset_key = {"mind_blown": "meme_no_way", "shocked": "meme_no_way", "fire": "meme_plot_twist",
++                 "eyes": "meme_plot_twist", "thinking": "meme_side_eye", "laugh": "meme_laugh",
++                 "clap": "meme_side_eye"}.get(str(name), str(name))
++    path = folder / f"{asset_key}.png"
+     if not path.exists() and editorial_formats is not None:
+         try:
+             editorial_formats.create_reaction_assets(folder)
+@@ -1936,9 +2001,9 @@
+         return fallback, "postroll_fallback"
+ 
+ 
+-def cut(vid, s0, e0, kind, out, idx, reaction=None, overlay_text="", overlay_seconds=2.2,
+-        max_tail_seconds=None, importance=5, visual_purpose=""):
+-    """Render a source interval with sentence-safe tail, aspect-aware framing and conservative dead-UI rejection."""
++def cut(vid, s0, e0, kind, out, idx, reaction=None, effect=None, overlay_text="", overlay_style="standard",
++        overlay_seconds=2.2, overlay_start_seconds=None, max_tail_seconds=None, importance=5, visual_purpose=""):
++    """Render a source interval with sentence-safe tail, styled captions, tasteful end labels and semantic micro-effects."""
+     W, H = LAYOUT[kind][:2]
+     try:
+         src = download(vid)
+@@ -1999,8 +2064,11 @@
+                     f"{existing_subs.get('presence_pct', 0)}% of samples; suppressing duplicate burned captions")
+         except Exception as e:
+             log("embedded-subtitle detection failed; keeping normal caption behavior:", str(e)[:180])
+-    has_subs = bool(CFG["burn_captions"] and not existing_subs.get("likely_existing_subtitles")
+-                    and make_ass(lines, s0, safe_end, s, kind, ROOT / ass))
++    embedded_subs = bool(existing_subs.get("likely_existing_subtitles"))
++    if embedded_subs:
++        log(f"{vid} {s0:.1f}-{e0:.1f}s: keeping generated captions but moving them to the upper safe zone to avoid duplicate burned-in text")
++    has_subs = bool(CFG["burn_captions"] and make_ass(
++        lines, s0, safe_end, s, kind, ROOT / ass, alternate_position=embedded_subs))
+ 
+     focus_x = focus_y = 0.5
+     matte = False
+@@ -2026,10 +2094,10 @@
+ 
+     if matte:
+         matte_color = str(CFG.get("matte_background_color", "0x111318"))
+-        fg = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
++        fg = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,"
+               f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color={matte_color},setsar=1,fps=30[fg];")
+     else:
+-        base_video = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase:force_divisible_by=2,"
++        base_video = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
+                       f"crop={W}:{H}:x='(iw-ow)*{focus_x:.4f}':y='(ih-oh)*{focus_y:.4f}',setsar=1,fps=30")
+         if allow_zoom:
+             zoom_scale = min(1.15, max(1.03, float(CFG.get("smooth_zoom_scale", 1.08))))
+@@ -2059,12 +2127,38 @@
+         graph_video = fg
+         current = "[fg]"
+         if textfile:
+-            fontsize = 72 if kind == "short" else 54
+-            show_for = min(max(0.7, float(overlay_seconds)), max(0.8, dur - 0.15))
+-            graph_video += (f"{current}drawtext={fontarg()}textfile='{ff_filter_path(textfile)}':fontcolor=white:fontsize={fontsize}:"
+-                            f"borderw=3:bordercolor=black:box=1:boxcolor=black@0.36:boxborderw=12:"
+-                            f"x=(w-text_w)/2:y=h*0.12:enable='between(t,0.12,{show_for:.2f})'[vtext];")
++            show_for = min(max(0.7, float(overlay_seconds)), max(0.8, dur - 0.08))
++            default_start = 0.12
++            try:
++                show_from = max(0.0, float(overlay_start_seconds)) if overlay_start_seconds is not None else default_start
++            except (TypeError, ValueError):
++                show_from = default_start
++            show_to = min(dur - 0.02, show_from + show_for)
++            if overlay_style == "teaser_end":
++                # Compact premium end-slate label, revealed only at the end of the final highlight.
++                fontsize = 38 if kind == "short" else 30
++                yexpr = "h*0.70" if kind == "short" else "h*0.78"
++                graph_video += (f"{current}drawtext={fontarg()}textfile='{ff_filter_path(textfile)}':fontcolor=white:fontsize={fontsize}:"
++                                f"borderw=1:bordercolor=black@0.35:box=1:boxcolor=0x101217@0.78:boxborderw=18:"
++                                f"x=(w-text_w)/2:y={yexpr}:enable='between(t\\,{show_from:.2f}\\,{show_to:.2f})'[vtext];")
++            else:
++                fontsize = 47 if kind == "short" else 35
++                yexpr = "h*0.14" if kind == "short" else "h*0.11"
++                graph_video += (f"{current}drawtext={fontarg()}textfile='{ff_filter_path(textfile)}':fontcolor=white:fontsize={fontsize}:"
++                                f"borderw=2:bordercolor=black:box=1:boxcolor=black@0.48:boxborderw=14:"
++                                f"x=(w-text_w)/2:y={yexpr}:enable='between(t\\,{show_from:.2f}\\,{show_to:.2f})'[vtext];")
+             current = "[vtext]"
++        actual_effect = effect or ("loading" if reaction == "loading" else None)
++        if actual_effect == "loading":
++            # An original, restrained buffering gag: a compact progress badge, not a random meme cutaway.
++            fs = 30 if kind == "short" else 24
++            graph_video += (f"{current}drawbox=x=iw*0.055:y=ih*0.145:w=iw*0.34:h=ih*0.065:color=0x101217@0.82:t=fill:"
++                            f"enable='between(t\\,0.30\\,1.90)'[loadbg];"
++                            f"[loadbg]drawtext={fontarg()}text='BUFFERING...':fontcolor=white:fontsize={fs}:"
++                            f"x=w*0.075:y=h*0.158:borderw=1:bordercolor=black:enable='between(t\\,0.30\\,1.90)'[loadtxt];"
++                            f"[loadtxt]drawbox=x=iw*0.075:y=ih*0.196:w=iw*0.29*(t-0.30)/1.60:h=4:color=0xFFC857:t=fill:"
++                            f"enable='between(t\\,0.30\\,1.90)'[vloading];")
++            current = "[vloading]"
+         if with_subs:
+             graph_video += f"{current}subtitles='{ff_filter_path(ROOT / ass)}'[v0]"
+         else:
+@@ -2072,15 +2166,31 @@
+         cmd = [exe("ffmpeg"), "-y", "-ss", f"{s:.2f}", "-i", str(src)]
+         graph = graph_video + ";" + audio
+         vmap = "[v0]"
++        audio_map = "[a]"
++        next_input = 1
+         if sticker:
+             cmd += ["-loop", "1", "-framerate", "30", "-i", str(sticker)]
++            sticker_input = next_input
++            next_input += 1
+             sticker_size = 205 if kind == "short" else 170
+-            graph += (f";[1:v]scale={sticker_size}:-1,scale=w='iw*(0.92+0.08*sin(8*t))':h=-1:eval=frame,"
+-                      f"format=rgba,colorchannelmixer=aa=0.96,fade=t=in:st=0:d=0.12:alpha=1,"
++            graph += (f";[{sticker_input}:v]scale={sticker_size}:-1,scale=w='iw*(0.96+0.04*sin(5*t))':h=-1:eval=frame,"
++                      f"format=rgba,colorchannelmixer=aa=0.94,fade=t=in:st=0:d=0.12:alpha=1,"
+                       f"fade=t=out:st=1.45:d=0.22:alpha=1[reaction];"
+-                      f"[v0][reaction]overlay=x=W-w-42:y=H*0.16:enable='between(t,0.35,{min(2.6, max(0.8, dur-0.1)):.2f})':eof_action=pass[vout]")
++                      f"[v0][reaction]overlay=x=W-w-42:y=H*0.16:enable='between(t\\,0.35\\,{min(2.6, max(0.8, dur-0.1)):.2f})':eof_action=pass[vout]")
+             vmap = "[vout]"
+-        cmd += ["-t", f"{dur:.2f}", "-filter_complex", graph, "-map", vmap, "-map", "[a]", *enc(), str(out)]
++        if actual_effect == "loading" and CFG.get("loading_sfx_enabled", True) and editorial_formats is not None:
++            try:
++                sfx = editorial_formats.create_loading_sfx(ROOT / "assets" / "sfx")
++            except Exception as exc:
++                sfx = None
++                log("loading sound effect unavailable; continuing with visual-only effect:", str(exc)[:160])
++            if sfx and Path(sfx).exists():
++                cmd += ["-i", str(sfx)]
++                vol = max(0.0, min(0.20, float(CFG.get("loading_sfx_volume", 0.08))))
++                graph += (f";[{next_input}:a]volume={vol:.3f},pan=stereo|c0=c0|c1=c0,adelay=250|250[loadingsfx];"
++                          f"[a][loadingsfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
++                audio_map = "[aout]"
++        cmd += ["-t", f"{dur:.2f}", "-filter_complex", graph, "-map", vmap, "-map", audio_map, *enc(), str(out)]
+         r = run(cmd, full=True)
+         if r.returncode == 0:
+             return dur
+@@ -2574,8 +2684,11 @@
+             d = render_voiceover(it, kind, out, f"{name}_{i}")
+         else:
+             d = cut(it["vid"], it["s"], it["e"], kind, out, f"{name}_{i}",
+-                    reaction=it.get("reaction"), overlay_text=it.get("overlay_text", ""),
+-                    overlay_seconds=it.get("overlay_seconds", 2.2), max_tail_seconds=it.get("max_tail_seconds"),
++                    reaction=it.get("reaction"), effect=it.get("effect"),
++                    overlay_text=it.get("overlay_text", ""), overlay_style=it.get("overlay_style", "standard"),
++                    overlay_seconds=it.get("overlay_seconds", 2.2),
++                    overlay_start_seconds=it.get("overlay_start_seconds"),
++                    max_tail_seconds=it.get("max_tail_seconds"),
+                     importance=it.get("importance", 5), visual_purpose=it.get("role", ""))
+         if d and out.exists() and out.stat().st_size > 10_000:
+             parts.append(out)
+@@ -2667,7 +2780,7 @@
+                 log(f"face-aware thumbnail crop for {vid}: x={fx:.2f}, y={fy:.2f}")
+         except Exception as exc:
+             log("face-aware thumbnail crop unavailable; using center crop:", str(exc)[:160])
+-    vf = (f"scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720:x='(iw-ow)*{fx:.3f}':y='(ih-oh)*{fy:.3f}',"
++    vf = (f"scale=1280:720:force_original_aspect_ratio=increase:flags=lanczos,crop=1280:720:x='(iw-ow)*{fx:.3f}':y='(ih-oh)*{fy:.3f}',"
+           f"drawtext={fontarg()}textfile='work/thumb.txt':fontsize=110:fontcolor=yellow:borderw=8:bordercolor=black:"
+           "line_spacing=10:x=(w-text_w)/2:y=h-text_h-50")
+     run([exe("ffmpeg"), "-y", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1", "-vf", vf, "-q:v", "3", out])
+@@ -3489,7 +3602,7 @@
+ if __name__ == "__main__":
+     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+     if cmd in {"-h", "--help", "help"}:
+-        print("""SA video bot v5 commands:
++        print("""SA video bot v7 commands:
+   python bot.py doctor             Check dependencies, API access and download/TTS readiness
+   python bot.py auth               Authorize YouTube once
+   python bot.py run                Run one production cycle; eligible output tiers render concurrently
+--- a/editorial_formats.py
++++ b/editorial_formats.py
+@@ -93,20 +93,22 @@
+ 
+ 
+ def choose_reaction(moment):
+-    """Return a restrained reaction-sticker key based on transcript text and importance."""
+-    text = f"{moment.get('text', '')} {moment.get('summary', '')}".lower()
++    """Choose an original text-meme overlay or a loading effect only when transcript context supports it."""
++    text = f"{moment.get('text', '')} {moment.get('summary', '')} {moment.get('role', '')}".lower()
+     imp = int(moment.get("imp", 5) or 5)
++    # Specific confusion/mix-up cues should beat generic 'shocked' styling, even when the clip is not outrage-scored.
++    confusion = r"\b(confus(ed|ing)|mix.?up|mixed up|mistake|wrong name|wrong person|misunderstand(ing)?|misheard|misidentif(y|ied|ication)|misquot(ed|e)|crossed wires|talking past|wait,? what|what do you mean|who are you talking about|which one|lost me|doesn.t follow|i thought you said|are you saying|buffering|loading|huh\??)\b"
++    if re.search(confusion, text):
++        return "loading"
++    if imp < 7:
++        return None
+     patterns = [
+         ("laugh", r"\b(lol|laugh|laughing|funny|hilarious|joke|comedy|crack(ed)? up)\b"),
+-        ("mind_blown", r"\b(unbelievable|mind.?blowing|mind blown|insane|no way|can't believe|cannot believe|shocking|wildest|crazy)\b"),
+-        ("eyes", r"\b(reveal|secret|listen|look at|watch this|wait until|exposed|finally admits)\b"),
+-        ("shocked", r"\b(shocked|surprised|speechless|stunned|what the hell|what the|seriously)\b"),
+-        ("thinking", r"\b(why would|how can|doesn't make sense|think about it|question is)\b"),
++        ("mind_blown", r"\b(unbelievable|insane|no way|can't believe|cannot believe|shocking|wildest|crazy|what the hell|what the|seriously|speechless|stunned)\b"),
++        ("eyes", r"\b(reveal|secret|listen|look at|watch this|wait until|exposed|finally admits|plot twist)\b"),
++        ("thinking", r"\b(why would|how can|doesn't make sense|think about it|question is|make it make sense)\b"),
+         ("fire", r"\b(savage|brutal|explosive|heated|wild statement|went off|destroyed him|destroyed her)\b"),
+-        ("clap", r"\b(respect|well said|facts|exactly|agree with|right about)\b"),
+     ]
+-    if imp < 7:
+-        return None
+     for key, pattern in patterns:
+         if re.search(pattern, text):
+             return key
+@@ -115,6 +117,62 @@
+     return None
+ 
+ 
++def apply_teaser_end_slate(items, label="FULL CONVERSATION SOON", pre_roll=0.45, post_roll=1.9, duration=1.65):
++    """Remove repeated teaser labels and place one concise label over the final tail of the final highlight."""
++    if not isinstance(items, list) or not items:
++        return items
++    for item in items:
++        if not isinstance(item, dict):
++            continue
++        item.pop("overlay_text", None)
++        item.pop("overlay_style", None)
++        item.pop("overlay_start_seconds", None)
++    last = items[-1]
++    if not isinstance(last, dict) or last.get("k") != "clip":
++        return items
++    start = float(last.get("s", last.get("teaser_s", 0)) or 0)
++    end = float(last.get("e", last.get("teaser_e", start)) or start)
++    est_clip_duration = max(0.0, end - start) + max(0.0, float(pre_roll)) + max(0.0, float(post_roll))
++    slate_duration = max(0.75, min(float(duration), est_clip_duration - 0.15))
++    last["overlay_text"] = str(label).strip()[:40]
++    last["overlay_style"] = "teaser_end"
++    last["overlay_seconds"] = slate_duration
++    last["overlay_start_seconds"] = max(0.12, est_clip_duration - slate_duration - 0.08)
++    return items
++
++
++def create_loading_sfx(folder):
++    """Create a tiny original two-note loading chirp WAV; no third-party sound asset is downloaded."""
++    import math, struct, wave
++    from pathlib import Path
++    folder = Path(folder)
++    folder.mkdir(parents=True, exist_ok=True)
++    path = folder / "buffering_chirp_v1.wav"
++    if path.exists() and path.stat().st_size > 1000:
++        return str(path)
++    sample_rate = 44100
++    duration = 0.30
++    count = int(sample_rate * duration)
++    with wave.open(str(path), "wb") as wav:
++        wav.setnchannels(1)
++        wav.setsampwidth(2)
++        wav.setframerate(sample_rate)
++        data = bytearray()
++        for i in range(count):
++            t = i / sample_rate
++            # Two soft upward beeps, quick attack and exponential release.
++            freq = 620 if t < 0.12 else 820
++            local_t = t if t < 0.12 else t - 0.12
++            segment_len = 0.12 if t < 0.12 else duration - 0.12
++            attack = min(1.0, local_t / 0.012)
++            release = max(0.0, min(1.0, (segment_len - local_t) / 0.035))
++            envelope = min(attack, release) * 0.20
++            sample = int(32767 * envelope * math.sin(2 * math.pi * freq * t))
++            data.extend(struct.pack("<h", sample))
++        wav.writeframes(bytes(data))
++    return str(path)
++
++
+ def moment_similarity(a, b):
+     def norm(m):
+         return re.sub(r"[^a-z0-9 ]", " ", f"{m.get('text','')} {m.get('summary','')}".lower()).split()
+@@ -223,10 +281,34 @@
+     folder = Path(folder); folder.mkdir(parents=True, exist_ok=True)
+     made = []
+     size = 256
+-    for name in ("fire", "mind_blown", "eyes", "laugh", "shocked", "thinking", "clap", "alert", "heart"):
++    meme_labels = {"meme_no_way": "WAIT. WHAT?", "meme_plot_twist": "PLOT TWIST", "meme_side_eye": "SIDE EYE", "meme_laugh": "I CAN'T..."}
++    for name in ("meme_no_way", "meme_plot_twist", "meme_side_eye", "meme_laugh",
++                 "fire", "mind_blown", "eyes", "laugh", "shocked", "thinking", "clap", "alert", "heart"):
+         p = folder / f"{name}.png"
+         if p.exists() and p.stat().st_size > 1000:
+             made.append(str(p)); continue
++        im = Image.new("RGBA", (560, 200), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
++        if name in meme_labels:
++            # Original text-only meme sticker: no copied meme photo, watermark, or face emoji.
++            try:
++                from PIL import ImageFont
++                font = None
++                for fp in ("C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
++                    if Path(fp).exists():
++                        font = ImageFont.truetype(fp, 44); break
++                if font is None: font = ImageFont.load_default()
++            except Exception:
++                font = None
++            bg = {"meme_no_way": (13, 18, 30, 238), "meme_plot_twist": (87, 27, 103, 238),
++                  "meme_side_eye": (34, 44, 58, 238), "meme_laugh": (111, 47, 18, 238)}[name]
++            d.rounded_rectangle((9, 9, 551, 191), radius=32, fill=bg, outline=(255, 255, 255, 240), width=7)
++            label = meme_labels[name]
++            box = d.textbbox((0, 0), label, font=font, stroke_width=1)
++            tw, th = box[2]-box[0], box[3]-box[1]
++            d.text(((560-tw)/2, (200-th)/2-4), label, font=font, fill=(255, 255, 255, 255),
++                   stroke_width=1, stroke_fill=(10, 10, 12, 255))
++            im.save(p); made.append(str(p)); continue
++        # Legacy assets retained for compatibility with existing configs/state.
+         im = Image.new("RGBA", (size, size), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+         # Consistent high-contrast sticker base and white border.
+         d.ellipse((25, 25, 231, 231), fill=(16, 18, 26, 235), outline=(255, 255, 255, 255), width=8)
+--- a/test_bot_editorial_pro.py
++++ b/test_bot_editorial_pro.py
+@@ -334,7 +334,8 @@
+                      unittest.mock.patch.object(bot, "captions", return_value=[]):
+                     output = root / "overlay_zoom.mp4"
+                     duration = bot.cut("fixture", 1.0, 5.0, "short", output, "overlay_zoom_test",
+-                                       overlay_text="SHOCKING MOMENT", importance=10)
++                                       overlay_text="FULL CONVERSATION SOON", overlay_style="teaser_end",
++                                       overlay_start_seconds=3.9, effect="loading", importance=10)
+                 self.assertGreater(duration, 5.0)
+                 self.assertTrue(output.exists())
+                 self.assertGreater(output.stat().st_size, 50_000)
+@@ -519,6 +520,50 @@
+         self.assertIsNone(editorial_formats.choose_reaction(low))
+         self.assertEqual(editorial_formats.choose_reaction(high), "mind_blown")
+ 
++    def test_mixup_gets_loading_effect_even_without_high_drama_score(self):
++        moment = {"imp": 4, "role": "reaction", "text": "Wait, what do you mean? I thought you said the other person.",
++                  "summary": "The guest seems confused by a mix-up."}
++        self.assertEqual(editorial_formats.choose_reaction(moment), "loading")
++
++    def test_teaser_end_slate_appears_only_at_the_end(self):
++        items = [
++            {"k": "clip", "s": 10.0, "e": 16.0, "overlay_text": "COMING SOON"},
++            {"k": "clip", "s": 22.0, "e": 27.0, "overlay_text": "FULL HIGHLIGHTS COMING SOON"},
++        ]
++        got = editorial_formats.apply_teaser_end_slate(items, pre_roll=0.45, post_roll=1.9, duration=1.65)
++        self.assertNotIn("overlay_text", got[0])
++        self.assertEqual(got[-1]["overlay_text"], "FULL CONVERSATION SOON")
++        self.assertEqual(got[-1]["overlay_style"], "teaser_end")
++        self.assertGreater(got[-1]["overlay_start_seconds"], 3.0)
++
++    def test_text_meme_assets_are_generated_without_external_downloads(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            made = editorial_formats.create_reaction_assets(Path(tmp))
++            names = {Path(x).name for x in made}
++            self.assertIn("meme_no_way.png", names)
++            self.assertIn("meme_plot_twist.png", names)
++            self.assertTrue((Path(tmp) / "meme_laugh.png").exists())
++
++    def test_caption_lines_split_into_phrase_sized_chunks(self):
++        pieces = bot._split_caption_phrase("I honestly cannot believe they said that in front of everybody", 4)
++        self.assertEqual(pieces, ["I honestly cannot believe", "they said that in", "front of everybody"])
++
++    def test_caption_generator_moves_to_top_safe_zone_for_embedded_subtitles(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            out = Path(tmp) / "captions.ass"
++            lines = [[0.0, 2.0, "The guest explained the mix-up in detail and everyone reacted."]]
++            self.assertTrue(bot.make_ass(lines, 0.0, 2.0, 0.0, "short", out, alternate_position=True))
++            data = out.read_text(encoding="utf-8")
++            self.assertIn("Alignment", data)
++            self.assertIn("Dialogue:", data)
++            self.assertIn("The guest explained", data)
++
++    def test_encoder_uses_hq_crf_and_compatible_pixel_format(self):
++        args = bot.enc()
++        self.assertIn("-crf", args)
++        self.assertEqual(args[args.index("-crf") + 1], "18")
++        self.assertIn("yuv420p", args)
++
+     def test_teaser_sentence_selection_uses_complete_sentence(self):
+         lines = [[0.0, 2.0, "They told me to stop"], [2.0, 4.0, "but I refused to quit."],
+                  [4.0, 6.0, "Then everything changed." ]]
+@@ -626,11 +671,13 @@
+         self.assertTrue(editorial_formats.teaser_language("FULL HIGHLIGHTS COMING SOON"))
+         self.assertFalse(editorial_formats.teaser_language("What happened after the interview"))
+ 
+-    def test_v6_cards_disabled_by_default_and_zoom_is_eased(self):
++    def test_v7_cards_disabled_by_default_zoom_eased_and_lanczos_used(self):
+         self.assertEqual(bot.CFG.get("max_fullscreen_cards_per_story", 0), 0)
+         source = Path(bot.__file__).read_text(encoding="utf-8")
+         self.assertIn("cos(PI*min(1,on/(30*", source)
+         self.assertNotIn("boxblur=8:2,scale={W}:{H}[bg]", source)
++        self.assertIn("flags=lanczos", source)
++        self.assertIn("PIPELINE_VERSION = \"7.0\"", source)
+ 
+     def test_video_report_schema_has_long_silence_and_ui_sections(self):
+         with tempfile.TemporaryDirectory() as tmp:

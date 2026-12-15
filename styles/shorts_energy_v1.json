@@ -1,0 +1,133 @@
+{
+  "profile_id": "shorts_energy_v1",
+  "profile_version": "1.1.0",
+  "format": "shorts",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "pacing_principles": [
+    "Open on a readable subject or story hook; never begin on an accidental crop of a word or logo.",
+    "Alternate context, speaker/action close-up, reaction, and evidence detail when those shots are available and support the same story beat.",
+    "Review a static image/document hold when the same composition remains for more than about 2.5 seconds while captions keep advancing. This is a review trigger, not a timer-driven cut rule.",
+    "Use a readable evidence view followed by an authentic, relevant detail crop or restrained motion; never use an aggressively cropped page that cannot be read.",
+    "Keep the hook, captions, visuals and sound aligned to the same idea. Do not speed up by adding unrelated B-roll or repeated zooms.",
+    "End on a complete thought or a deliberate, clearly shaped cliffhanger beat; then give the CTA a clean hold.",
+    "The reference fingerprint is an aspiration, not an exact shot schedule. Use its fast visual variety as a broad target, not a mandatory cut rate."
+  ],
+  "shot_grammar": [
+    "Readable hook / source subject",
+    "Context shot that establishes the place, person, or evidence",
+    "Action or speaker close-up",
+    "Reaction shot when it adds meaning",
+    "Legible evidence insert or detail crop when factually relevant",
+    "Clean CTA / resolution hold after the final complete thought"
+  ],
+  "motion_policy": {
+    "zoom_mode": "semantic_only",
+    "caption_change_triggers_zoom": false,
+    "push_in_requires": [
+      "explicit emphasis cue",
+      "valid segment bounds"
+    ],
+    "flash_max_per_second": 3,
+    "white_flash_min_spacing_s": 5
+  },
+  "caption_policy": {
+    "case": "uppercase",
+    "max_words_per_phrase": 6,
+    "max_lines": 2,
+    "emphasis_words_min": 1,
+    "emphasis_words_max": 2,
+    "anchor_y_fraction": 0.6,
+    "avoid_face_overlap": true,
+    "text_style": "heavy sans, hard shadow, optional restrained glow",
+    "quoted_speech": "preserve quotation marks when present",
+    "preferred_vertical_zone_fraction": [
+      0.52,
+      0.66
+    ],
+    "keep_anchor_consistent": true,
+    "avoid_busy_text_backgrounds": true,
+    "source_burned_caption_handling": "detect conservatively; prevent double captions and collisions; warn when uncertain",
+    "safe_move_rule": "move within the safe zone only to avoid a verified face or evidence collision"
+  },
+  "framing_policy": {
+    "canvas": "9:16",
+    "scale": "proportional_only",
+    "no_stretch": true,
+    "safe_margin_fraction": 0.06,
+    "preserve_face_and_evidence": true
+  },
+  "audio_policy": {
+    "target_lufs": -12.5,
+    "lufs_tolerance": 1.5,
+    "true_peak_max_dbtp": -1.0,
+    "max_sfx_per_interval_s": 2.5,
+    "sidechain_music_under_speech": true
+  },
+  "graphics_policy": {
+    "watermark": "small KlippingSA handle only if configured",
+    "avoid_reference_branding": true,
+    "overlays_max_per_segment": 6,
+    "evidence_insert_must_be_legible": true,
+    "document_or_disclaimer_text": "must be intentionally designed and legible at phone scale; never use giant cropped paragraph text as incidental background",
+    "brand_ident": "do not interrupt the story with unrelated branding; use a brief, intentional CTA/ident at the planned end",
+    "asset_relevance": "each cutaway must support the spoken beat or be clearly framed as context; uncertain relevance requires source/transcript review"
+  },
+  "outro_policy": {
+    "minimum_seconds": 0,
+    "shorts_cta": "only when the hook/context supports it",
+    "audio_tail": "natural fade"
+  },
+  "prohibited_behaviours": [
+    "Stretched source media",
+    "Zoom on every caption change",
+    "Mid-thought ending",
+    "Unrelated or unverified visuals presented as evidence",
+    "Unlicensed imitation of source branding"
+  ],
+  "golden_case_ids": [
+    "G05",
+    "G06"
+  ],
+  "evidence_status": "draft",
+  "notes": "Draft v1.1 refined after side-by-side reference and bot-teaser contact-sheet review. The strongest evidenced gaps are the cropped opening, long low-information document hold, legal-text/caption collision, unplanned ident, and mid-thought ending. Do not force cuts on a timer.",
+  "source_reference_ids": [
+    "ref_portrait_ending",
+    "20261013_1145_teaser"
+  ],
+  "targets": {
+    "visual_changes_per_min": 85.714,
+    "average_shot_s_approx": 0.691,
+    "flashes_per_min_approx": 3.214,
+    "bw_beats_per_min_approx": 0.0
+  },
+  "tolerances": {
+    "visual_changes_per_min": 25.0,
+    "average_shot_s_approx": 0.6,
+    "flashes_per_min_approx": 4.0,
+    "bw_beats_per_min_approx": 1.5
+  },
+  "weights": {
+    "visual_changes_per_min": 0.41,
+    "average_shot_s_approx": 0.29,
+    "flashes_per_min_approx": 0.18,
+    "bw_beats_per_min_approx": 0.12
+  },
+  "target_evidence": {
+    "evidence_status": "draft",
+    "reference_fingerprint": "styles/reference_short_portrait_fingerprint.json",
+    "measured_with": "bundled style_fingerprint.py on 2026-10-14; --sample-fps 2 --analysis-fps 8",
+    "note": "Reference values are kept as aspirational comparison targets. The detector is sensitive to camera motion, lighting and image change; the score is not a cut count, acceptance grade or instruction to cut on a timer. The bot teaser has a measurable cadence gap and specific visible static/collision defects, but the full profile remains draft until a repaired render is reviewed."
+  },
+  "visual_review_gates": {
+    "opening_hook": "first sampled frame must communicate subject or readable hook; cropped fragments require intentional design review",
+    "static_hold_review_after_s": 2.5,
+    "static_hold_gate_type": "review_trigger_not_mandatory_cut",
+    "evidence_insert": "legibility and caption collision check required",
+    "ending": "complete thought or deliberate cliffhanger pause; CTA must not mask unfinished speech",
+    "source_relevance": "check against transcript and asset provenance before accepting legal, luxury, boat, portrait, or other illustrative cutaways"
+  }
+}

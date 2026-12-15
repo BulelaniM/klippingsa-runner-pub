@@ -1,0 +1,19 @@
+youtube:
+  # SA Streamers, YouTubers & Celebrity Drama Creators (Primary Tier — Priority Discovery)
+  Ghost Hlubi: {channel_id: UCF210wfiAt4jvfCxW4sSXaQ, primary: true, long_form_eligible: true, category: streamer_youtuber}
+  Lasizwe Dambuza: {channel_id: UCVbVao4QtBLarbX01DX9YRg, primary: true, long_form_eligible: true, category: celebrity_youtuber}
+  Sonwabile: {channel_id: UCA7zigOzo6dVDuyN7tp4e7g, primary: true, long_form_eligible: true, category: streamer_youtuber}
+  SLIK TALK: {channel_id: UCM3GYa4qsuFxdhIifNj1bBA, primary: true, long_form_eligible: true, category: celebrity_drama}
+  Boujee Space: {channel_id: UChxsQifCB4LdBY0kk_uyhcQ, primary: true, long_form_eligible: true, category: celebrity_youtuber}
+  Zillewizzy: {channel_id: UCPv91aucisw0ARRQvaTlmJw, primary: true, long_form_eligible: true, category: streamer_youtuber}
+  Naledi Mallela: {channel_id: UCJpo3s73jsS594aGvArP7sg, primary: true, long_form_eligible: true, category: youtuber_drama}
+  # SA Podcasts & Culture Studios (Secondary Tier — Hottest Viral Drama Only, Never Podcast-Only Filler)
+  MacG: {channel_id: UC7BXdXFxVgMPKmBeDgx2QrQ, primary: false, long_form_eligible: true, category: podcast_drama}
+  Open Chats Podcast: {channel_id: UCu5Ycs3Zn_9qkr57sg_BOiA, primary: false, long_form_eligible: true, category: streamer_podcast_drama}
+  L-Tido: {channel_id: UCv36EOUNAx2_l_5lmunaWNA, primary: false, long_form_eligible: true, category: podcast_drama}
+  The Penuel Show: {channel_id: UCtdTwmNiROeEqmv_SGk513g, primary: false, long_form_eligible: true, category: podcast_drama}
+  # SA Celebrity & Streamer Drama Commentary / Clip Hubs (Shorts-eligible only; excluded from 16:9 Long-Form)
+  Sip & Relax: {channel_id: UChLOF_x3Tiqi4cXsmKzefiw, long_form_eligible: false, category: celebrity_drama}
+  SA’s top ghost: {channel_id: UCkCCGSi1dSyfOt8V88Lra4Q, long_form_eligible: false, category: streamer_drama_clips}
+  Eish Trends TV: {channel_id: UCEBU1j-Uqk8dyf3A6QFL0Qw, long_form_eligible: false, category: celebrity_drama_clips}
+  Daily Scoop: {channel_id: UCHiDBPm9fa3pLRM2CauzCkg, long_form_eligible: false, category: streamer_drama_clips}

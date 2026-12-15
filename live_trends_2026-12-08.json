@@ -1,0 +1,29 @@
+[
+  {
+    "title": "Amapiano Live Stream Drama Sparks Online Debate",
+    "age_hours": 0.5,
+    "source": "offline_cache",
+    "speed_to_publish_score": 0.95,
+    "channel_fit": "klippingsa",
+    "recency_score": 0.9896,
+    "composite_rank": 0.9738
+  },
+  {
+    "title": "Gauteng Syndicate Crackdown Leads to High-Profile Arrests",
+    "age_hours": 1.0,
+    "source": "offline_cache",
+    "speed_to_publish_score": 0.9,
+    "channel_fit": "cold_joburg",
+    "recency_score": 0.9792,
+    "composite_rank": 0.9475
+  },
+  {
+    "title": "SIU Secures Preservation Order on Gauteng Health Assets",
+    "age_hours": 2.0,
+    "source": "offline_cache",
+    "speed_to_publish_score": 0.88,
+    "channel_fit": "paper_trail",
+    "recency_score": 0.9583,
+    "composite_rank": 0.927
+  }
+]

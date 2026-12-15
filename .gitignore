@@ -1,0 +1,29 @@
+# Never commit secrets or local account/config state
+config.json
+.env
+.env.*
+!.env.example
+*credentials*.json
+client_secret*.json
+token.json
+*.local.json
+*.local.clixml
+config/oauth/
+*.token
+# Generated, large or cached media
+work/
+out/
+logs/
+state.json
+**/assets/*
+!/assets/arrow_white_curved.svg
+voices/
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.log
+reports/*.log
+.agents/
+!/assets/klippingsa_brand/
+!/assets/klippingsa_brand/*

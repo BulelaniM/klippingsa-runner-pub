@@ -1,0 +1,228 @@
+name: KlippingSA Long-Form Live
+
+permissions:
+  contents: read
+  issues: write
+
+on:
+  schedule:
+    # Two Long-Form v3 uploads per YouTube quota day (08:00 UTC reset): 13:23 SAST (11:23 UTC) and 21:23 SAST (19:23 UTC)
+    - cron: '23 11,19 * * *'
+  workflow_dispatch:
+    inputs:
+      seed_video_id:
+        description: 'Optional source video ID to run first'
+        required: false
+        default: ''
+        type: string
+      story_mode:
+        description: 'Long-form story mode (auto = 1 trending multi-clip + 1 viral clip/day)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - trending_story
+          - single_clip
+      dry_run:
+        description: 'Render + Harsh AV gate only (no YouTube upload)'
+        required: false
+        default: false
+        type: boolean
+      v2_receipts:
+        description: 'Enable opt-in v2 receipts, white-outlined cutouts, 1080p, 16:9 subtitles, and bass drops'
+        required: false
+        default: true
+        type: boolean
+      v3_masterclass:
+        description: 'Enable opt-in v3 Masterclass upgrades (native fps, emphasis zooms, audio glue, cutout library, smart receipts, face-pop)'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: klippingsa-long-live
+  cancel-in-progress: false
+
+jobs:
+  run-long:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-py311-${{ runner.os }}-${{ hashFiles('tools/klippingsa_gha_long_workflow.yml', 'requirements.txt') }}
+          restore-keys: |
+            pip-py311-${{ runner.os }}-
+
+      - name: Check Upload Preflight Quota
+        id: preflight
+        env:
+          KLIPPINGSA_YT_TOKEN_JSON: ${{ secrets.KLIPPINGSA_YT_TOKEN_JSON }}
+          KLIPPINGSA_CHANNEL_ID: ${{ secrets.KLIPPINGSA_CHANNEL_ID }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ] || [ -n "${{ inputs.seed_video_id }}" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 -m pip install --quiet google-api-python-client google-auth isodate
+          python3 -B tools/klippingsa_gha_preflight.py --kind long --min-gap-hours 6.0 --max-per-day 2 $FORCE_FLAG --github-output "$GITHUB_OUTPUT"
+
+      - name: Install system media tools and fonts
+        if: ${{ steps.preflight.outputs.should_run == 'true' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-liberation fonts-dejavu-core fontconfig libgl1 libglib2.0-0 nodejs
+          fc-cache -f
+
+      - name: Install Python runtime dependencies
+        if: ${{ steps.preflight.outputs.should_run == 'true' }}
+        run: |
+          python -m pip install \
+            six \
+            google-api-python-client \
+            google-auth \
+            google-auth-oauthlib \
+            google-auth-httplib2 \
+            google-genai \
+            pillow \
+            opencv-python-headless \
+            numpy \
+            python-dotenv \
+            "yt-dlp[default]" \
+            faster-whisper \
+            kaggle \
+            groq \
+            pyyaml \
+            requests \
+            beautifulsoup4 \
+            isodate
+          python -c "import kaggle; print('kaggle ok')"
+
+      - name: Restore persistent KlippingSA state
+        if: ${{ steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/klippingsa_persist/state
+          key: klippingsa-long-state-${{ github.run_id }}
+          restore-keys: |
+            klippingsa-long-state-
+            klippingsa-state-
+
+      - name: Execute KlippingSA Long-Form Cloud Cycle
+        if: ${{ steps.preflight.outputs.should_run == 'true' }}
+        env:
+          KLIPPINGSA_PERSIST_ROOT: /tmp/klippingsa_persist
+          KLIPPINGSA_WORK_ROOT: /tmp/klippingsa_work
+          KLIPPINGSA_PAID_GEMINI_API_KEY: ${{ secrets.KLIPPINGSA_PAID_GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KLIPPINGSA_GEMINI_KEY_POOL: ${{ secrets.KLIPPINGSA_GEMINI_KEY_POOL }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KLIPPINGSA_KAGGLE_QUEUE_DATASET: ${{ secrets.KLIPPINGSA_KAGGLE_QUEUE_DATASET }}
+          KLIPPINGSA_YT_TOKEN_JSON: ${{ secrets.KLIPPINGSA_YT_TOKEN_JSON }}
+          KLIPPINGSA_YT_CLIENT_SECRET_JSON: ${{ secrets.KLIPPINGSA_YT_CLIENT_SECRET_JSON }}
+          KLIPPINGSA_CHANNEL_ID: ${{ secrets.KLIPPINGSA_CHANNEL_ID }}
+          KLIPPINGSA_YT_COOKIES_TXT: ${{ secrets.KLIPPINGSA_YT_COOKIES_TXT }}
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.seed_video_id }}" ]; then
+            ARGS="$ARGS --seed-video-id ${{ inputs.seed_video_id }}"
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ inputs.v2_receipts }}" != "false" ]; then
+            ARGS="$ARGS --v2-receipts"
+          fi
+          if [ "${{ inputs.v3_masterclass }}" != "false" ]; then
+            ARGS="$ARGS --v3-masterclass"
+          fi
+          ARGS="$ARGS --story-mode ${{ inputs.story_mode || 'auto' }}"
+          python3 -B tools/klippingsa_gha_long_runner.py $ARGS
+
+      - name: Save persistent KlippingSA state
+        if: ${{ always() && steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/klippingsa_persist/state
+          key: klippingsa-long-state-${{ github.run_id }}
+
+      - name: Upload long-form run receipt artifact
+        if: ${{ always() && steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: klippingsa-latest-long-run-${{ github.run_id }}
+          path: |
+            /tmp/klippingsa_persist/state/latest_long_run.json
+            /tmp/klippingsa_persist/state/latest_long_thumbnail.jpg
+            /tmp/klippingsa_persist/state/latest_long_preview.jpg
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload dry-run review video artifact
+        if: ${{ always() && inputs.dry_run && steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: klippingsa-dryrun-video-${{ github.run_id }}
+          path: /tmp/klippingsa_persist/preview/latest_long_review_720p.mp4
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Alert on Queue Empty / YouTube Bot Check
+        if: ${{ failure() && steps.preflight.outputs.should_run == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          p = Path('/tmp/klippingsa_persist/state/latest_long_run.json')
+          if not p.is_file() or json.loads(p.read_text('utf-8')).get('alert_code') != 'YT_BOT_CHECK_OR_QUEUE_EMPTY':
+              raise SystemExit(0)
+          title = 'Action Needed: KlippingSA Queue Empty / YouTube Bot Check'
+          lst = subprocess.check_output(['gh', 'issue', 'list', '--repo', os.environ['REPO'], '--state', 'open', '--limit', '20', '--json', 'number,title'], text=True)
+          existing = next((it['number'] for it in json.loads(lst) if it.get('title') == title), None)
+          body = f"Long-Form run failed because `long_queue` had no publishable clip and live YouTube fetch hit bot check.\n\nRun: {os.environ['RUN_URL']}\nCheck local PC feeder: `schtasks /Query /TN KlippingSA_External_Feeder`"
+          if existing:
+              subprocess.run(['gh', 'issue', 'comment', str(existing), '--repo', os.environ['REPO'], '--body', body], check=True)
+          else:
+              subprocess.run(['gh', 'issue', 'create', '--repo', os.environ['REPO'], '--title', title, '--body', body], check=True)
+          PY
+
+      - name: Auto-close resolved Queue/Bot Check Alert
+        if: ${{ success() && steps.preflight.outputs.should_run == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          p = Path('/tmp/klippingsa_persist/state/latest_long_run.json')
+          if not p.is_file():
+              raise SystemExit(0)
+          pub = (json.loads(p.read_text('utf-8')).get('published') or {})
+          if pub.get('status') not in ('VERIFIED_PUBLIC',):
+              raise SystemExit(0)
+          title = 'Action Needed: KlippingSA Queue Empty / YouTube Bot Check'
+          lst = subprocess.check_output(['gh', 'issue', 'list', '--repo', os.environ['REPO'], '--state', 'open', '--limit', '20', '--json', 'number,title'], text=True)
+          for it in json.loads(lst):
+              if it.get('title') == title:
+                  subprocess.run(['gh', 'issue', 'close', str(it['number']), '--repo', os.environ['REPO'], '--comment', f"Resolved by live run: {os.environ['RUN_URL']}"], check=True)
+          PY

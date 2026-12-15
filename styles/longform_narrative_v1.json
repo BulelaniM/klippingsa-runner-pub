@@ -1,0 +1,98 @@
+{
+  "profile_id": "longform_narrative_v1",
+  "profile_version": "1.1.0",
+  "format": "long_form_narrative",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30
+  },
+  "pacing_principles": [
+    "Preserve complete thoughts and sentence-safe cuts; allow natural pauses.",
+    "Use the narrator/presenter or primary story source as a continuity anchor; introduce outside clips, portraits, documents and cutaways only when they explain or evidence the current spoken idea.",
+    "Prefer purposeful master/context, relevant close-up, reaction, and evidence-detail changes over arbitrary cuts or timer-driven effects.",
+    "Where the same static evidence visual remains while multiple caption groups advance, verify that the evidence is legible and the hold is narratively justified; add a meaningful detail move or change the visual only when truthful and relevant.",
+    "Use monochrome, colour treatment, flashes and picture-in-picture only when motivated by a clear editorial purpose and keep the treatment consistent within a source segment.",
+    "Standardise the treatment of embedded portrait footage. Prefer proportional blur-fill or a designed frame where appropriate; never stretch footage or let accidental black bars appear between otherwise similar sections.",
+    "Make the outro a planned story beat: finish the final thought first, then use a fully animated card of at least eight seconds with audio carry and a gradual fade."
+  ],
+  "shot_grammar": [
+    "Primary narrator / presenter / interview anchor",
+    "Contextual source-video insert related to the current claim or narration",
+    "Relevant close-up or reaction",
+    "Authentic evidence/document with a readable full view and verified detail",
+    "Clearly attributed interview or external-source inset",
+    "Chapter transition only where a real topic/beat changes",
+    "Animated end card after the final complete thought"
+  ],
+  "motion_policy": {
+    "longform_per_clip_zoom": false,
+    "timer_driven_pattern_interrupts": false,
+    "semantic_punch_in_only": true
+  },
+  "caption_policy": {
+    "case": "sentence case",
+    "max_lines": 2,
+    "placement": "bottom-centre by default",
+    "avoid_burned_in_subtitle_collision": true
+  },
+  "framing_policy": {
+    "canvas": "16:9",
+    "scale": "proportional_only",
+    "no_stretch": true,
+    "embedded_portrait_policy": "proportional foreground over blurred fill or a deliberate designed frame; no stretch; no accidental switching to black sidebars",
+    "side_fill_consistency": "use one configured policy across the output unless the source has a documented reason for an exception",
+    "documents": "preserve readability; do not make source text compete with generated captions"
+  },
+  "audio_policy": {
+    "target_lufs": -14.0,
+    "lufs_tolerance": 1.0,
+    "true_peak_max_dbtp": -1.0,
+    "speech_clear": true,
+    "audio_fade_required": true
+  },
+  "graphics_policy": {
+    "overlays_max_per_segment": 6,
+    "transitions": "hard cuts; crossfade on chapter change only",
+    "overlay_caption_conflicts": "no captions over oversized cropped paragraph/legal text; design a legible card or use a different relevant visual",
+    "source_graphics": "detect likely existing captions, tickers and logos; avoid doubling or letting a source ident interrupt the story without editorial purpose",
+    "multi_source_continuity": "keep a traceable reason/source record for major changes of scene, speaker, image class or colour treatment"
+  },
+  "outro_policy": {
+    "minimum_seconds": 8,
+    "animated_required": true,
+    "after_final_complete_thought": true,
+    "audio_carry_and_gradual_fade": true,
+    "silent_static_fallback_accepted": false
+  },
+  "prohibited_behaviours": [
+    "Arbitrary zoom oscillation",
+    "Visuals not relevant to narration",
+    "Abrupt ending",
+    "Static-only fallback accepted as success",
+    "Unintended side-fill style jumps"
+  ],
+  "golden_case_ids": [
+    "G01",
+    "G03",
+    "G09"
+  ],
+  "evidence_status": "draft",
+  "notes": "Draft v1.1 refined after reviewing the actual 456.2-second multi-source story render. Numeric style distance is intentionally not calibrated against a continuous podcast reference; source/transcript and the missing Louaista documentary review remain open.",
+  "source_reference_ids": [
+    "20261012_1800_story.rendering"
+  ],
+  "visual_review_policy": {
+    "source_structure": "multi-source story / commentary; use longform_narrative_v1 rather than conversation_multicam_v1 for fingerprint comparison unless the project is actually a continuous studio conversation",
+    "numerical_style_distance": "not calibrated for this story format yet; do not report a numeric similarity grade until a format-matched long-form narrative reference is measured",
+    "hard_gates": [
+      "complete final thought",
+      "consistent portrait side-fill policy",
+      "no unintelligible evidence insert behind captions",
+      "no unsupported visual implication",
+      "animated 8+ second outro with audio carry and fade",
+      "target loudness and true peak met"
+    ],
+    "sampled_contact_sheet_is_not": "a full cut list, word-level caption-sync audit, asset rights check, or factual relevance verification"
+  }
+}

@@ -1,0 +1,88 @@
+test_audio_aware_clip_end_uses_natural_pause (test_bot_editorial_pro.EditorialProTests.test_audio_aware_clip_end_uses_natural_pause) ... 11:45:31 audio-aware clip tail: transcript end 3.00s -> 4.22s (audio_silence_boundary)
+ok
+test_audio_aware_clip_end_uses_postroll_if_no_natural_pause (test_bot_editorial_pro.EditorialProTests.test_audio_aware_clip_end_uses_postroll_if_no_natural_pause) ... ok
+test_caption_boundary_expands_to_sentence_completion (test_bot_editorial_pro.EditorialProTests.test_caption_boundary_expands_to_sentence_completion) ... ok
+test_caption_generator_moves_to_top_safe_zone_for_embedded_subtitles (test_bot_editorial_pro.EditorialProTests.test_caption_generator_moves_to_top_safe_zone_for_embedded_subtitles) ... ok
+test_caption_lines_split_into_phrase_sized_chunks (test_bot_editorial_pro.EditorialProTests.test_caption_lines_split_into_phrase_sized_chunks) ... ok
+test_complete_statement_bounds_extends_to_sentence_end (test_bot_editorial_pro.EditorialProTests.test_complete_statement_bounds_extends_to_sentence_end) ... ok
+test_complete_statement_does_not_apply_old_fourteen_second_cap (test_bot_editorial_pro.EditorialProTests.test_complete_statement_does_not_apply_old_fourteen_second_cap) ... ok
+test_concurrent_scheduler_renders_two_real_local_outputs (test_bot_editorial_pro.EditorialProTests.test_concurrent_scheduler_renders_two_real_local_outputs) ... 11:45:31 render scheduler: 2 eligible output(s), 2 concurrent render worker(s), 2 FFmpeg encoder thread(s) per render
+11:45:31 clip boundary fixture 0.00-2.00s -> end 3.80s (postroll_fallback)
+11:45:31 clip boundary fixture 3.00-5.00s -> end 5.92s (postroll_fallback)
+11:45:31 face-aware crop for fixture: x=0.272, y=0.500
+11:45:33 master audio complete: target -14.0 LUFS, true peak <= -1.5 dBFS; duration 3.82s
+11:45:33 master audio complete: target -14.0 LUFS, true peak <= -1.5 dBFS; duration 3.42s
+11:45:33 rendered parallel_parallel_a.mp4 (planned 3.8s, actual 3.8s, 1 parts)
+11:45:33 rendered parallel_parallel_b.mp4 (planned 3.4s, actual 3.4s, 1 parts)
+11:45:33 quality short: 3.82s, -13.9 LUFS, silent 0.0%, technical score 100/100, status pass
+11:45:33 render worker complete: parallel_a (3.8s)
+11:45:33 quality short: 3.42s, -13.9 LUFS, silent 0.0%, technical score 100/100, status pass
+11:45:33 render worker complete: parallel_b (3.37s)
+ok
+test_critical_media_failure_blocks_upload (test_bot_editorial_pro.EditorialProTests.test_critical_media_failure_blocks_upload) ... ok
+test_edit_decision_list_rejects_repeated_intervals (test_bot_editorial_pro.EditorialProTests.test_edit_decision_list_rejects_repeated_intervals) ... ok
+test_encoder_uses_hq_crf_and_compatible_pixel_format (test_bot_editorial_pro.EditorialProTests.test_encoder_uses_hq_crf_and_compatible_pixel_format) ... ok
+test_fast_qa_with_render_decode_proof_allows_warning_only_upload (test_bot_editorial_pro.EditorialProTests.test_fast_qa_with_render_decode_proof_allows_warning_only_upload) ... ok
+test_fast_qa_without_prior_decode_proof_blocks_upload (test_bot_editorial_pro.EditorialProTests.test_fast_qa_without_prior_decode_proof_blocks_upload) ... ok
+test_hot_clip_rejects_incomplete_boundary (test_bot_editorial_pro.EditorialProTests.test_hot_clip_rejects_incomplete_boundary) ... ok
+test_hot_clip_selection_returns_standalone_full_moments (test_bot_editorial_pro.EditorialProTests.test_hot_clip_selection_returns_standalone_full_moments) ... ok
+test_master_audio_normalization_targets_youtube_loudness (test_bot_editorial_pro.EditorialProTests.test_master_audio_normalization_targets_youtube_loudness) ... 11:45:34 master audio complete: target -14.0 LUFS, true peak <= -1.5 dBFS; duration 5.10s
+ok
+test_missing_audio_is_a_critical_failure (test_bot_editorial_pro.EditorialProTests.test_missing_audio_is_a_critical_failure) ... 11:45:35 quality short: 8.0s, None LUFS, silent None%, technical score 0/100, status critical_failure; warnings: integrated loudness measurement unavailable; critical: missing audio stream
+ok
+test_missing_or_invalid_qa_blocks_upload (test_bot_editorial_pro.EditorialProTests.test_missing_or_invalid_qa_blocks_upload) ... ok
+test_mixup_gets_loading_effect_even_without_high_drama_score (test_bot_editorial_pro.EditorialProTests.test_mixup_gets_loading_effect_even_without_high_drama_score) ... ok
+test_overlay_and_eased_zoom_render_on_a_fresh_project_root (test_bot_editorial_pro.EditorialProTests.test_overlay_and_eased_zoom_render_on_a_fresh_project_root) ... 11:45:35 clip boundary fixture 1.00-5.00s -> end 6.80s (postroll_fallback)
+11:45:35 smooth eased punch-in enabled for fixture (1.08x over 0.55s)
+ok
+test_primary_long_target_remains_near_ten_minutes (test_bot_editorial_pro.EditorialProTests.test_primary_long_target_remains_near_ten_minutes) ... ok
+test_public_config_is_overridden_to_private (test_bot_editorial_pro.EditorialProTests.test_public_config_is_overridden_to_private) ... ok
+test_reaction_classifier_avoids_low_importance_clutter (test_bot_editorial_pro.EditorialProTests.test_reaction_classifier_avoids_low_importance_clutter) ... ok
+test_real_media_integrity_check (test_bot_editorial_pro.EditorialProTests.test_real_media_integrity_check) ... 11:45:38 quality short: 8.0s, -21.8 LUFS, silent 0.0%, technical score 84/100, status pass_with_warnings; warnings: integrated loudness outside the preferred YouTube target band, average detected shot duration is high; inspect pacing
+ok
+test_render_and_cache_reuse_with_local_fixture (test_bot_editorial_pro.EditorialProTests.test_render_and_cache_reuse_with_local_fixture) ... 11:45:39 clip boundary fixture 0.00-3.00s -> end 4.80s (postroll_fallback)
+11:45:42 clip boundary fixture 3.00-6.00s -> end 7.80s (postroll_fallback)
+11:45:48 master audio complete: target -14.0 LUFS, true peak <= -1.5 dBFS; duration 10.09s
+11:45:48 rendered render_test.mp4 (planned 10.1s, actual 10.1s, 2 parts)
+11:45:48 render_test.mp4 hash/streams/duration/audio-master manifest verified; reusing it
+11:45:49 quality short: 10.09s, -14.0 LUFS, silent 0.0%, technical score 92/100, status pass_with_warnings; warnings: average detected shot duration is high; inspect pacing
+11:45:49 cached render failed verification (version=True, hash=False, audio_master=True, actual=10.09s, planned=10.05s); rebuilding
+11:45:49 clip boundary fixture 0.00-3.00s -> end 4.80s (postroll_fallback)
+11:45:53 clip boundary fixture 3.00-6.00s -> end 7.80s (postroll_fallback)
+11:45:58 master audio complete: target -14.0 LUFS, true peak <= -1.5 dBFS; duration 10.09s
+11:45:58 rendered render_test.mp4 (planned 10.1s, actual 10.1s, 2 parts)
+ok
+test_render_scheduler_can_fall_back_to_serial_mode (test_bot_editorial_pro.EditorialProTests.test_render_scheduler_can_fall_back_to_serial_mode) ... 11:45:58 render scheduler: 2 eligible output(s), 1 concurrent render worker(s), 2 FFmpeg encoder thread(s) per render
+ok
+test_render_scheduler_runs_outputs_concurrently_and_returns_priority_order (test_bot_editorial_pro.EditorialProTests.test_render_scheduler_runs_outputs_concurrently_and_returns_priority_order) ... 11:45:58 render scheduler: 3 eligible output(s), 3 concurrent render worker(s), 2 FFmpeg encoder thread(s) per render
+11:45:58 render worker complete: story (12.0s)
+11:45:58 render worker complete: hot_01 (12.0s)
+11:45:58 render worker complete: teaser (12.0s)
+ok
+test_run_version_invalidation_only_removes_versioned_caches (test_bot_editorial_pro.EditorialProTests.test_run_version_invalidation_only_removes_versioned_caches) ... 11:45:58 pipeline changed 2.0 -> 7.0; invalidated cached plan/render metadata
+ok
+test_select_long_does_not_keep_same_role_duplicate_from_another_source (test_bot_editorial_pro.EditorialProTests.test_select_long_does_not_keep_same_role_duplicate_from_another_source) ... 11:45:58 long selection: 3/4 moments; 3 sources; roles=['aftermath', 'evidence', 'response']; approx budget=45.5/120s
+ok
+test_select_long_respects_runtime_and_uses_varied_sources (test_bot_editorial_pro.EditorialProTests.test_select_long_respects_runtime_and_uses_varied_sources) ... 11:45:58 long selection: 8/12 moments; 4 sources; roles=['aftermath', 'response', 'setup']; approx budget=110.0/120s
+ok
+test_short_edit_rejects_more_than_60_seconds (test_bot_editorial_pro.EditorialProTests.test_short_edit_rejects_more_than_60_seconds) ... ok
+test_silence_parser_keeps_exact_long_intervals (test_bot_editorial_pro.EditorialProTests.test_silence_parser_keeps_exact_long_intervals) ... ok
+test_subtitle_detector_finds_text_like_lower_third (test_bot_editorial_pro.EditorialProTests.test_subtitle_detector_finds_text_like_lower_third) ... ok
+test_teaser_end_slate_appears_only_at_the_end (test_bot_editorial_pro.EditorialProTests.test_teaser_end_slate_appears_only_at_the_end) ... ok
+test_teaser_language_is_detected (test_bot_editorial_pro.EditorialProTests.test_teaser_language_is_detected) ... ok
+test_teaser_sentence_selection_uses_complete_sentence (test_bot_editorial_pro.EditorialProTests.test_teaser_sentence_selection_uses_complete_sentence) ... ok
+test_text_meme_assets_are_generated_without_external_downloads (test_bot_editorial_pro.EditorialProTests.test_text_meme_assets_are_generated_without_external_downloads) ... ok
+test_ui_silence_policy_requires_both_signals (test_bot_editorial_pro.EditorialProTests.test_ui_silence_policy_requires_both_signals) ... ok
+test_unexpected_public_visibility_is_corrected (test_bot_editorial_pro.EditorialProTests.test_unexpected_public_visibility_is_corrected) ... ok
+test_upload_policy_is_private_only (test_bot_editorial_pro.EditorialProTests.test_upload_policy_is_private_only) ... ok
+test_v7_cards_disabled_by_default_zoom_eased_and_lanczos_used (test_bot_editorial_pro.EditorialProTests.test_v7_cards_disabled_by_default_zoom_eased_and_lanczos_used) ... ok
+test_video_report_schema_has_long_silence_and_ui_sections (test_bot_editorial_pro.EditorialProTests.test_video_report_schema_has_long_silence_and_ui_sections) ... ok
+test_visibility_is_confirmed_if_private (test_bot_editorial_pro.EditorialProTests.test_visibility_is_confirmed_if_private) ... ok
+test_visual_analysis_creates_report_and_contact_sheet (test_bot_editorial_pro.EditorialProTests.test_visual_analysis_creates_report_and_contact_sheet) ... ok
+test_voiceover_edl_requires_visuals_and_narration (test_bot_editorial_pro.EditorialProTests.test_voiceover_edl_requires_visuals_and_narration) ... ok
+test_warnings_do_not_block_private_upload (test_bot_editorial_pro.EditorialProTests.test_warnings_do_not_block_private_upload) ... ok
+
+----------------------------------------------------------------------
+Ran 46 tests in 28.427s
+
+OK

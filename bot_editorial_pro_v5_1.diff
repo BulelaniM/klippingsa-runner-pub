@@ -1,0 +1,1129 @@
+--- bot_editorial_pro_v4.py
++++ bot_editorial_pro.py
+@@ -27,18 +27,30 @@
+     editorial_vision = None
+ 
+ try:
++    import editorial_formats
++except Exception:  # editorial format helpers are optional only for legacy operation
++    editorial_formats = None
++
++try:
+     from pydantic import BaseModel
+ except ImportError:  # only for offline self-test; real runs have pydantic via google-genai
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "4.0"
++PIPELINE_VERSION = "5.1"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+     "videos_per_topic": 8, "max_source_minutes": 180, "max_source_age_days": 365,
+     "caption_langs": "en.*", "cookies_browser": "",
+-    "long_target_seconds": 540, "make_long": True, "make_short": True,
++    "long_target_seconds": 600, "make_long": True, "make_short": True,
++    "max_outputs_per_topic": 6, "max_hot_clips_per_topic": 2, "make_teaser": True,
++    "make_compilation": True, "make_documentary": True, "documentary_min_sources": 4,
++    "documentary_min_moments": 16, "documentary_min_distinct_minutes": 8.0,
++    "documentary_target_seconds": 600, "hot_clip_max_seconds": 55, "teaser_max_seconds": 58,
++    "reaction_overlays": True, "reaction_overlay_max_per_video": 2, "sentence_max_seconds": 75,
++    "audio_aware_clip_ends": True, "clip_preroll_seconds": 0.45, "clip_postroll_seconds": 1.15, "clip_max_tail_seconds": 3.5,
++    "clip_tail_silence_threshold_db": -36, "clip_tail_silence_min_seconds": 0.18,
+     "burn_captions": True, "thumbnail": True,
+     "visual_analysis": True, "visual_scan_mode": "keyframes", "visual_sample_interval_seconds": 0.75, "make_contact_sheets": True,
+     "contact_sheet_max_frames": 48, "face_aware_punch_ins": True,
+@@ -111,13 +123,23 @@
+ # This project is intentionally a private-upload pipeline. Do not let a config typo or old
+ # setting turn a generated video public without the owner's separate manual action.
+ CFG["privacy"] = "private"
++
++
++def target_long_seconds():
++    """Keep the primary long-form target near ten minutes, without padding thin material."""
++    try:
++        return max(600, int(CFG.get("long_target_seconds", 600)))
++    except (TypeError, ValueError):
++        return 600
++
++
+ CACHE, OUT, LOGS = ROOT / "work" / "cache", ROOT / "out", ROOT / "logs"
+ SUBS = ROOT / "work" / "subs"
+ for _d in (CACHE, OUT, LOGS, SUBS, ROOT / "work" / "runs"):
+     _d.mkdir(parents=True, exist_ok=True)
+ STATE_F, LOCK_F = ROOT / "state.json", ROOT / "work" / "bot.lock"
+ RUN = ROOT / "work" / "runs" / "tmp"
+-CLIP_MAX, PUNCH_MAX = 14.0, 8.0
++CLIP_MAX, PUNCH_MAX = 60.0, 8.0
+ LAYOUT = {
+     "short": (1080, 1920, 16, 84),  # 9:16 vertical: (width, height, characters per line, font px)
+     "long":  (1920, 1080, 42, 58),  # 16:9 horizontal
+@@ -224,6 +246,8 @@
+     if previous != PIPELINE_VERSION:
+         for name in ("plan.json", "long_render.json", "short_render.json"):
+             (run_dir / name).unlink(missing_ok=True)
++        for cached_render in run_dir.glob("*_render.json"):
++            cached_render.unlink(missing_ok=True)
+         atomic_write_text(marker, PIPELINE_VERSION)
+         if previous:
+             log(f"pipeline changed {previous} -> {PIPELINE_VERSION}; invalidated cached plan/render metadata")
+@@ -329,6 +353,20 @@
+     issues: list[Issue]
+ 
+ 
++class DocumentaryBeat(BaseModel):
++    chapter: str
++    narration: str
++    evidence_mids: list[str]
++    research_refs: list[str]
++
++
++class DocumentaryScript(BaseModel):
++    title: str
++    description: str
++    tags: list[str]
++    beats: list[DocumentaryBeat]
++
++
+ def next_quota_reset():
+     """Gemini free-tier daily quotas reset at midnight Pacific time."""
+     try:
+@@ -809,18 +847,20 @@
+     return "\n".join(out)
+ 
+ 
+-MOMENTS_SYS = """You are a fact-checking documentary researcher. From the supplied transcripts, extract 20-40 key moments that together tell ONE coherent story.
++MOMENTS_SYS = """You are a meticulous documentary researcher and short-form editor. From the supplied transcripts, extract 30-60 strong, distinct moments that may support several genuinely different video formats.
+ RULES
+ - id = the video LABEL exactly as shown after "=== VIDEO" (V1, V2, ...). Never use titles or invent labels.
+-- Only moments that are explicitly in the transcripts. Never invent speech, facts or times.
+-- start/end are seconds in that video (4-14s total), containing the COMPLETE statement. quote = the first 6-12 words spoken at start, VERBATIM from the transcript. end_quote = the last 6-12 words spoken, VERBATIM.
+-- punch_start/punch_end = the single most striking 3-8 seconds inside the moment.
+-- who = speaker if identifiable from the transcript or title, else 'Unidentified speaker'. summary = one neutral factual sentence attributing the statement ("X says...").
+-- when = when it happened (a date if known from the video upload date or transcript, otherwise relative, e.g. 'days later').
+-- event_order = unique integers 1..N ordering moments by when they happened IN REAL LIFE, not transcript order. Use upload dates as evidence: a response cannot precede what it responds to; background precedes the incident; aftermath comes last.
+-- importance 1-10 (shock, emotion, stakes, clarity as a standalone clip). role = setup | escalation | response | aftermath.
+-- Prefer moments from BOTH sides. Skip filler, ads, intros, repeated points.
+-- This is legitimate news-style reporting on public statements. Quote controversial speech accurately and neutrally; do not refuse or return an empty list unless the transcripts truly contain nothing relevant."""
++- Only moments explicitly supported by the transcripts. Never invent speech, facts or timestamps.
++- Select a complete thought, usually 8-35 seconds. It may be longer when necessary to finish the speaker's sentence or preserve context; do not cut at 14 seconds just to hit a quota. Target a maximum of 60 seconds unless a longer complete answer is essential.
++- quote = first 6-12 words spoken at the moment start, VERBATIM. end_quote = last 6-12 words spoken at the moment end, VERBATIM. Use true transcript wording so code can anchor boundaries.
++- punch_start/punch_end = a striking 3-8 second sub-window ONLY as an optional hook candidate; never substitute this fragment for the full clip when context is necessary.
++- who = identifiable speaker or 'Unidentified speaker'. summary = one neutral factual sentence attributing the statement.
++- when = event date if supported, else relative timing; do not infer a date from upload date alone.
++- event_order = chronological order of real-world events when evidence supports it; otherwise use transcript/source order and do not manufacture chronology.
++- importance 1-10 scores information, evidence, emotional force, clarity as a standalone clip and audience relevance, not merely outrage. role = setup | context | escalation | evidence | response | aftermath | consequence | reaction | joke.
++- Prefer self-contained clips with a clear beginning and a completed ending. Include the lead-in needed to understand pronouns and the ending needed to finish the thought. Avoid clips that become misleading when removed from the full conversation.
++- Prefer materially different source moments; avoid extracting multiple moments that make the same point. Skip ads, intros, filler and repeated points.
++- Never force two conflicting opinions into one video just to create drama. Preserve each speaker's context and attribute opinions/allegations accurately."""
+ 
+ 
+ def norm(x):
+@@ -922,11 +962,22 @@
+             drop["bad_fields"] += 1
+             continue
+         s, e = locate(lines, m, s0, e0)
+-        s, e = limit(lines, s, e, CLIP_MAX)
++        # Crucial end-cut repair: expand to a nearby complete sentence/statement rather than
++        # imposing the old fixed 14-second cap. The chosen moment retains a confidence label.
++        if editorial_formats is not None:
++            s, e, boundary_quality = editorial_formats.complete_statement_bounds(
++                lines, s, e, max_seconds=float(CFG.get("sentence_max_seconds", 75)), max_preroll_seconds=10.0)
++        else:
++            s, e = snap(lines, s, e)
++            boundary_quality = "caption_boundary_fallback"
+         if e - s < 2.5:
+             drop["too_short"] += 1
+             continue
+-        if len(clip_text(lines, s, e).split()) < 5:  # logo bumpers, intros and music beds carry no speech
++        if e - s > float(CFG.get("sentence_max_seconds", 75)) + 0.1:
++            drop["too_short"] += 1
++            continue
++        spoken_text = clip_text(lines, s, e)
++        if len(spoken_text.split()) < 5:  # logo bumpers, intros and music beds carry no speech
+             drop["no_speech"] += 1
+             continue
+         ps = min(max(ps0, s), e - 1)
+@@ -937,7 +988,7 @@
+         if pe - ps < 2:
+             ps, pe = limit(lines, s, e, PUNCH_MAX)
+         out.append({"vid": vid, "s": s, "e": e, "ps": ps, "pe": pe, "who": m.get("who", ""),
+-                    "summary": m.get("summary", ""), "text": clip_text(lines, s, e),
++                    "summary": m.get("summary", ""), "text": spoken_text, "boundary_quality": boundary_quality,
+                     "when": m.get("when", ""), "order": order, "imp": imp, "role": m.get("role", "")})
+     out.sort(key=lambda x: (x["vid"], x["s"]))
+     keep = []
+@@ -992,9 +1043,9 @@
+     return max(jaccard, sequence * 0.85)
+ 
+ 
+-def select_long(ms):
++def select_long(ms, target_seconds=None):
+     """Greedy marginal-value selection with source/role coverage and duplicate-content penalties."""
+-    target = max(120, int(CFG["long_target_seconds"]))
++    target = max(120, int(target_seconds if target_seconds is not None else CFG["long_target_seconds"]))
+     used, chosen, source_counts, role_counts = 10.0, [], {}, {}
+     role_bonus = {"setup": 1.0, "context": 1.0, "escalation": 1.8, "evidence": 2.2,
+                   "response": 2.2, "coverage": 1.0, "aftermath": 1.5, "consequence": 1.7}
+@@ -1117,7 +1168,7 @@
+     seen = set()
+     duration = 0.0
+     for i, item in enumerate(items):
+-        if not isinstance(item, dict) or item.get("k") not in {"clip", "card"}:
++        if not isinstance(item, dict) or item.get("k") not in {"clip", "card", "voiceover"}:
+             raise RuntimeError(f"{kind} edit item {i} has an unknown type")
+         if item["k"] == "clip":
+             if not str(item.get("vid", "")).strip():
+@@ -1133,6 +1184,10 @@
+                 raise RuntimeError(f"{kind} edit plan repeats the exact same source interval: {key}")
+             seen.add(key)
+             duration += end - start
++        elif item["k"] == "voiceover":
++            if not str(item.get("narration", "")).strip() or not item.get("visuals"):
++                raise RuntimeError(f"{kind} voiceover item {i} needs narration and supporting visuals")
++            duration += max(1.0, float(item.get("estimated_seconds", 15)))
+         else:
+             text = str(item.get("text", "")).strip()
+             if not text:
+@@ -1145,6 +1200,178 @@
+     return {"items": len(items), "source_intervals": len(seen), "estimated_seconds": round(duration, 2)}
+ 
+ 
++def unique_moment_seconds(moments):
++    """Approximate distinct transcript coverage, merging overlapping intervals per source video."""
++    by_vid = {}
++    for m in moments:
++        try:
++            a, b = float(m["s"]), float(m["e"])
++            if b > a:
++                by_vid.setdefault(str(m["vid"]), []).append((a, b))
++        except (KeyError, TypeError, ValueError):
++            continue
++    total = 0.0
++    for intervals in by_vid.values():
++        merged = []
++        for a, b in sorted(intervals):
++            if not merged or a > merged[-1][1]:
++                merged.append([a, b])
++            else:
++                merged[-1][1] = max(merged[-1][1], b)
++        total += sum(b-a for a, b in merged)
++    return total
++
++
++DOC_RESEARCH_SYS = """You are a documentary research producer. Use web search to create a research dossier, not a script.
++Return a readable dossier with 8-15 numbered references [R1], [R2]... Each reference must include the exact source URL, publisher/organisation, title, date when available, and what specific claim it supports. Prefer primary documents, direct interviews, official statements, reputable journalism and original records. Distinguish confirmed facts, allegations, opinions and disputed claims. Note disagreements and unknowns. Never fabricate quotations, source titles, dates or URLs. If adequate sources cannot be found, state that clearly."""
++
++DOC_SCRIPT_SYS = """You are a senior documentary writer. Write a properly researched, paced, source-aware documentary episode from the supplied dossier and source transcript excerpts.
++Requirements:
++- Produce 10-14 narration beats in coherent chapter order, approximately 950-1350 total spoken words for an episode targeting about 8-11 minutes at natural narration pace.
++- Every factual beat must reference one or more supplied research IDs (R1, R2...) in research_refs and one or more transcript moment IDs in evidence_mids where relevant.
++- Do not invent facts, quotes, dates, motives or causality. Attribute accusations and opinions; include material responses and uncertainty.
++- Use neutral, natural South African English. No artificial cliff-hangers, sensational filler or repetitive recaps.
++- Each beat narration should be speakable prose, ideally 65-120 words. These source IDs are metadata and must NOT be included in spoken narration.
++- Chapters should be short and accurate. Do not include unsupported dramatic framing.
++Return fields title, description, tags, beats; each beat has chapter, narration, evidence_mids, research_refs."""
++
++
++def build_documentary_output(topic, moments, caps, vids):
++    """Create tier 5 only when source coverage is rich and grounded research is available."""
++    if not CFG.get("make_documentary", True):
++        return None
++    unique_sources = {m.get("vid") for m in moments if m.get("vid")}
++    min_sources = int(CFG.get("documentary_min_sources", 4))
++    min_moments = int(CFG.get("documentary_min_moments", 16))
++    min_seconds = float(CFG.get("documentary_min_distinct_minutes", 8.0)) * 60
++    seconds = unique_moment_seconds(moments)
++    if len(unique_sources) < min_sources or len(moments) < min_moments or seconds < min_seconds:
++        log(f"tier 5 documentary skipped: not enough source coverage (sources={len(unique_sources)}/{min_sources}, "
++            f"moments={len(moments)}/{min_moments}, distinct={seconds/60:.1f}/{min_seconds/60:.1f} min)")
++        return None
++    source_info = {v["id"]: v for v in vids}
++    excerpt_rows = []
++    for i, m in enumerate(sorted(moments, key=lambda x: (-int(x.get("imp", 5)), x.get("order", 0)))[:42], 1):
++        title = source_info.get(m["vid"], {}).get("title", "")
++        excerpt = (m.get("text") or "").strip()[:650]
++        excerpt_rows.append(f"{m['mid']} | speaker={m.get('who','Unknown')} | role={m.get('role','')} | importance={m.get('imp',5)} | "
++                            f"source={title} | transcript={excerpt}")
++    research_prompt = (
++        f"Research this documentary topic as of {datetime.date.today()}: {topic['topic']}\n"
++        f"Starting context (not independently verified): {topic.get('summary','')}\n"
++        "Investigate the timeline, the strongest primary evidence, relevant responses, verified background and what remains disputed. "
++        "Use current and historical sources as appropriate. Prefer primary sources and independent corroboration. Create the numbered source dossier required by the system instruction.\n\n"
++        "Starting source videos (clues, not proof):\n" + "\n".join(
++            f"- {v.get('title','')} | {v.get('channel','')} | https://www.youtube.com/watch?v={v['id']}"
++            for v in vids if v.get("id"))
++    )
++    try:
++        dossier = ask(research_prompt, system=DOC_RESEARCH_SYS, search=True, retries=2)
++    except Exception as exc:
++        log("tier 5 documentary skipped: grounded research unavailable:", str(exc)[:220])
++        return None
++    urls = []
++    for url in re.findall(r"https?://[^\s)\]>]+", dossier or ""):
++        url = url.rstrip(".,;\"'")
++        if url not in urls:
++            urls.append(url)
++    if len(urls) < 3:
++        log(f"tier 5 documentary skipped: research dossier yielded only {len(urls)} explicit URLs")
++        return None
++    refs = "\n".join(f"[R{i+1}] {u}" for i, u in enumerate(urls[:20]))
++    mids = {m["mid"]: m for m in moments}
++    script_prompt = (
++        f"TOPIC: {topic['topic']}\nBACKGROUND: {topic.get('summary','')}\n\nRESEARCH DOSSIER:\n{dossier[:24000]}\n\n"
++        f"TRANSCRIPT MOMENTS:\n{chr(10).join(excerpt_rows)}\n\n"
++        f"Available valid evidence_mids: {', '.join(mids.keys())}\n"
++        "Use the following NORMALIZED reference index for research_refs; its R-numbers override any numbering in the raw dossier above:\n"
++        f"{refs}\n\nTarget runtime is {max(600, int(CFG.get('documentary_target_seconds', 600)))} seconds."
++    )
++    try:
++        doc = ask_json(script_prompt, system=DOC_SCRIPT_SYS, schema=DocumentaryScript, retries=3)
++    except Exception as exc:
++        log("tier 5 documentary skipped: structured script failed:", str(exc)[:220])
++        return None
++    if not isinstance(doc, dict) or not isinstance(doc.get("beats"), list):
++        return None
++    valid_beats, words_total = [], 0
++    all_mids = list(mids.values())
++    fallback_index = 0
++    ref_pattern = re.compile(r"\bR\d+\b")
++    for beat in doc["beats"]:
++        if not isinstance(beat, dict):
++            continue
++        narration = re.sub(r"\s+", " ", str(beat.get("narration", "")).strip())
++        words = len(narration.split())
++        if words < 35 or words > 180:
++            continue
++        evidence = [str(x) for x in beat.get("evidence_mids", []) if str(x) in mids]
++        if not evidence:
++            evidence = [all_mids[fallback_index % len(all_mids)]["mid"]]
++            fallback_index += 1
++        research_refs = [str(x) for x in beat.get("research_refs", [])
++                         if ref_pattern.fullmatch(str(x)) and 1 <= int(str(x)[1:]) <= min(len(urls), 20)]
++        if not research_refs:
++            # The script must not silently present an unsupported factual paragraph as researched.
++            continue
++        valid_beats.append({"chapter": clean(str(beat.get("chapter", "Chapter")), 60),
++                            "narration": narration, "evidence_mids": evidence,
++                            "research_refs": research_refs})
++        words_total += words
++    if len(valid_beats) < 8 or words_total < 850:
++        log(f"tier 5 documentary skipped: script below quality threshold ({len(valid_beats)} beats, {words_total} words)")
++        return None
++    outputs = []
++    for i, beat in enumerate(valid_beats, 1):
++        visual_moments = [mids[mid] for mid in beat["evidence_mids"] if mid in mids]
++        # Use 3-5 distinct clips under each narration beat so the voiceover does not sit on one frozen shot.
++        for m in all_mids:
++            if len(visual_moments) >= 4:
++                break
++            if m not in visual_moments and all(m["vid"] != v["vid"] for v in visual_moments):
++                visual_moments.append(m)
++        visual_refs = [{"vid": m["vid"], "s": m["s"], "e": m["e"]} for m in visual_moments[:5]]
++        outputs.append({"k": "voiceover", "chapter": beat["chapter"], "narration": beat["narration"],
++                        "evidence_mids": beat["evidence_mids"], "research_refs": beat["research_refs"],
++                        "visuals": visual_refs, "estimated_seconds": round(len(beat["narration"].split()) / 2.15, 1)})
++    research_lines = "\n".join(f"- [R{i+1}] {url}" for i, url in enumerate(urls[:20]))
++    desc = clean(str(doc.get("description", f"A researched documentary about {topic['topic']}.")), 1500)
++    desc += "\n\nResearch reference index:\n" + research_lines
++    return {"id": "documentary", "tier": 5, "label": "Research documentary", "profile": "long",
++            "title": clean(str(doc.get("title", topic["topic"] + ": The Full Story")), 95),
++            "description": desc[:4800], "tags": [clean(str(t), 30) for t in doc.get("tags", [])[:15]],
++            "items": outputs, "research_dossier": dossier, "research_urls": urls[:20],
++            "source_count": len(unique_sources), "word_count": words_total, "target_seconds": max(600, int(CFG.get("documentary_target_seconds", 600)))}
++
++
++def choose_teaser_moments(moments, caps, max_seconds=58.0, max_clips=5):
++    """Collect complete sentences for a fast preview montage; never uses voiceover/card narration."""
++    ranked = sorted(moments, key=lambda m: (int(m.get("imp", 5)), len((m.get("text") or "").split())), reverse=True)
++    selected, used_sources, total = [], set(), 0.0
++    if editorial_formats is None:
++        return []
++    for m in ranked:
++        span = editorial_formats.extract_teaser_sentence(caps.get(m.get("vid"), []), float(m["s"]), float(m["e"]), 13.0)
++        if not span:
++            continue
++        a, b = span
++        pre = min(float(CFG.get("clip_preroll_seconds", 0.45)), max(0.0, a))
++        tail = min(float(CFG.get("clip_max_tail_seconds", 3.5)), 1.5)
++        # A preview must fit after render padding, not merely according to transcript time.
++        d = b - a + pre + tail + 0.08
++        if d < 3.0 or total + d > max_seconds:
++            continue
++        if any(x["vid"] == m["vid"] for x in selected) and len(used_sources) < 3:
++            continue
++        if any(editorial_formats.moment_similarity(m, x) > 0.75 for x in selected):
++            continue
++        selected.append({**m, "teaser_s": a, "teaser_e": b})
++        used_sources.add(m["vid"]); total += d
++        if len(selected) >= max_clips:
++            break
++    return selected if len(selected) >= 3 else []
++
++
+ def build_plan():
+     src = stage("sources", gather_sources)
+     topic, vids = src["topic"], src["vids"]
+@@ -1173,7 +1400,7 @@
+         st["current_run"] = None
+         save_state(st)
+         raise TopicFailed(f"only {len(ms)} usable moments for '{topic['topic']}'")
+-    sel_long = select_long(ms)
++    sel_long = select_long(ms, target_seconds=target_long_seconds())
+ 
+     def script_stage():
+         sel_short = select_short(sel_long)
+@@ -1208,6 +1435,7 @@
+             return {"k": "clip", "vid": m["vid"], "s": round(float(a), 3), "e": round(float(b), 3),
+                     "chapter": chap, "mid": m.get("mid"), "role": m.get("role", ""),
+                     "importance": m.get("imp", 5), "speaker": m.get("who", ""),
++                    "boundary_quality": m.get("boundary_quality", "unknown"),
+                     "editorial_summary": m.get("summary", ""),
+                     "transcript_excerpt": (clip_text(caps[m["vid"]], m["s"], m["e"]) or m.get("text", ""))[:600],
+                     "source_title": source.get("title", ""), "source_channel": source.get("channel", ""),
+@@ -1245,12 +1473,147 @@
+             if m is top:
+                 continue
+             S.append(clip(m, m["ps"], m["pe"]))
+-        used = {i["vid"] for i in L + S if i["k"] == "clip"}
+         validate_edit_items(L, "long")
+         if S:
+             validate_edit_items(S, "short")
+-        return {"script": script, "long": L, "short": S, "top": top["vid"], "top_t": (top["ps"] + top["pe"]) / 2,
+-                "sources": [v for v in vids if v["id"] in used], "topic": topic["topic"]}
++
++        # TIER OUTPUTS: only create formats supported by the amount and quality of material.
++        # The story output comes first so upload-quota truncation keeps the most complete video.
++        outputs = []
++        max_outputs = max(1, min(6, int(CFG.get("max_outputs_per_topic", 6))))
++        source_by_id = {v["id"]: v for v in vids}
++
++        def output_spec(oid, tier, label, profile, items, title, description, tags=None, **extra):
++            outputs.append({"id": oid, "tier": tier, "label": label, "profile": profile,
++                            "items": items, "title": clean(title, 100), "description": clean(description, 4800),
++                            "tags": tags or script.get("tags", []), **extra})
++
++        credit_block = "\n\nSource material:\n" + "\n".join(
++            f"- {v.get('title','')} ({v.get('channel','')}): https://www.youtube.com/watch?v={v['id']}"
++            for v in vids if v.get("id"))
++        rights_note = ("\n\nSource links are provided for traceability; they do not grant reuse rights. "
++                       "Claims and opinions remain attributed to their speakers.")
++
++        # Tier 3: the existing evidence-led edit, now aimed nearer ten minutes when material allows.
++        if CFG.get("make_long", True):
++            story_items = [dict(x) for x in L]
++            stickers = 0
++            if editorial_formats is not None and CFG.get("reaction_overlays", True):
++                for item in story_items:
++                    if item.get("k") != "clip" or stickers >= int(CFG.get("reaction_overlay_max_per_video", 2)):
++                        continue
++                    moment = next((m for m in sel_long if m.get("mid") == item.get("mid")), None)
++                    reaction = editorial_formats.choose_reaction(moment) if moment else None
++                    if reaction and int(item.get("importance", 5)) >= 8:
++                        item["reaction"] = reaction; stickers += 1
++            output_spec("story", 3, "Story edit (existing format)", "long", story_items,
++                        script["title_long"], script["description_long"] + credit_block + rights_note,
++                        thumbnail=True, target_seconds=target_long_seconds())
++
++        # Tier 1: standalone complete hot clips. Each output contains one full thought, not a montage.
++        hot = []
++        if CFG.get("make_short", True) and editorial_formats is not None:
++            hot_max = min(float(CFG.get("hot_clip_max_seconds", 55)),
++                          60.0 - float(CFG.get("clip_preroll_seconds", 0.45))
++                          - float(CFG.get("clip_max_tail_seconds", 3.5)) - 0.5)
++            hot = editorial_formats.select_hot_moments(ms, max_count=int(CFG.get("max_hot_clips_per_topic", 2)),
++                                                       max_seconds=max(8.0, hot_max))
++            for i, m in enumerate(hot, 1):
++                item = clip(m, m["s"], m["e"])
++                if CFG.get("reaction_overlays", True):
++                    item["reaction"] = editorial_formats.choose_reaction(m)
++                source = source_by_id.get(m["vid"], {})
++                title = (m.get("summary") or m.get("text") or topic["topic"]).strip()
++                if m.get("who") and str(m["who"]).lower() not in title.lower():
++                    title = f"{m['who']}: {title}"
++                desc = (f"A standalone excerpt from {source.get('title', 'the original source')} ({source.get('channel','')}). "
++                        f"Speaker: {m.get('who') or 'not identified'}.\n\nTranscript excerpt: {m.get('text','')}\n\n"
++                        f"Original source: https://www.youtube.com/watch?v={m['vid']}" + rights_note)
++                output_spec(f"hot_{i:02d}", 1, "Standalone hot clip", "short", [item], title, desc,
++                            tags=script.get("tags", []), source_id=m["vid"], source_mid=m.get("mid"),
++                            boundary_quality=m.get("boundary_quality", "unknown"))
++
++        # Tier 2: no-voiceover teaser assembled only from complete transcript sentences.
++        if CFG.get("make_teaser", True) and CFG.get("make_short", True):
++            teaser_moments = choose_teaser_moments(ms, caps,
++                max_seconds=float(CFG.get("teaser_max_seconds", 58)), max_clips=5)
++            if len(teaser_moments) >= 3:
++                teaser_items = []
++                max_stickers = max(0, int(CFG.get("reaction_overlay_max_per_video", 2)))
++                sticker_count = 0
++                for j, m in enumerate(teaser_moments):
++                    item = clip(m, m["teaser_s"], m["teaser_e"])
++                    item["max_tail_seconds"] = 1.5
++                    if j == 0:
++                        item["overlay_text"] = "COMING SOON"
++                        item["overlay_seconds"] = 2.4
++                    if j == len(teaser_moments) - 1:
++                        item["overlay_text"] = "FULL HIGHLIGHTS COMING SOON"
++                        item["overlay_seconds"] = 2.8
++                    if editorial_formats is not None and sticker_count < max_stickers:
++                        reaction = editorial_formats.choose_reaction(m)
++                        if reaction:
++                            item["reaction"] = reaction; sticker_count += 1
++                    teaser_items.append(item)
++                teaser_title = f"Coming Soon: {topic['topic']}"
++                teaser_desc = (f"A no-voiceover preview of selected moments from the upcoming video about {topic['topic']}.\n"
++                               "Statements are excerpts from their original contexts; the full video includes more context."
++                               + credit_block + rights_note)
++                output_spec("teaser", 2, "Podcast highlights teaser (no voiceover)", "short", teaser_items,
++                            teaser_title, teaser_desc, tags=script.get("tags", []), voiceover=False,
++                            target_seconds=float(CFG.get("teaser_max_seconds", 58)))
++
++        # Tier 4: an extended compilation from unused, non-overlapping moments. It is omitted
++        # unless there is enough additional material to make a distinct 6.5-10 minute episode.
++        if CFG.get("make_compilation", True) and editorial_formats is not None:
++            used_mids = {x.get("mid") for x in L if x.get("k") == "clip" and x.get("mid")}
++            # A compilation should add material, not duplicate the dedicated hot-clip outputs.
++            used_mids.update(m.get("mid") for m in hot if m.get("mid"))
++            comp_moments = editorial_formats.select_unused_compilation(
++                ms, used_mids, target_seconds=float(target_long_seconds()), min_seconds=390.0)
++            if comp_moments:
++                comp_items = []
++                sticker_count = 0
++                for m in comp_moments:
++                    item = clip(m, m["s"], m["e"], str(m.get("role", "")).title())
++                    if editorial_formats.choose_reaction(m) and sticker_count < 1:
++                        item["reaction"] = editorial_formats.choose_reaction(m); sticker_count += 1
++                    comp_items.append(item)
++                comp_title = clean(f"{topic['topic']}: Full Statements & Highlights", 95)
++                comp_desc = (f"An extended compilation of complete source moments about {topic['topic']}. "
++                             "The clips are kept as full statements where transcript punctuation permits; allegations and opinions remain attributed."
++                             + credit_block + rights_note)
++                output_spec("compilation", 4, "Extended full-clip compilation", "long", comp_items,
++                            comp_title, comp_desc, tags=script.get("tags", []), thumbnail=False,
++                            target_seconds=target_long_seconds(), voiceover=False)
++
++        # Tier 5: optional research documentary. A failed grounding or weak evidence threshold
++        # skips this tier rather than filling ten minutes with invented connective narration.
++        try:
++            documentary = build_documentary_output(topic, ms, caps, vids) if CFG.get("make_documentary", True) else None
++            if documentary:
++                outputs.append(documentary)
++        except Exception as exc:
++            log("tier 5 documentary generation skipped safely:", str(exc)[:220])
++
++        outputs = outputs[:max_outputs]
++        used = set()
++        for spec in outputs:
++            for item in spec.get("items", []):
++                if item.get("k") == "clip" and item.get("vid"):
++                    used.add(item["vid"])
++                for visual in item.get("visuals", []):
++                    if visual.get("vid"):
++                        used.add(visual["vid"])
++        if not outputs:
++            raise TopicFailed("no output formats met the material-quality thresholds")
++        for spec in outputs:
++            validate_edit_items(spec.get("items", []), "short" if spec.get("profile") == "short" else "long")
++        return {"script": script, "long": L, "short": S, "outputs": outputs,
++                "top": top["vid"], "top_t": (top["ps"] + top["pe"]) / 2,
++                "sources": [v for v in vids if v["id"] in used], "topic": topic["topic"],
++                "content_coverage_seconds": round(unique_moment_seconds(ms), 2),
++                "content_coverage_minutes": round(unique_moment_seconds(ms) / 60, 2)}
+ 
+     return stage("plan", script_stage)
+ 
+@@ -1367,39 +1730,129 @@
+     return wins[:max_windows]
+ 
+ 
+-def cut(vid, s0, e0, kind, out, idx):
++def reaction_asset(name):
++    """Return a local transparent PNG reaction sticker, creating the original asset pack if needed."""
++    if not name or not CFG.get("reaction_overlays", True):
++        return None
++    folder = ROOT / "assets" / "reactions"
++    path = folder / f"{name}.png"
++    if not path.exists() and editorial_formats is not None:
++        try:
++            editorial_formats.create_reaction_assets(folder)
++        except Exception as exc:
++            log("reaction sticker asset creation failed:", str(exc)[:160])
++    return path if path.exists() and path.stat().st_size > 1000 else None
++
++
++def ff_filter_path(path):
++    """Escape a path for FFmpeg filter arguments, including Windows drive paths."""
++    return str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
++
++
++_AUDIO_TAIL_CACHE = {}
++
++
++def natural_clip_end(src, transcript_end, source_duration, max_tail_override=None):
++    """Choose a safer clip end using a short FFmpeg silence scan near the transcript boundary.
++
++    Caption timestamps often finish slightly before the spoken word. Prefer the first
++    audible tail-to-silence transition after the intended sentence; when no silence is
++    measurable (music/continuous room noise), keep a conservative post-roll instead.
++    The per-process cache prevents rescanning the same source timestamp for multiple tiers.
++    """
++    end = max(0.0, min(float(transcript_end), max(0.0, float(source_duration) - 0.08)))
++    duration = float(source_duration or 0.0)
++    if duration <= 0.1:
++        return end, "unknown_source_duration"
++    minimum = max(0.3, float(CFG.get("clip_postroll_seconds", 1.15)))
++    max_tail = max(minimum, float(CFG.get("clip_max_tail_seconds", 3.5)))
++    if max_tail_override is not None:
++        max_tail = max(0.3, min(max_tail, float(max_tail_override)))
++        minimum = min(minimum, max_tail)
++    fallback = min(duration - 0.08, end + minimum)
++    if not CFG.get("audio_aware_clip_ends", True) or end >= duration - 0.12:
++        return max(end, fallback), "postroll_fallback"
++    try:
++        stat = Path(src).stat()
++        key = (str(Path(src).resolve()), stat.st_size, stat.st_mtime_ns, round(end, 2),
++               round(minimum, 2), round(max_tail, 2), CFG.get("clip_tail_silence_threshold_db", -36),
++               CFG.get("clip_tail_silence_min_seconds", 0.18))
++        if key in _AUDIO_TAIL_CACHE:
++            return _AUDIO_TAIL_CACHE[key]
++        # Include a small pre-boundary window so FFmpeg can establish signal state, but
++        # never accept silence that starts before the last expected words should finish.
++        scan_start = max(0.0, end - 0.25)
++        scan_duration = min(max_tail + 0.75, duration - scan_start - 0.02)
++        if scan_duration <= 0.1:
++            result = (fallback, "postroll_fallback")
++            _AUDIO_TAIL_CACHE[key] = result
++            return result
++        cmd = [exe("ffmpeg"), "-hide_banner", "-nostats", "-ss", f"{scan_start:.3f}",
++               "-t", f"{scan_duration:.3f}", "-i", str(src), "-vn", "-af",
++               f"silencedetect=noise={float(CFG.get('clip_tail_silence_threshold_db', -36))}dB:"
++               f"d={float(CFG.get('clip_tail_silence_min_seconds', 0.18)):.2f}", "-f", "null", "-"]
++        result_run = run(cmd, check=False, full=True)
++        stderr = getattr(result_run, "stderr", "") or ""
++        starts = [scan_start + float(x) for x in re.findall(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)", stderr)]
++        # Require the quiet transition to occur after the expected sentence end. This avoids
++        # mistaking a pause between words in the pre-roll window for a completed statement.
++        candidates = [x for x in starts if end + 0.22 <= x <= min(duration - 0.08, end + max_tail)]
++        if getattr(result_run, "returncode", 1) == 0 and candidates:
++            # Keep a short breath/room tail after the detected silence onset for natural sound.
++            natural = min(duration - 0.08, end + max_tail, candidates[0] + 0.16)
++            chosen = max(min(duration - 0.08, end + 0.30), natural)
++            decision = (chosen, "audio_silence_boundary")
++        else:
++            decision = (fallback, "postroll_fallback")
++        _AUDIO_TAIL_CACHE[key] = decision
++        if decision[1] == "audio_silence_boundary":
++            log(f"audio-aware clip tail: transcript end {end:.2f}s -> {decision[0]:.2f}s ({decision[1]})")
++        return decision
++    except Exception as exc:
++        log("audio-aware clip-tail scan unavailable; using safe post-roll:", str(exc)[:140])
++        return fallback, "postroll_fallback"
++
++
++def cut(vid, s0, e0, kind, out, idx, reaction=None, overlay_text="", overlay_seconds=2.2,
++        max_tail_seconds=None):
+     W, H = LAYOUT[kind][:2]
+-    s = max(0.0, s0 - 0.35)
+-    dur = (e0 + 0.5) - s
+-    fo = max(0.0, dur - 0.15)
+-    ass = f"work/subs/s{idx}.ass"
+-    lines = captions(vid) or []
+-    wins = punch_windows(lines, s0, e0, s) if CFG.get("punch_ins", True) else []
+-    has_subs = False
+-    en = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in wins) if wins else ""
+-    audio = (f"[0:a:0]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,"
+-             f"afade=t=in:st=0:d=0.03,afade=t=out:st={max(0, dur - 0.04):.2f}:d=0.04[a]")
+     try:
+         src = download(vid)
+     except Exception as e:
+         log(f"source {vid} could not be downloaded, skipping its clips: {str(e)[-200:]}")
+         return 0.0
++    # Keep a small lead-in and a generous natural tail. Caption timestamps often lag speech;
++    # the additional tail prevents consonants/last words being shaved off at section cuts.
++    src_duration = get_audio_duration(src)
++    base_end = min(float(e0), max(0.1, src_duration - 0.08)) if src_duration > 0 else float(e0)
++    safe_end, tail_method = natural_clip_end(src, base_end, src_duration, max_tail_override=max_tail_seconds) if src_duration > 0 else (base_end, "unknown_source_duration")
++    s = max(0.0, float(s0) - float(CFG.get("clip_preroll_seconds", 0.45)))
++    dur = max(0.25, safe_end - s)
++    log(f"clip boundary {vid} {s0:.2f}-{e0:.2f}s -> end {safe_end:.2f}s ({tail_method})")
++    ass = f"work/subs/s{idx}.ass"
++    lines = captions(vid) or []
++    wins = punch_windows(lines, s0, safe_end, s) if CFG.get("punch_ins", True) else []
++    has_subs = False
++    en = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in wins) if wins else ""
++    fade_out = min(0.12, max(0.04, dur * 0.015))
++    audio = (f"[0:a:0]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,"
++             f"afade=t=in:st=0:d=0.06,afade=t=out:st={max(0, dur - fade_out):.2f}:d={fade_out:.2f}[a]")
+     existing_subs = {"likely_existing_subtitles": False, "presence_pct": 0.0, "note": "visual detector unavailable"}
+     if CFG.get("avoid_duplicate_source_captions", True) and editorial_vision is not None:
+         try:
+             existing_subs = editorial_vision.detect_existing_subtitles(
+-                src, s, min(e0, s + dur), samples=int(CFG.get("subtitle_detection_samples", 5)), kind=kind)
++                src, s, min(safe_end, s + dur), samples=int(CFG.get("subtitle_detection_samples", 5)), kind=kind)
+             if existing_subs.get("likely_existing_subtitles"):
+                 log(f"{vid} {s0:.1f}-{e0:.1f}s: embedded subtitle-like text detected in "
+                     f"{existing_subs.get('presence_pct', 0)}% of samples; suppressing duplicate burned captions")
+         except Exception as e:
+             log("embedded-subtitle detection failed; keeping normal caption behavior:", str(e)[:180])
+     has_subs = bool(CFG["burn_captions"] and not existing_subs.get("likely_existing_subtitles")
+-                    and make_ass(lines, s0, e0, s, kind, ROOT / ass))
++                    and make_ass(lines, s0, safe_end, s, kind, ROOT / ass))
+     focus = {"crop_x_fraction": 0.5, "crop_y_fraction": 0.5, "detected": False}
+     if wins and CFG.get("face_aware_punch_ins", True) and editorial_vision is not None:
+         try:
+-            focus = editorial_vision.face_focus_for_interval(src, s0, e0, W, H)
++            focus = editorial_vision.face_focus_for_interval(src, s0, safe_end, W, H)
+             if focus.get("detected"):
+                 log(f"face-aware punch-in for {vid}: crop x={focus.get('crop_x_fraction')} y={focus.get('crop_y_fraction')}")
+         except Exception as e:
+@@ -1418,10 +1871,34 @@
+     base = (f"[0:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
+             f"crop={bw}:{bh},boxblur=8:2,scale={W}:{H}[bg];"
+             + fg + "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30")
++    sticker = reaction_asset(reaction)
++    textfile = None
++    if str(overlay_text or "").strip():
++        textfile = RUN / "overlays" / f"{idx}_overlay.txt"
++        textfile.parent.mkdir(parents=True, exist_ok=True)
++        atomic_write_text(textfile, str(overlay_text).strip()[:80])
+     for with_subs in ([True, False] if has_subs else [False]):
+-        v = base + (f",subtitles={ass}" if with_subs else "") + "[v]"
+-        r = run([exe("ffmpeg"), "-y", "-ss", f"{s:.2f}", "-i", src, "-t", f"{dur:.2f}",
+-                 "-filter_complex", v + ";" + audio, "-map", "[v]", "-map", "[a]", *enc(), out], full=True)
++        vf = base + (f",subtitles='{ff_filter_path(ROOT / ass)}'" if with_subs else "")
++        if textfile:
++            fontsize = 72 if kind == "short" else 54
++            show_for = min(max(0.7, float(overlay_seconds)), max(0.8, dur - 0.15))
++            vf += (f",drawtext={fontarg()}textfile='{ff_filter_path(textfile)}':fontcolor=white:fontsize={fontsize}:"
++                   f"borderw=4:bordercolor=black:box=1:boxcolor=black@0.62:boxborderw=18:"
++                   f"x=(w-text_w)/2:y=h*0.12:enable='between(t,0.12,{show_for:.2f})'")
++        vf += "[v0]"
++        cmd = [exe("ffmpeg"), "-y", "-ss", f"{s:.2f}", "-i", str(src)]
++        graph = vf + ";" + audio
++        vmap = "[v0]"
++        if sticker:
++            cmd += ["-loop", "1", "-framerate", "30", "-i", str(sticker)]
++            sticker_size = 205 if kind == "short" else 170
++            graph += (f";[1:v]scale={sticker_size}:-1,scale=w='iw*(0.92+0.08*sin(8*t))':h=-1:eval=frame,"
++                      f"format=rgba,colorchannelmixer=aa=0.96,fade=t=in:st=0:d=0.12:alpha=1,"
++                      f"fade=t=out:st=1.45:d=0.22:alpha=1[reaction];"
++                      f"[v0][reaction]overlay=x=W-w-42:y=H*0.16:enable='between(t,0.35,{min(2.6, max(0.8, dur-0.1)):.2f})':eof_action=pass[vout]")
++            vmap = "[vout]"
++        cmd += ["-t", f"{dur:.2f}", "-filter_complex", graph, "-map", vmap, "-map", "[a]", *enc(), str(out)]
++        r = run(cmd, full=True)
+         if r.returncode == 0:
+             return dur
+     log("clip failed, skipping:", vid, r.stderr[-300:])
+@@ -1725,10 +2202,131 @@
+     return result
+ 
+ 
++def make_voiceover_ass(text, duration, kind, path):
++    """Create approximate burned captions for generated narration, positioned away from lower-thirds."""
++    W, H = LAYOUT[kind][:2]
++    fontsize = 54 if kind == "short" else 42
++    margin_v = 300 if kind == "short" else 88
++    char_width = 22 if kind == "short" else 34
++    words = re.findall(r"\S+", str(text or ""))
++    chunks, current = [], []
++    max_words = 5 if kind == "short" else 8
++    for word in words:
++        candidate = " ".join(current + [word])
++        if current and (len(candidate) > char_width or len(current) >= max_words):
++            chunks.append(" ".join(current)); current = [word]
++        else:
++            current.append(word)
++    if current:
++        chunks.append(" ".join(current))
++    weights = [max(1, len(x.split())) for x in chunks]
++    total = sum(weights) or 1
++    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\nWrapStyle: 0\n\n[V4+ Styles]\n"
++            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
++            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
++            "MarginR, MarginV, Encoding\nStyle: Default,Arial,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,"
++            "100,100,0,0,1,4,1,8,70,70,%d,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
++            "MarginV, Effect, Text\n") % (W, H, fontsize, margin_v)
++    events, cursor = [], 0.0
++    for chunk, weight in zip(chunks, weights):
++        span = duration * weight / total
++        begin, finish = cursor, min(duration, cursor + span)
++        cursor = finish
++        clean = re.sub(r"[{}\\]", "", chunk)
++        events.append(f"Dialogue: 0,{ass_t(begin)},{ass_t(finish)},Default,,0,0,0,,{clean}")
++    Path(path).write_text(head + "\n".join(events) + "\n", "utf-8")
++    return bool(events)
++
++
++def render_voiceover(item, kind, out, idx):
++    """Render narration over several source-grounded B-roll shots with generated captions."""
++    narration = str(item.get("narration", "")).strip()
++    if not narration:
++        return 0.0
++    audio_base = RUN / "voiceovers"
++    audio_base.mkdir(parents=True, exist_ok=True)
++    audio = speak(narration, audio_base / f"{idx}_narration", CFG.get("voice"))
++    if not audio or not Path(audio).exists():
++        log(f"documentary narration failed for segment {idx}; skipping that segment")
++        return 0.0
++    duration = get_audio_duration(audio)
++    if duration < 2.0:
++        Path(audio).unlink(missing_ok=True)
++        return 0.0
++    visuals = item.get("visuals") or []
++    if not visuals:
++        Path(audio).unlink(missing_ok=True)
++        log(f"voiceover segment {idx} has no supporting visuals")
++        return 0.0
++    W, H = LAYOUT[kind][:2]
++    # Aim for a visual change about every 5-9 seconds; if the narration is long, cycle
++    # among distinct supporting moments rather than repeating one static frame.
++    visual_count = min(6, max(1, int((duration + 6.9) // 7.0)))
++    selected = []
++    for visual in visuals:
++        if visual not in selected:
++            selected.append(visual)
++    if len(selected) < visual_count:
++        for visual in visuals:
++            if visual not in selected:
++                selected.append(visual)
++            if len(selected) >= visual_count:
++                break
++    if not selected:
++        Path(audio).unlink(missing_ok=True)
++        return 0.0
++    selected = selected[:visual_count]
++    span = duration / len(selected)
++    args = [exe("ffmpeg"), "-y", "-hide_banner"]
++    graph_parts, video_labels, durations = [], [], []
++    input_index = 0
++    for visual in selected:
++        try:
++            src = download(str(visual["vid"]))
++            ss = max(0.0, float(visual.get("s", 0)))
++            source_end = max(ss + 0.5, float(visual.get("e", ss + span)))
++            segment = min(span, source_end - ss, 13.0)
++            segment = max(1.0, segment)
++            args += ["-ss", f"{ss:.3f}", "-t", f"{segment:.3f}", "-i", str(src)]
++            graph_parts.append(
++                f"[{input_index}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
++                f"setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v{input_index}]"
++            )
++            video_labels.append(f"[v{input_index}]")
++            durations.append(segment)
++            input_index += 1
++        except Exception as exc:
++            log("voiceover visual source skipped:", str(exc)[:160])
++    if not durations:
++        Path(audio).unlink(missing_ok=True)
++        return 0.0
++    args += ["-i", str(audio)]
++    audio_index = input_index
++    concat_inputs = "".join(video_labels)
++    total_visual = sum(durations)
++    graph_parts.append(
++        f"{concat_inputs}concat=n={len(video_labels)}:v=1:a=0,tpad=stop_mode=clone:stop_duration={max(0.0, duration-total_visual):.3f},"
++        f"trim=duration={duration:.3f},setpts=PTS-STARTPTS[vbase]"
++    )
++    ass = audio_base / f"{idx}.ass"
++    make_voiceover_ass(narration, duration, kind, ass)
++    graph_parts.append(f"[vbase]subtitles='{ff_filter_path(ass)}'[vout]")
++    cmd = args + ["-t", f"{duration:.3f}", "-filter_complex", ";".join(graph_parts),
++                  "-map", "[vout]", "-map", f"{audio_index}:a:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
++                  *enc(), "-movflags", "+faststart", str(out)]
++    r = run(cmd, check=False, full=True)
++    Path(audio).unlink(missing_ok=True)
++    if r.returncode != 0 or not Path(out).exists():
++        log(f"voiceover render failed for segment {idx}:", (r.stderr or "")[-500:])
++        Path(out).unlink(missing_ok=True)
++        return 0.0
++    return get_audio_duration(out)
++
++
+ def render(items, kind, name):
+     """Render from the EDL, validate cache reuse, and fall back to re-encoding if concat-copy fails."""
+     final = OUT / f"{name}.mp4"
+-    side = RUN / f"{kind}_render.json"
++    side = RUN / f"{name}_render.json"
+     if final.exists() and side.exists():
+         try:
+             d = json.loads(side.read_text("utf-8"))
+@@ -1759,24 +2357,30 @@
+         side.unlink(missing_ok=True)
+ 
+     parts, marks, planned_t = [], [], 0.0
+-    pdir = RUN / f"parts_{kind}"
++    pdir = RUN / f"parts_{name}"
+     pdir.mkdir(parents=True, exist_ok=True)
+     for i, it in enumerate(items):
+         out = pdir / f"{i:03d}.mp4"
+         if it.get("chapter"):
+             marks.append((planned_t, it["chapter"]))
+-        d = card(it["text"], kind, out, bg=card_bg_ref(items, i)) if it["k"] == "card" else cut(
+-            it["vid"], it["s"], it["e"], kind, out, f"{kind}{i}")
++        if it["k"] == "card":
++            d = card(it["text"], kind, out, bg=card_bg_ref(items, i))
++        elif it["k"] == "voiceover":
++            d = render_voiceover(it, kind, out, f"{name}_{i}")
++        else:
++            d = cut(it["vid"], it["s"], it["e"], kind, out, f"{name}_{i}",
++                    reaction=it.get("reaction"), overlay_text=it.get("overlay_text", ""),
++                    overlay_seconds=it.get("overlay_seconds", 2.2), max_tail_seconds=it.get("max_tail_seconds"))
+         if d and out.exists() and out.stat().st_size > 10_000:
+             parts.append(out)
+             planned_t += d
+         else:
+             log(f"{kind} EDL item {i + 1} did not render; it will not be concatenated")
+-    min_parts = 2 if kind == "short" else 4
++    min_parts = 1 if kind == "short" else 3
+     if len(parts) < min_parts:
+         raise RuntimeError(f"{kind}: only {len(parts)} usable parts rendered; need at least {min_parts}")
+ 
+-    lst = RUN / f"{kind}_list.txt"
++    lst = RUN / f"{name}_list.txt"
+     # FFconcat paths use single-quote escaping to tolerate apostrophes in folder names.
+     def ffconcat_quote(path):
+         return path.resolve().as_posix().replace("'", "'\\''")
+@@ -1894,6 +2498,26 @@
+     return {"title": clean(sc[f"title_{kind}"], 100), "description": body[:4900], "tags": tags}
+ 
+ 
++def metadata_for_output(plan, spec, marks):
++    """Build per-output YouTube metadata without assuming there are only long/short outputs."""
++    title = clean(str(spec.get("title") or plan.get("topic") or "Video"), 100)
++    description = clean(str(spec.get("description") or ""), 4600)
++    if spec.get("profile") == "long" and chapters(marks):
++        description += "\n\nChapters:\n" + chapters(marks)
++    tags, total = [], 0
++    for tg in spec.get("tags") or plan.get("script", {}).get("tags", []):
++        tg = clean(str(tg), 30)
++        if tg and total + len(tg) < 450:
++            tags.append(tg); total += len(tg) + 1
++    if spec.get("profile") == "short" and "#Shorts" not in description:
++        description += "\n\n#Shorts"
++    return {"title": title, "description": description[:4900], "tags": tags,
++            "tier": int(spec.get("tier", 3)), "label": spec.get("label", spec.get("id", "output")),
++            "profile": spec.get("profile", "long"), "target_seconds": spec.get("target_seconds"),
++            "research_urls": spec.get("research_urls", []), "voiceover": bool(spec.get("voiceover", False)),
++            "thumbnail": bool(spec.get("thumbnail", False))}
++
++
+ # ------------------------------------------------------------------ 5. orchestrate
+ def probe_media(path):
+     """Return ffprobe JSON for a media file or raise an actionable integrity error."""
+@@ -2115,7 +2739,7 @@
+         flags.append("multiple black segments detected; inspect timestamps")
+     if q["avg_shot_s"] is not None and q["avg_shot_s"] > (7 if kind == "short" else 10):
+         flags.append("average detected shot duration is high; inspect pacing")
+-    if kind == "long" and duration < int(CFG.get("long_target_seconds", 540)) * 0.65:
++    if kind == "long" and duration < target_long_seconds() * 0.65:
+         flags.append("render is materially shorter than the configured long-video target")
+     if q["lufs"] is None:
+         flags.append("integrated loudness measurement unavailable")
+@@ -2214,69 +2838,80 @@
+     RUN = ROOT / "work" / "runs" / stamp
+     RUN.mkdir(parents=True, exist_ok=True)
+     prepare_run_version(RUN)
+-    n_vids = int(CFG["make_long"]) + int(CFG["make_short"])
+-    if CFG["upload"] and uploads_last_24h(s) + n_vids > CFG["max_uploads_per_day"]:
+-        return log("daily upload quota guard: skipping this cycle")
+-    if time.time() < s.get("yt_blocked_until", 0):
+-        return log(f"YouTube cooldown active until {datetime.datetime.fromtimestamp(s['yt_blocked_until']):%H:%M}; skipping")
+-    run([exe("yt-dlp"), "--update-to", CFG["ytdlp_channel"]], check=False)  # YouTube changes weekly
++    upload_slots = max(0, int(CFG.get("max_uploads_per_day", 6)) - uploads_last_24h(s))
++    if CFG["upload"] and upload_slots <= 0:
++        log("daily upload quota exhausted; will still render eligible outputs locally and skip YouTube uploads")
++    if CFG["upload"] and upload_slots > 0 and time.time() < s.get("yt_blocked_until", 0):
++        log(f"YouTube cooldown active until {datetime.datetime.fromtimestamp(s['yt_blocked_until']):%H:%M}; rendering locally and skipping uploads")
++        upload_slots = 0
++    if CFG["upload"] and upload_slots > 0:
++        run([exe("yt-dlp"), "--update-to", CFG["ytdlp_channel"]], check=False)  # YouTube changes weekly
+     plan = build_plan()
++    specs = list(plan.get("outputs") or [])
++    if CFG["upload"] and len(specs) > upload_slots:
++        log(f"daily upload quota: preserving all {len(specs)} eligible local renders; at most {upload_slots} can upload automatically today")
+     meta, thumbs = {}, None
+-    if CFG["make_long"]:
+-        meta["long"] = metadata(plan, "long", [])
+-        try:
+-            dur, marks = render(plan["long"], "long", f"{stamp}_long")
+-            meta["long"] = metadata(plan, "long", marks)
+-            meta["long"]["qa"] = qa_report(OUT / f"{stamp}_long.mp4", "long", expected_seconds=dur, full_decode=False, render_verified=True)
+-            if CFG["thumbnail"]:
++    # Output ordering is deliberate: full story first, then standalone clips, teaser, extra compilation, documentary.
++    for spec in specs:
++        oid = str(spec.get("id") or f"output_{len(meta)+1}")
++        profile = "short" if spec.get("profile") == "short" else "long"
++        key = f"{stamp}_{oid}"
++        dest = OUT / f"{key}.mp4"
++        meta[oid] = metadata_for_output(plan, spec, [])
++        try:
++            dur, marks = render(spec["items"], profile, key)
++            meta[oid] = metadata_for_output(plan, spec, marks)
++            meta[oid]["qa"] = qa_report(dest, profile, expected_seconds=dur, full_decode=False, render_verified=True)
++            meta[oid]["rendered_seconds"] = round(float(dur), 2)
++            meta[oid]["item_count"] = len(spec.get("items", []))
++            if spec.get("thumbnail") and CFG.get("thumbnail"):
+                 try:
+                     thumbs = OUT / f"{stamp}_thumb.jpg"
+-                    thumbnail(plan["top"], plan["top_t"], plan["script"]["thumb_text"], thumbs)
++                    thumbnail(plan["top"], plan["top_t"], plan["script"].get("thumb_text", ""), thumbs)
++                    meta[oid]["thumbnail_path"] = str(thumbs)
+                 except Exception as e:
+                     log("thumbnail skipped:", e)
+-                    thumbs = None
+         except Exception as e:
+-            log("long render failed:", traceback.format_exc()[-900:])
+-            meta["long"]["qa"] = qa_report(OUT / f"{stamp}_long.mp4", "long", full_decode=False, render_verified=False)
+-            meta["long"]["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(e)[:240])
+-            meta["long"]["qa"]["status"] = "critical_failure"
+-            meta["long"]["qa"]["technical_score"] = 0
+-            _write_qa_artifacts(OUT / f"{stamp}_long.mp4", meta["long"]["qa"])
+-    if CFG["make_short"]:
+-        meta["short"] = metadata(plan, "short", [])
+-        try:
+-            dur_short, _ = render(plan["short"], "short", f"{stamp}_short")
+-            meta["short"]["qa"] = qa_report(OUT / f"{stamp}_short.mp4", "short", expected_seconds=dur_short, full_decode=False, render_verified=True)
+-        except Exception as e:
+-            log("short render failed:", traceback.format_exc()[-900:])
+-            meta["short"]["qa"] = qa_report(OUT / f"{stamp}_short.mp4", "short", full_decode=False, render_verified=False)
+-            meta["short"]["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(e)[:240])
+-            meta["short"]["qa"]["status"] = "critical_failure"
+-            meta["short"]["qa"]["technical_score"] = 0
+-            _write_qa_artifacts(OUT / f"{stamp}_short.mp4", meta["short"]["qa"])
+-    atomic_write_text(OUT / f"{stamp}_meta.json", json.dumps({"pipeline_version": PIPELINE_VERSION, "stamp": stamp, "plan": plan, "meta": meta}, indent=2, ensure_ascii=False))
++            log(f"{oid} render failed:", traceback.format_exc()[-900:])
++            meta[oid]["qa"] = qa_report(dest, profile, full_decode=False, render_verified=False)
++            meta[oid]["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(e)[:240])
++            meta[oid]["qa"]["status"] = "critical_failure"
++            meta[oid]["qa"]["technical_score"] = 0
++            _write_qa_artifacts(dest, meta[oid]["qa"])
++        atomic_write_text(OUT / f"{stamp}_meta.json", json.dumps({"pipeline_version": PIPELINE_VERSION, "stamp": stamp, "plan": plan, "meta": meta}, indent=2, ensure_ascii=False))
+     edl = {"pipeline_version": PIPELINE_VERSION, "stamp": stamp, "topic": plan.get("topic"),
+-           "long": [dict(index=i + 1, **item) for i, item in enumerate(plan.get("long", []))],
+-           "short": [dict(index=i + 1, **item) for i, item in enumerate(plan.get("short", []))]}
++           "outputs": [{"id": spec.get("id"), "tier": spec.get("tier"), "label": spec.get("label"),
++                        "profile": spec.get("profile"),
++                        "items": [dict(index=i + 1, **item) for i, item in enumerate(spec.get("items", []))]}
++                       for spec in specs]}
+     atomic_write_text(OUT / f"{stamp}_edit_decision_list.json", json.dumps(edl, indent=2, ensure_ascii=False))
+-    # A separate compact source ledger makes source traceability usable without opening the full plan.
++    # A source ledger maps every output back to source videos and documentary reference URLs.
+     ledger_sources = []
+-    for source in plan.get("sources", []):
+-        if not isinstance(source, dict):
+-            continue
+-        ledger_sources.append({"video_id": source.get("id"), "title": source.get("title", ""),
++    source_index = {v.get("id"): v for v in plan.get("sources", []) if isinstance(v, dict)}
++    output_source_counts = {}
++    for spec in specs:
++        for item in spec.get("items", []):
++            ids = [item.get("vid")] if item.get("vid") else []
++            ids.extend(v.get("vid") for v in item.get("visuals", []) if v.get("vid"))
++            for vid in ids:
++                output_source_counts.setdefault(str(vid), []).append(spec.get("id"))
++    for vid, output_ids in output_source_counts.items():
++        source = source_index.get(vid, {})
++        ledger_sources.append({"video_id": vid, "title": source.get("title", ""),
+                                "channel": source.get("channel", ""), "published_date": source.get("date", ""),
+-                               "source_url": f"https://www.youtube.com/watch?v={source.get('id', '')}",
+-                               "selected_long_clips": sum(1 for item in plan.get("long", []) if item.get("k") == "clip" and item.get("vid") == source.get("id")),
+-                               "selected_short_clips": sum(1 for item in plan.get("short", []) if item.get("k") == "clip" and item.get("vid") == source.get("id")),
+-                               "transcript_excerpts": [item.get("transcript_excerpt", "")[:600] for item in edl["long"]
+-                                                        if item.get("k") == "clip" and item.get("vid") == source.get("id")][:20]})
++                               "source_url": f"https://www.youtube.com/watch?v={vid}",
++                               "used_in_outputs": output_ids})
++    research_urls = []
++    for spec in specs:
++        for url in spec.get("research_urls", []):
++            if url not in research_urls:
++                research_urls.append(url)
+     atomic_write_text(OUT / f"{stamp}_source_ledger.json", json.dumps({"stamp": stamp, "topic": plan.get("topic"),
+-                       "sources": ledger_sources,
++                       "sources": ledger_sources, "documentary_research_urls": research_urls,
+                        "note": "Traceability aid only; it does not establish accuracy, licence or permission."},
+                        indent=2, ensure_ascii=False))
+     links = []
+-    if CFG["upload"] and meta and all(qa_blocks_upload(m.get("qa")) for m in meta.values()):
++    if CFG["upload"] and upload_slots > 0 and meta and all(qa_blocks_upload(m.get("qa")) for m in meta.values()):
+         summary = {k: m.get("qa", {}).get("critical_failures", []) for k, m in meta.items()}
+         notify(f"No video uploaded: every enabled output failed critical QA. Reports saved in {OUT}.\n" + json.dumps(summary, ensure_ascii=False))
+         raise RuntimeError("all enabled outputs failed critical QA; private upload skipped and QA report saved")
+@@ -2286,12 +2921,17 @@
+     blocked = {k: v for k, v in critical.items() if v}
+     if blocked:
+         log("private upload blocked for critical media failures:", json.dumps(blocked, ensure_ascii=False))
+-    if CFG["upload"]:
++    if CFG["upload"] and upload_slots > 0:
+         try:
+             import upload
+             yt = upload.youtube()
+             done = {u["key"] for u in state()["uploads"]}
++            uploaded_this_run = 0
+             for kind, m in meta.items():
++                if uploaded_this_run >= upload_slots:
++                    remaining = [k for k, v in meta.items() if f"{stamp}_{k}" not in done and k != kind]
++                    log(f"daily upload quota reached; remaining outputs stay rendered locally: {remaining}")
++                    break
+                 key = f"{stamp}_{kind}"
+                 if key in done:
+                     continue
+@@ -2313,13 +2953,16 @@
+                     log(f"visibility not confirmed for {vid}: {visibility.get('note', 'unknown reason')}")
+                     notify(f"Uploaded video {vid} with PRIVATE requested, but visibility read-back needs checking in YouTube Studio. {visibility.get('note', '')}")
+                 links.append(f"{kind}: https://youtu.be/{vid} ({m['title']}) [PRIVATE requested]")
+-                if kind == "long" and thumbs and thumbs.exists():
++                uploaded_this_run += 1
++                if m.get("thumbnail") and thumbs and thumbs.exists():
+                     try:
+                         upload.set_thumbnail(yt, vid, thumbs)
+                     except Exception as e:
+                         log("thumbnail upload skipped:", str(e)[:160])
+         except Exception as e:
+             raise UploadFailed(str(e)) from e
++    elif CFG["upload"] and upload_slots <= 0:
++        log("upload skipped: no daily slots available; all eligible render files and reports were retained locally")
+     s = state()
+     s["topics"].append(plan["topic"])
+     s["current_run"] = None
+@@ -2328,7 +2971,12 @@
+     qa_lines = [f"{k}: {m['qa']['lufs']} LUFS, {m['qa']['silent_pct']}% silent, avg shot {m['qa']['avg_shot_s']}s"
+                 + (f" WARNING: {', '.join(m['qa']['flags'])}" if m["qa"]["flags"] else " OK") for k, m in meta.items() if "qa" in m]
+     blocked_lines = [f"{kind} blocked: " + "; ".join(errors) for kind, errors in blocked.items()]
+-    notify(f"Done: {plan['topic']}\n" + "\n".join(links or [f"rendered in {OUT}; upload disabled or all outputs blocked"]) +
++    rendered_lines = [f"{k}: {stamp}_{k}.mp4 ({m.get('rendered_seconds', 'n/a')}s; local file)"
++                      for k, m in meta.items() if m.get("rendered_seconds") and not m.get("youtube_upload")
++                      and not qa_blocks_upload(m.get("qa"))]
++    fallback_lines = ([f"Rendered under {OUT}; no eligible upload slots today"] if CFG.get("upload") and upload_slots <= 0
++                      else [f"rendered in {OUT}; upload disabled or all outputs blocked"])
++    notify(f"Done: {plan['topic']}\n" + "\n".join(links or rendered_lines or fallback_lines) +
+            ("\n" + "\n".join(qa_lines) if qa_lines else "") +
+            ("\n" + "\n".join(blocked_lines) if blocked_lines else "") +
+            (f"\nVisibility: PRIVATE. Plan: out/{stamp}_meta.json" if links else ""))
+@@ -2440,7 +3088,8 @@
+         key, f = f"{stamp}_{kind}", OUT / f"{stamp}_{kind}.mp4"
+         if key in {u.get("key") for u in state()["uploads"]} or not f.exists():
+             continue
+-        q = qa_report(f, kind)  # always inspect the current file, not stale metadata
++        profile = "short" if m.get("profile") == "short" or kind == "short" else "long"
++        q = qa_report(f, profile)  # always inspect the current file, not stale metadata
+         m["qa"] = q
+         if qa_blocks_upload(q):
+             print(f"SKIPPED {kind}: critical QA failures: {'; '.join(q['critical_failures'])}")
+@@ -2455,7 +3104,7 @@
+         m["youtube_upload"] = {"video_id": vid, "url": f"https://youtu.be/{vid}",
+                                "privacy_requested": "private", "privacy_verification": visibility}
+         print(f"uploaded {kind}: https://youtu.be/{vid} [PRIVATE requested; verified={visibility.get('verified')}]")
+-        if kind == "long" and thumb.exists():
++        if (m.get("thumbnail") or kind == "long") and thumb.exists():
+             try:
+                 upload.set_thumbnail(yt, vid, thumb)
+             except Exception as e:
+@@ -2557,7 +3206,7 @@
+ if __name__ == "__main__":
+     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+     if cmd in {"-h", "--help", "help"}:
+-        print("""SA video bot v4 commands:
++        print("""SA video bot v5 commands:
+   python bot.py doctor             Check dependencies, API access and download/TTS readiness
+   python bot.py auth               Authorize YouTube once
+   python bot.py run                Run one production cycle

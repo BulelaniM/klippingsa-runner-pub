@@ -1,0 +1,522 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KlippingSA deterministic Edit Decision List",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "profile_id",
+    "author",
+    "source",
+    "canvas",
+    "segments",
+    "events",
+    "beats"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_.-]+$"
+    },
+    "author": {
+      "type": "string",
+      "enum": [
+        "rule_based",
+        "groq",
+        "gemini",
+        "manual"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "asset_id",
+        "duration_s"
+      ],
+      "properties": {
+        "asset_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "duration_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "source_id": {
+          "type": "string",
+          "maxLength": 160
+        }
+      }
+    },
+    "canvas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width",
+        "height",
+        "fps"
+      ],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 7680
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 4320
+        },
+        "fps": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 120
+        }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 5000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "segment_id",
+          "source_start_s",
+          "source_end_s",
+          "timeline_start_s",
+          "timeline_end_s",
+          "reason"
+        ],
+        "properties": {
+          "segment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "source_start_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "source_end_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "timeline_start_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "timeline_end_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "beat_id": {
+            "type": "string",
+            "maxLength": 120
+          }
+        }
+      }
+    },
+    "word_timings": {
+      "type": "array",
+      "maxItems": 500000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "text",
+          "start_s",
+          "end_s"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "start_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "speaker_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 160
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1
+          },
+          "timing_source": {
+            "type": "string",
+            "enum": [
+              "aligned",
+              "estimated",
+              "manual",
+              "unknown"
+            ]
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 20000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "event_id",
+          "segment_id",
+          "kind",
+          "type",
+          "start_s",
+          "end_s"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "segment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "effect",
+              "overlay",
+              "caption",
+              "sfx"
+            ]
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "push_in",
+              "shake",
+              "colour_flash",
+              "white_flash",
+              "bw_beat",
+              "punchy_grade",
+              "pip",
+              "zoom_box",
+              "sticker",
+              "text_card",
+              "lower_third",
+              "pullup",
+              "timeline",
+              "map",
+              "phrase_caption",
+              "sentence_subtitle",
+              "whoosh",
+              "riser",
+              "hit",
+              "boom",
+              "pop",
+              "ding",
+              "scratch",
+              "swell"
+            ]
+          },
+          "start_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "emotion": {
+            "type": "string",
+            "enum": [
+              "neutral",
+              "joy",
+              "anger",
+              "sadness",
+              "fear",
+              "surprise",
+              "emphasis",
+              "uncertain"
+            ]
+          },
+          "colour": {
+            "type": "string",
+            "pattern": "^#[0-9A-Fa-f]{6}$"
+          },
+          "emphasis_words": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "maxLength": 80
+            }
+          },
+          "params": {
+            "type": "object",
+            "maxProperties": 40,
+            "additionalProperties": {
+              "type": [
+                "string",
+                "number",
+                "integer",
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "asset_id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "source_id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "caption"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "required": [
+                "text"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "phrase_caption",
+                    "sentence_subtitle"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "effect"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "push_in",
+                    "shake",
+                    "colour_flash",
+                    "white_flash",
+                    "bw_beat",
+                    "punchy_grade"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "overlay"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "pip",
+                    "zoom_box",
+                    "sticker",
+                    "text_card",
+                    "lower_third",
+                    "pullup",
+                    "timeline",
+                    "map"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "sfx"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "whoosh",
+                    "riser",
+                    "hit",
+                    "boom",
+                    "pop",
+                    "ding",
+                    "scratch",
+                    "swell"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "maxProperties": 100,
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "integer",
+          "boolean",
+          "null",
+          "array",
+          "object"
+        ]
+      }
+    },
+    "beats": {
+      "type": "array",
+      "maxItems": 50000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "beat_id",
+          "start_word",
+          "end_word",
+          "start_s",
+          "end_s",
+          "emotion",
+          "reason"
+        ],
+        "properties": {
+          "beat_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "start_word": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_word": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "start_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "emotion": {
+            "type": "string",
+            "enum": [
+              "neutral",
+              "joy",
+              "anger",
+              "sadness",
+              "fear",
+              "surprise",
+              "emphasis",
+              "uncertain"
+            ]
+          },
+          "emphasis_words": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "maxLength": 80
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "source_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "maxLength": 160
+            }
+          }
+        }
+      }
+    }
+  }
+}

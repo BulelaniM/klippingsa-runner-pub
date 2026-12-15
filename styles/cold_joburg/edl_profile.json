@@ -1,0 +1,64 @@
+{
+  "channel": "cold_joburg",
+  "status": "PARTIAL_CONTROL_DRAFT",
+  "provenance": "ACTUAL_CONTROL_VIDEO_TELEMETRY",
+  "controls": [
+    {
+      "id": "zPDA0reaxq4",
+      "sha256": "eb09e909e5fdb4e3c7892a4ddce8a320def21dbd5141309422c80aa97edc5896",
+      "duration_seconds": 1107.814
+    }
+  ],
+  "observed": {
+    "scene.median_shot_seconds": {
+      "median_observed": 5.67,
+      "min_observed": 5.67,
+      "max_observed": 5.67,
+      "sample_count": 1
+    },
+    "scene.cuts_per_minute": {
+      "median_observed": 8.0,
+      "min_observed": 8.0,
+      "max_observed": 8.0,
+      "sample_count": 1
+    },
+    "loudness.integrated_lufs": {
+      "median_observed": -15.8,
+      "min_observed": -15.8,
+      "max_observed": -15.8,
+      "sample_count": 1
+    },
+    "visual.luma_mean": {
+      "median_observed": 0.409,
+      "min_observed": 0.409,
+      "max_observed": 0.409,
+      "sample_count": 1
+    },
+    "visual.luma_std": {
+      "median_observed": 0.2591,
+      "min_observed": 0.2591,
+      "max_observed": 0.2591,
+      "sample_count": 1
+    },
+    "visual.edge_strength": {
+      "median_observed": 0.0922,
+      "min_observed": 0.0922,
+      "max_observed": 0.0922,
+      "sample_count": 1
+    },
+    "visual.bottom_edge_density": {
+      "median_observed": 0.1048,
+      "min_observed": 0.1048,
+      "max_observed": 0.1048,
+      "sample_count": 1
+    }
+  },
+  "policy": {
+    "max_source_window_reuse": 1,
+    "verified_soundbites_only": true,
+    "no_automatic_watermark_removal": true,
+    "no_unreviewed_qr_masks": true,
+    "no_unverified_captions": true
+  },
+  "notes": "Reference metrics describe controls; they do not establish creator quality or imply permission to reuse source media."
+}

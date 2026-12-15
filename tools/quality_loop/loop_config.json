@@ -1,0 +1,102 @@
+{
+  "schema": "sa_viral_bot.quality_loop.loop_config/1",
+  "project": "SA VIRAL BOT / Editorial Pro",
+  "dry_run_only": true,
+  "mode": "offline_dry_run",
+  "allowed_paths": [
+    "tools/quality_loop/*",
+    "tests/test_quality_loop.py"
+  ],
+  "prohibited": {
+    "rewrite_bot_py": true,
+    "read_config_json": true,
+    "youtube_upload": true,
+    "runpod_infra_changes": true,
+    "git_push": true,
+    "destructive_shell": true,
+    "paid_multi_iteration_campaign": true
+  },
+  "rubric": {
+    "dimensions": [
+      "motion",
+      "cards",
+      "story_flow",
+      "audio",
+      "captions",
+      "visual_variety",
+      "contextual_broll"
+    ],
+    "scale": { "min": 1, "max": 5 },
+    "require_evidence": true,
+    "require_timestamps": true,
+    "per_dimension_min": 4,
+    "average_min": 4.3,
+    "judges": {
+      "count": 2,
+      "independent": true,
+      "consensus_rule": "per-dimension average of both judges"
+    }
+  },
+  "deterministic_gates": {
+    "regression_check_coverage": 1.0,
+    "loudness_lufs": { "target": -14.0, "tolerance": 1.0 },
+    "true_peak_dbtp_max": -1.5,
+    "jitter_px_max": 0.08,
+    "caption_overflow_max": 0,
+    "black_or_frozen_frames_max": 0,
+    "mid_word_cuts_max": 0,
+    "cuts_per_minute": { "min": 2, "max": 10 },
+    "repeated_visuals_max": 0,
+    "full_decode_required": true
+  },
+  "loop": {
+    "steps": [
+      { "id": "A", "name": "snapshot", "description": "Git guard snapshot: backup, SHA-256 manifest, allowlist lock." },
+      { "id": "B", "name": "render", "description": "Render candidate video via pluggable backend (DryRunRenderBackend in dry run)." },
+      { "id": "C", "name": "metrics", "description": "Deterministic QC metrics: loudness, peak, jitter, captions, cuts, decode." },
+      { "id": "D", "name": "judges", "description": "Two independent rubric judges (7 dimensions, 1-5, evidence + timestamps)." },
+      { "id": "E", "name": "advisor", "description": "Root-cause analysis and ranked fix candidates. Gemini optional, owner-gated." },
+      { "id": "F", "name": "apply_fix", "description": "Apply allowlisted fix, record diff, rollback on regression." },
+      { "id": "G", "name": "verify", "description": "Re-measure, decide next iteration, acceptance, or terminal stop." }
+    ],
+    "max_iterations": 6,
+    "stop_conditions": [
+      "ACCEPTANCE_MET: all deterministic gates pass AND rubric per-dim >= 4 AND average >= 4.3",
+      "MAX_ITERATIONS_REACHED: iteration budget exhausted without acceptance",
+      "REGRESSION_DETECTED: candidate worse than baseline; roll back and stop if unfixable in allowlist",
+      "NO_FEASIBLE_FIX_IN_ALLOWLIST: advisor found no fix inside allowed_paths",
+      "OWNER_INTERVENTION_REQUIRED: issue outside allowlist or engine (bot.py) scope",
+      "RENDER_BACKEND_UNAVAILABLE: required backend cannot run (non-dry-run only)",
+      "GEMINI_BUDGET_EXHAUSTED: 2 Gemini calls/session used and advisor has no offline fallback",
+      "STATE_CORRUPTION: loop state inconsistent after restore; stop for owner review",
+      "REPEAT_FAILURE_SAME_ROOT_CAUSE: same root cause fails 3 consecutive iterations",
+      "DRY_RUN_COMPLETED: dry-run verification finished; terminal state AWAITING_OWNER_FINAL_APPROVAL"
+    ]
+  },
+  "terminal_states": {
+    "pre_owner_signoff": "AWAITING_OWNER_FINAL_APPROVAL",
+    "after_owner_approval": "SATISFIED"
+  },
+  "gemini": {
+    "auto_calls_enabled": false,
+    "max_calls_per_session": 2,
+    "retry_on_429": { "max_attempts": 3, "base_delay_s": 2.0, "factor": 2.0 },
+    "file_handoff_if_unavailable": true,
+    "owner_allowance_required": true
+  },
+  "runpod": {
+    "budget_usd_max": 22.0,
+    "auto_start_stop_reconfigure": false,
+    "note": "Read-only budget guard. No pod lifecycle actions from this loop."
+  },
+  "render_backend": {
+    "dry_run": "tools.quality_loop.loop_controller.DryRunRenderBackend",
+    "owner_gated": "EditorialProRenderBackend (NOT used in dry run; requires owner allowance)"
+  },
+  "git": {
+    "branch": "qwen-runpod-dev",
+    "baseline_commit": "9ec922e3b5a0ea149aff503fa30a9c9ee1c2f445",
+    "push_allowed": false,
+    "commit_scope": ["tools/quality_loop/*", "tests/test_quality_loop.py"]
+  }
+}

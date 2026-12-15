@@ -1,0 +1,33 @@
+KlippingSA Editorial Pro v9.2.2 — Gemini 503 fallback hotfix
+
+Problem fixed
+- Before this hotfix, HTTP 503 / UNAVAILABLE responses were logged and retried on the same model.
+- This prevented the bot from reaching lower models in its configured fallback list during model-specific service saturation.
+
+Behavior after hotfix
+- When a model returns 503 / UNAVAILABLE, it is temporarily cooled down for 60 seconds.
+- The request immediately proceeds to the next available model in the configured chain.
+- HTTP 429 quota behavior is retained; quota cooldowns remain distinct from short 503 cooldowns.
+- `python bot.py models` reports temporary 503 unavailability separately from quota exhaustion.
+- 404 / NOT_FOUND models continue to be skipped for seven days.
+- The editing pipeline version remains 9.2.2 because this hotfix changes retry/fallback handling only; it does not change render/edit semantics or intentionally invalidate render caches.
+
+Install
+1. Stop the bot if running.
+2. From C:\Users\Bulel\sa_viral_bot, make backups:
+   Copy-Item .\bot.py .\bot.py.pre-gemini-503-hotfix
+   Copy-Item .\bot_editorial_pro.py .\bot_editorial_pro.py.pre-gemini-503-hotfix
+3. Extract this ZIP into C:\Users\Bulel\sa_viral_bot and allow it to overwrite bot.py and bot_editorial_pro.py. Do not replace config.json or state.json.
+4. Run:
+   python -m py_compile bot.py bot_editorial_pro.py test_model_fallback_503.py
+   python -m unittest -v test_model_fallback_503
+5. Optionally check the configured model order with:
+   python bot.py models
+
+No packages are added or installed by this hotfix. The regression test uses a fake Gemini client and makes no live API calls.
+
+Validation performed in development workspace
+- Python compilation: passed.
+- New model-fallback tests: 2 passed.
+- Existing transition-quality tests: 6 passed.
+- A broader regression run was attempted but exceeded the environment's time limit while executing legacy FFmpeg integration tests; that run is not claimed as a complete pass.

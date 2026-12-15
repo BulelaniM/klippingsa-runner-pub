@@ -1,0 +1,7 @@
+google-genai
+pydantic
+google-api-python-client
+google-auth-oauthlib
+edge-tts
+faster-whisper
+azure-cognitiveservices-speech

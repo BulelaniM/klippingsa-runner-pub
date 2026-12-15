@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "pod_id": "t4911tylb9g5cn",
+  "cloud_worker_enabled": true,
+  "paid_operations_enabled": true,
+  "cloud_render_enabled": false,
+  "local_heavy_fallback_enabled": false,
+  "cost_session_ceiling_usd": 1,
+  "cost_day_ceiling_usd": 5,
+  "activation_record": {
+    "path": "config\\existing_pod_activation.json",
+    "sha256": "e4e8ed6aaee58081fc0823cdd89134b40ad9c3f2f793778cf2d4c170d64631d0"
+  }
+}

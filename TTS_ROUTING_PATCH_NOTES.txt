@@ -1,0 +1,32 @@
+KlippingSA Editorial Pro v9.2.1 — TTS routing patch
+
+What changed
+- Edge TTS is first-choice for both long-form and Shorts, using the existing configured voice (en-ZA-LukeNeural in the user's config).
+- Kokoro is the immediate fallback after Edge for Shorts only.
+- Kokoro is excluded from long-form. Long-form falls back to Azure, then the configured remaining engines, if Edge is unavailable.
+- Shorts fallback chain is Edge -> Kokoro -> Azure -> Piper -> Windows SAPI with the current default settings.
+- Successful TTS selections are logged with engine and profile; the doctor's narration result reports the actual engine/profile.
+- Pipeline version 9.2.1 invalidates old render manifests so prior narration routing is not silently reused.
+
+Safe application steps
+1. Stop the bot completely.
+2. Back up the current bot.py and bot_editorial_pro.py (if present) to a dated folder.
+3. Extract this ZIP to a temporary folder, then copy the included bot.py over the project's bot.py. Copy bot_editorial_pro.py too if your project uses it.
+4. Do NOT overwrite config.json, .env, OAuth files, state.json, work, out, logs or credentials. The bundled config is an example only.
+5. The current config's missing tts_order field is fine; the code enforces profile-specific routing regardless of an older custom order.
+6. From PowerShell in C:\Users\Bulel\sa_viral_bot, run:
+   python -m py_compile bot.py bot_editorial_pro.py
+   python -c "import bot; print('LONG:', bot._tts_engines_for_profile('long')); print('SHORT:', bot._tts_engines_for_profile('short'))"
+   Expected with current defaults:
+   LONG: ['edge', 'azure', 'piper', 'sapi']
+   SHORT: ['edge', 'kokoro', 'azure', 'piper', 'sapi']
+7. For tests, run: python -m unittest -v test_cut_scorer test_natural_editing_v9 test_smooth_edit_v9 test_media_pipeline test_long_source_alignment
+   Then run: python -m unittest -v test_bot_editorial_pro
+   On slower PCs you can split test_bot_editorial_pro into batches; no package installation is required for this patch.
+
+Rollback
+- Stop the bot and restore the backed-up bot.py / bot_editorial_pro.py. Do not restore/overwrite the live config unless you separately changed it. Existing completed output videos are not intentionally deleted by this patch; render/cache manifests may be invalidated due to pipeline version 9.2.1.
+
+Verification note
+- Syntax/compilation passes, 32 focused v9/media tests pass, 58 bot regression tests pass in three batches, and 3 TTS-specific tests pass in the review environment.
+- Kokoro standalone WAV generation has been reported successful on the user's Windows system. The integrated bot TTS function still needs to be tested on that PC after applying the patch.

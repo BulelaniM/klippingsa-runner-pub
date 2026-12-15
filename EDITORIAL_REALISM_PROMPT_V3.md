@@ -1,0 +1,10 @@
+# Editorial Pro v7 — implementation requirements based on supplied story + teaser
+
+1. Keep the story's podcast progression and source pacing where it is coherent, but burn generated phrase-sized subtitles on all selected clips. If source-burned subtitles are detected, place generated captions in an upper safe zone; never silently remove the generated caption layer.
+2. Make the teaser a genuine no-voiceover highlight montage. Remove opening “COMING SOON” text, avoid title overlays on the speakers' actual sentences, and use a single compact “FULL CONVERSATION SOON” label only during the final tail. The highlights themselves must communicate why the viewer should watch.
+3. When transcript/summary evidence suggests a mix-up or confusion, add a short, subtle buffering animation and a locally generated quiet digital chirp. Do not apply it to every reaction. Make this effect easy to disable.
+4. Replace generic smiley faces with original, licence-clean text-meme PNG badges used sparingly. Avoid famous movie/TV reaction clips unless rights are confirmed; do not remove source watermarks.
+5. Set H.264 output to CRF 18 with `yuv420p`, bounded encoder threads and high-quality Lanczos scaling; allow source downloads up to 1080p. Do not claim that Lanczos is AI super-resolution or that CRF can recover missing source detail.
+6. Preserve the existing private-first YouTube workflow, concurrency, state/cache behavior and the five output tiers. Tier 5 is the researched documentary deep dive already present in v6; strengthen its original explanation and citations rather than creating duplicate documentary code.
+7. Do not state that captions/memes guarantee copyright protection. Keep source attribution and include a researched commentary-led documentary when source quality allows. Source links alone do not grant reuse rights.
+8. Test the code with unit tests and a real local FFmpeg render that includes the loading visual and sound effect. Save the updated bundle, diff, QA tests and exact Windows installation steps.

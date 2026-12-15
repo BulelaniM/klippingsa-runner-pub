@@ -1,0 +1,15 @@
+{
+  "owner_authorized": true,
+  "approved_pod_id": "t4911tylb9g5cn",
+  "previous_pod_ids": [
+    "8kr3mwd6ltpzze",
+    "lm4sj7kw2031by"
+  ],
+  "reason": "Owner requests continuous autonomous Private production with approved voices; existing Pod only; $1 per session inside $27 lifetime and $3 reserve",
+  "cumulative_cap_usd": 27,
+  "protected_floor_usd": 3,
+  "automatic_migration_or_provisioning": false,
+  "start_permitted": true,
+  "session_completed": false,
+  "temporary_session_max_usd": 1
+}

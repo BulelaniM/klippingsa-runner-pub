@@ -1,0 +1,90 @@
+{
+  "profile_id": "conversation_multicam_v1",
+  "profile_version": "1.0.0",
+  "format": "podcast_hot_clip_or_conversation",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30
+  },
+  "evidence_status": "draft",
+  "source_reference_ids": [
+    "ref_conversation_naqueeda"
+  ],
+  "source_reference_file": "NAQUEEDA-CLAPS-BACK-SnapYT.App.mp4",
+  "measurement": {
+    "method": "Re-measured with bundled style_fingerprint.py on 2026-10-14; FFprobe metadata, FFmpeg sequential scan at 8 Hz luminance and 2 Hz scene/face sample. Rates remain heuristic, not frame-perfect edit labels.",
+    "measured_media": {
+      "duration_s": 668.0333,
+      "width": 640,
+      "height": 360,
+      "fps": 30.0,
+      "orientation": "landscape",
+      "video_codec": "h264",
+      "audio_present": true,
+      "audio_codec": "aac",
+      "audio_sample_rate_hz": 44100
+    },
+    "visual": {
+      "available": true,
+      "analysis_sample_count": 5344,
+      "requested_scene_face_sample_fps": 2.0,
+      "brightness_flash_sample_fps": 8.0,
+      "scene_change_threshold": 0.12,
+      "visual_changes_per_min": 9.97,
+      "scene_change_count_sampled_approx": 111,
+      "average_shot_s_approx": 5.965,
+      "mean_frame_luma_0_255": 125.084,
+      "black_frame_pct_sampled": 0.075,
+      "bw_beats_per_min_approx": 0.449,
+      "bw_run_count_sampled_approx": 5,
+      "flashes_per_min_approx": 0.18,
+      "flash_detector_note": "Sampled luminance heuristic; brief flashes may be missed. Not a certified frame-level flash detector.",
+      "face_detector_available": true,
+      "face_samples": 1336,
+      "face_samples_with_face_pct": 45.883,
+      "potential_face_caption_anchor_overlap_pct": 3.752,
+      "face_overlap_note": "Potential overlap with an estimated caption-anchor band; this does not locate the actual rendered caption box or identify a person."
+    },
+    "audio": {
+      "available": true,
+      "pcm_duration_s": 668.178,
+      "analysis_window_s": 0.1,
+      "silence_threshold_dbfs_rms_approx": -50.3,
+      "silent_pct": 4.6393,
+      "transient_peaks_per_min_approx": 3.053,
+      "note": "Transient peaks are a heuristic and are not proof of authored sound effects.",
+      "integrated_lufs": -14.01,
+      "loudness_range_lu": 12.5,
+      "true_peak_dbtp": 2.45,
+      "threshold_lufs": -24.3
+    },
+    "measurement_limits": [
+      "Scene/visual-change counts are algorithm-sensitive and can count motion or lighting changes as edits.",
+      "Face detections locate faces and do not identify named people.",
+      "Reference audio loudness is recorded for research only and is not adopted as a target."
+    ]
+  },
+  "targets": {
+    "visual_changes_per_min": 8.353,
+    "average_shot_s_approx": 7.107,
+    "bw_beats_per_min_approx": 0.359
+  },
+  "tolerances": {
+    "visual_changes_per_min": 3.0,
+    "average_shot_s_approx": 2.0,
+    "bw_beats_per_min_approx": 0.5
+  },
+  "weights": {
+    "visual_changes_per_min": 0.5,
+    "average_shot_s_approx": 0.4,
+    "bw_beats_per_min_approx": 0.1
+  },
+  "style_notes": "Observed landscape conversation: wide shots, speaker closeups/reactions, occasional B&W and inset/cutaway visuals. Keep context and speaker turns; do not reproduce source graphics or age-rating badge.",
+  "confidence_and_limits": [
+    "Profile remains draft: one reference clip is not a broad style corpus.",
+    "Scene changes, flash counts, black frames and face/caption-anchor overlap are sampled heuristics.",
+    "Reference branding, watermarks, typography artwork and source assets are not to be copied.",
+    "Audio loudness and true peak are measured observations, not normalization targets."
+  ]
+}

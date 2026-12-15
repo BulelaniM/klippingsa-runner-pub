@@ -1,0 +1,11 @@
+{
+  "owner_authorized": true,
+  "root": "C:\\Users\\Bulel\\sa_viral_bot_dev_planv2_gate_20261014_172223",
+  "scope": "source verification only; production release gates remain required",
+  "files": {
+    "bot.py": "e4f09e98bd8cc9a09b0ca94f41773ba6cb15e81381411273bf4793b7ac90cad0",
+    "config.json": "8fd68dce7b4c735e715cec3c32bf4377c2730b8f3d059923e3ea2f84699f9499",
+    "work/experiments/plan_v3_editing_director/channel_director_v2_prevoice_phase5/bot_adapter.py": "85a4b81c6f771f65aa6ef34a93120c4ace4d87e0115cf592098a02a973b723cd",
+    "work/experiments/plan_v3_editing_director/channel_director_v2_prevoice_phase5/chatterbox_worker.py": "303b6b3dc0b9723255d784d15344a6e73fa36ff297cf364d24818f405291cea0"
+  }
+}

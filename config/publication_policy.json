@@ -1,0 +1,11 @@
+{
+  "enabled": false,
+  "owner_authorized_public": true,
+  "authorization_date": "2026-10-28",
+  "authorization_basis": "Owner explicitly requested live production and public videos in this chat.",
+  "channels": {
+    "klippingsa": "UCJLbAuOveOzeMdN5Zq94SYg",
+    "the_paper_trail": "UCWQzOn4vgTXRj0cbKOQDhSw",
+    "cold_joburg": "UCKddrIk8tdszpd8yYCahTVw"
+  }
+}

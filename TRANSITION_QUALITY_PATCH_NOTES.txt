@@ -1,0 +1,26 @@
+KlippingSA Editorial Pro v9.2.2 — Transition-quality patch
+
+What changed
+- Adds optional transition_planner.py.
+- Same-source adjacent clips with near-contiguous source timestamps use a 15ms audio overlap by default.
+- At verified same-source word-aligned joins, optional generated preroll/tail is suppressed to avoid replaying already covered speech. A short (default 160ms) held-frame/silence beat is inserted only at explicit long-form chapter changes; a verified outgoing chapter clip is capped at 750ms extra tail (both neighboring timeline items must be clips with non-empty, different chapter labels).
+- Other joins keep the configured short audio crossfade. EDL order, source timestamps, research and narration remain unchanged.
+- Suspicious sentence connectors are added to join review flags; this does not delete clips or rewrite speech.
+- Pipeline version becomes 9.2.2 so old render manifests are not reused under the new rendering policy.
+
+Activation
+Merge these five keys into the existing config.json (do not replace the live config):
+  "transition_quality_enabled": true,
+  "transition_chapter_pause_seconds": 0.16,
+  "transition_chapter_tail_max_seconds": 0.75,
+  "transition_contiguous_source_tolerance_seconds": 0.15,
+  "transition_contiguous_crossfade_seconds": 0.015
+
+For word-aligned same-source joins and the safer preroll/postroll handling, also ensure these existing settings are enabled: natural_editing_enabled=true, word_timestamp_scoring_enabled=true, and smooth_rendering_enabled=true. For silence-assisted boundary refinement, keep cut_silence_snap_enabled=true. These are pre-existing v9 features, so review them before enabling rather than replacing the live config. Keep gemini_join_review_enabled=false unless intentionally testing Gemini API usage (which can incur API usage).
+
+Safety and rollback
+1. Stop the bot and back up bot.py, bot_editorial_pro.py, smooth_renderer.py, config.json and related state.
+2. Copy the patch files into the existing project folder. Do not replace config.json, .env, cookies, OAuth/token files, state or outputs.
+3. Add the five transition keys to the existing config.json; for full word-aligned same-source handling, confirm the four existing v9 switches above are enabled.
+4. Run Python compilation and the targeted tests included with the patch.
+5. Roll back by restoring the backed-up bot.py, bot_editorial_pro.py and smooth_renderer.py, removing transition_planner.py/test_transition_quality.py, and removing only the five new transition keys from config.json.

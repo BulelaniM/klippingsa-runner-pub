@@ -1,0 +1,632 @@
+"""Editorial validation for the opt-in KlippingSA source-dialogue profile."""
+from pathlib import Path
+import os
+import re
+import subprocess
+from urllib.parse import parse_qs, urlsplit
+from wave import open as wave_open
+import math
+from array import array
+from itertools import combinations
+from typing import Any
+
+BUMP_SECONDS = 2
+OUTRO_SECONDS = 8
+OUTRO_SHORT_LONG_SECONDS = 5
+MONTAGE_BUMP_SECONDS = 1.8
+MONTAGE_BUMP_V3_SECONDS = 1.15
+OUTRO_V3_SHORT_SECONDS = 5.5
+OUTRO_V3_MID_SECONDS = 6.0
+
+
+def cold_open(segments, *, ffmpeg, measure=None):
+    """Build a short montage of complete source sentences measured for audio intensity."""
+    from cut_scorer import complete_sentence_spans, is_inside_word, snap_cut
+    from klippingsa_thumbnail import TRIGGERS, _rms, words
+
+    measure = measure or _rms
+    is_v3 = os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1"
+    max_hook_s = 7.8 if is_v3 else 6.8
+    min_punct_s = 2.0 if is_v3 else 3.2
+    punct_set = (".", "!", "?") if is_v3 else (",", ";", ".", "!", "?")
+    def _trim_hook_cut(raw_cut):
+        if len(raw_cut) < 4:
+            return raw_cut
+        t0 = float(raw_cut[0]["start"])
+        if float(raw_cut[-1]["end"]) - t0 <= max_hook_s:
+            return raw_cut
+        capped = [w for w in raw_cut if float(w["end"]) - t0 <= max_hook_s]
+        if len(capped) < 4:
+            return raw_cut if is_v3 else list(raw_cut[:4])
+        punct_idx = next(
+            (
+                i for i in range(len(capped) - 1, 2, -1)
+                if (float(capped[i]["end"]) - t0 >= min_punct_s
+                    and str(capped[i].get("word") or capped[i].get("text") or "").strip().endswith(punct_set))
+            ),
+            None,
+        )
+        if punct_idx is not None:
+            return capped[: punct_idx + 1]
+        return raw_cut if is_v3 else capped
+
+    _ROAST_CONFLICT_WORDS = TRIGGERS | {
+        "broke", "money", "scamming", "fake", "roast", "blesser", "blessers", "sort", "life",
+        "embarrassing", "dating", "young", "younger", "36", "thirty", "rich", "poor", "cap",
+        "shame", "delusional", "clown", "brother", "bro", "startup", "mkhaba",
+    }
+    _SETUP_QUESTION_RE = re.compile(
+        r"^(?:what'?s\s+(?:a|the\s+age)\b|what\s+is\s+a\b|how\s+do\s+you\s+spell\b|how\s+old\b|wait,?\s+how\s+did\s+we\b|so\s+what\s+is\b|like,?\s*21\b|i\s+mean\b)|dating\s+in\s+our\s+lobby\b",
+        re.I,
+    )
+
+    def _score_hook_text(txt: str) -> float:
+        clean_end = txt.rstrip("\"'”’")
+        punct_pts = 1.0 if clean_end.endswith("!") else (0.5 if clean_end.endswith("?") else 0.0)
+        setup_pen = 5.0 if _SETUP_QUESTION_RE.search(txt.strip()) else 0.0
+        return float(len(_ROAST_CONFLICT_WORDS.intersection(words(txt)))) + punct_pts - setup_pen
+
+    _HOOK_LEADING_BAD = frozenset({"anyways", "anyway", "ways", "um", "uh", "erm", "so", "and", "but"})
+    _HOOK_TRAILING_BAD = frozenset({
+        "a", "an", "and", "are", "as", "at", "be", "because", "but", "by",
+        "for", "from", "if", "in", "into", "is", "like", "of", "on", "or",
+        "so", "that", "the", "to", "uh", "um", "was", "were", "which", "with",
+    })
+    _DIP_WORD_RE = re.compile(r"\b(fuck\w*|shit\w*|bitch\w*|fokken|poes|naai|kak)\b", re.I)
+
+    def _build_hook_row(cut_words, segment_ref, idx_num):
+        while len(cut_words) > 4:
+            first_c = re.sub(
+                r"[\W_]+", "", str(cut_words[0].get("word") or cut_words[0].get("text") or "")
+            ).casefold()
+            if first_c and first_c not in _HOOK_LEADING_BAD:
+                break
+            cut_words = cut_words[1:]
+        if len(cut_words) < 4:
+            return None
+        max_pause_s = 2.2 if is_v3 else 1.45
+        for idx_w in range(1, len(cut_words)):
+            if float(cut_words[idx_w]["start"]) - float(cut_words[idx_w - 1]["end"]) > max_pause_s:
+                return None
+        first_clean = re.sub(
+            r"[\W_]+", "", str(cut_words[0].get("word") or cut_words[0].get("text") or "")
+        ).casefold()
+        if not first_clean or first_clean in _HOOK_LEADING_BAD:
+            return None
+        last_raw = str(cut_words[-1].get("word") or cut_words[-1].get("text") or "").strip()
+        if not last_raw.rstrip("\"'”’").endswith(punct_set):
+            return None
+        last_clean = re.sub(r"[\W_]+", "", last_raw).casefold()
+        if not last_clean or last_clean in _HOOK_TRAILING_BAD or _DIP_WORD_RE.search(last_clean):
+            return None
+        raw_a, raw_b = float(cut_words[0]["start"]), float(cut_words[-1]["end"])
+        s_bound = float(segment_ref.get("source_start", 0.0))
+        e_bound = float(segment_ref.get("source_end", float("inf")))
+        all_w = segment_ref.get("cut_words") or []
+        if is_inside_word(raw_a, all_w) or is_inside_word(raw_b, all_w):
+            return None
+        prev_ends = [float(w.get("end", s_bound)) for w in all_w if float(w.get("end", s_bound)) <= raw_a + 0.001]
+        next_starts = [float(w.get("start", e_bound)) for w in all_w if float(w.get("start", e_bound)) >= raw_b - 0.001]
+        prev_end = max(prev_ends) if prev_ends else s_bound
+        next_start = min(next_starts) if next_starts else e_bound
+        avail_lead = max(0.0, raw_a - prev_end - 0.03)
+        avail_tail = max(0.0, next_start - raw_b - 0.03)
+        lead_pad = min(0.16, avail_lead * 0.85) if is_v3 else min(0.06, avail_lead * 0.5)
+        tail_pad = min(0.32 if is_v3 else 0.18, max(0.0, avail_tail * (0.85 if is_v3 else 0.5)))
+        if is_v3 and (raw_b - raw_a) <= 7.85:
+            tail_pad = min(tail_pad, max(0.0, 7.85 - (raw_b - raw_a) - lead_pad))
+        a = max(s_bound, raw_a - lead_pad)
+        b = min(e_bound, raw_b + tail_pad)
+        if is_inside_word(a, all_w):
+            a = raw_a
+        if is_inside_word(b, all_w):
+            b = raw_b
+        if b <= a:
+            a, b = raw_a, raw_b
+        energy = measure(segment_ref, a, b, ffmpeg)
+        if energy < .02:
+            return None
+        txt = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in cut_words).strip()
+        return {
+            **{key: segment_ref[key] for key in ("source_path", "source_id", "source_sha256", "source_time_offset",
+               "transcript", "evidence_ids", "evidence_attribution", "display_label") if key in segment_ref},
+            "id": f"cold_open_{idx_num}", "beat_type": "hook", "source_start": a, "source_end": b,
+            "sentence_start": a, "sentence_end": b, "duration": b - a, "text": txt, "evidence_quote": txt,
+            "cold_open_rms": energy,
+            "lead_gap": round(max(0.0, raw_a - prev_end), 3),
+            "trail_gap": round(max(0.0, next_start - raw_b), 3),
+            "cut_words": cut_words,
+            "cut_diagnostics": snap_cut(cut_words, [], a, b, start_preroll=0, end_postroll=0),
+        }
+
+    primary = next((s for s in segments if not s.get("narration_path") and s.get("cold_open_cues")), None)
+    if primary and isinstance(primary.get("cold_open_cues"), list):
+        cued = []
+        wlist = primary.get("cut_words", [])
+        s0, e0 = float(primary["source_start"]), float(primary["source_end"])
+        seg_dur0 = e0 - s0
+        spoiler_ceiling = min(e0 - 15.0, s0 + 0.84 * seg_dur0) if (is_v3 and seg_dur0 >= 60.0) else max(s0 + 25.0, e0 - 2.0)
+        valid_cues = []
+        for cue in primary["cold_open_cues"][:6]:
+            if not isinstance(cue, dict):
+                continue
+            try:
+                cs, ce = float(cue["start"]), float(cue["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if is_v3 and seg_dur0 >= 60.0 and spoiler_ceiling > s0 + 20.0 and ce > spoiler_ceiling:
+                continue
+            if s0 <= cs < ce <= e0 and 2.0 <= (ce - cs) <= 12.0:
+                valid_cues.append((cs, ce))
+        if is_v3 and valid_cues:
+            valid_cues.sort(key=lambda pair: pair[0])
+            merged_cues: list[list[float]] = []
+            for cs, ce in valid_cues:
+                if merged_cues and (cs - merged_cues[-1][1]) <= 1.25 and (ce - merged_cues[-1][0]) <= 7.6:
+                    merged_cues[-1][1] = max(merged_cues[-1][1], ce)
+                else:
+                    merged_cues.append([cs, ce])
+            scored_rows = []
+            for cs, ce in merged_cues:
+                raw_cut = [w for w in wlist if cs - 0.02 <= float(w.get("start", -1)) and float(w.get("end", -1)) <= ce + 0.02]
+                cut = _trim_hook_cut(raw_cut)
+                if len(cut) < 4:
+                    continue
+                row = _build_hook_row(cut, primary, 1)
+                if row is not None:
+                    conflict = _score_hook_text(row["text"])
+                    l_gap = float(row.get("lead_gap", 0.5) or 0.0)
+                    t_gap = float(row.get("trail_gap", 0.5) or 0.0)
+                    gap_adj = (
+                        (2.5 if t_gap >= 0.14 else (-6.0 if t_gap < 0.10 else 0.0))
+                        + (2.5 if l_gap >= 0.12 else (-8.0 if l_gap < 0.10 else 0.0))
+                    )
+                    scored_rows.append((conflict + gap_adj + 12.0 * float(row["cold_open_rms"]), row))
+            long_single = [item for item in scored_rows if item[1]["duration"] >= 3.8]
+            if long_single:
+                best_row = max(long_single, key=lambda item: item[0])[1]
+                best_row["id"] = "cold_open_1"
+                print(f"[cold_open] v3_single_moment=1 total={best_row['duration']:.1f}s", flush=True)
+                return [best_row]
+            if scored_rows:
+                picked_rows = [r for _, r in sorted(scored_rows, key=lambda item: item[0], reverse=True)[:2]]
+                for r_i, r_obj in enumerate(picked_rows, start=1):
+                    r_obj["id"] = f"cold_open_{r_i}"
+                tot_v3 = sum(r["duration"] for r in picked_rows)
+                if 3.5 <= tot_v3 <= 16.0:
+                    print(f"[cold_open] v3_clips={len(picked_rows)} total={tot_v3:.1f}s", flush=True)
+                    return picked_rows
+        else:
+            for cs, ce in valid_cues[:5]:
+                raw_cut = [w for w in wlist if cs - 0.02 <= float(w.get("start", -1)) and float(w.get("end", -1)) <= ce + 0.02]
+                cut = _trim_hook_cut(raw_cut)
+                if len(cut) < 4:
+                    continue
+                row = _build_hook_row(cut, primary, len(cued) + 1)
+                if row is not None:
+                    cued.append(row)
+            if len(cued) < 3:
+                extra_cands = []
+                max_extra_s = 11.0
+                min_extra_s = 2.5
+                for sp in complete_sentence_spans(wlist, s0, e0, min_seconds=min_extra_s, max_seconds=max_extra_s, preroll=0, postroll=0):
+                    if (e0 - s0) >= 60.0 and float(sp["start"]) < s0 + 15.0:
+                        continue
+                    sp_cut = _trim_hook_cut([w for w in wlist if sp["start"] - 0.02 <= float(w.get("start", -1)) and float(w.get("end", -1)) <= sp["end"] + 0.02])
+                    if len(sp_cut) < 4:
+                        continue
+                    ca, cb = float(sp_cut[0]["start"]), float(sp_cut[-1]["end"])
+                    if any(not (cb <= r["source_start"] or ca >= r["source_end"]) for r in cued):
+                        continue
+                    sp_txt = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in sp_cut)
+                    conflict = len(TRIGGERS.intersection(words(sp_txt))) + sp_txt.endswith(("!", "?"))
+                    en = measure(primary, ca, cb, ffmpeg)
+                    if en >= .02:
+                        extra_cands.append((conflict + 8 * en, sp_cut))
+                for _, sp_cut in sorted(extra_cands, key=lambda x: x[0], reverse=True):
+                    if len(cued) >= 3:
+                        break
+                    row = _build_hook_row(sp_cut, primary, len(cued) + 1)
+                    if row is not None:
+                        cued.append(row)
+            while len(cued) > 3 and sum(r["duration"] for r in cued) > 20.5:
+                cued.pop()
+            total_cued = sum(r["duration"] for r in cued)
+            if 1 <= len(cued) <= 4 and 3.5 <= total_cued <= 21.0:
+                print(f"[cold_open] clips={len(cued)} total={total_cued:.1f}s", flush=True)
+                return cued
+
+    candidates = []
+    seen = set()
+    min_fb_s = 2.0 if is_v3 else 4
+    max_fb_s = 9.0 if is_v3 else 12
+    ordered_spans = []
+    for segment in segments:
+        if segment.get("narration_path"):
+            continue
+        start, end = segment["source_start"], segment["source_end"]
+        words_in_segment = segment.get("cut_words", [])
+        seg_spans = []
+        for span in complete_sentence_spans(words_in_segment, start, end,
+                                            min_seconds=min_fb_s, max_seconds=max_fb_s, preroll=0, postroll=0):
+            key = (segment["source_id"], span["start"], span["end"])
+            if span["estimated"] or span["start"] < start or span["end"] > end or key in seen:
+                continue
+            if (end - start) >= 60.0 and float(span["start"]) < start + 15.0:
+                continue
+            if any(word["start"] < edge - .002 and word["end"] > edge + .002
+                   for word in words_in_segment for edge in (span["start"], span["end"])):
+                continue
+            span_toks = [re.sub(r"[\W_]+", "", w).casefold() for w in str(span.get("text") or "").split()]
+            if not span_toks or span_toks[0] in _HOOK_LEADING_BAD or span_toks[-1] in _HOOK_TRAILING_BAD:
+                continue
+            seen.add(key)
+            conflict = _score_hook_text(span["text"])
+            candidates.append((conflict, segment, span))
+            seg_spans.append((conflict, segment, span))
+        if is_v3 and seg_spans:
+            seg_spans.sort(key=lambda row: row[2]["start"])
+            for idx_s in range(len(seg_spans)):
+                merged_end = seg_spans[idx_s][2]["end"]
+                merged_start = seg_spans[idx_s][2]["start"]
+                merged_txt = seg_spans[idx_s][2]["text"]
+                for span_cnt in range(1, 4):
+                    if span_cnt > 1:
+                        nxt_idx = idx_s + span_cnt - 1
+                        if nxt_idx >= len(seg_spans):
+                            break
+                        nxt_sp = seg_spans[nxt_idx][2]
+                        if float(nxt_sp["start"]) - float(merged_end) > 1.15:
+                            break
+                        if float(nxt_sp["end"]) - float(merged_start) > 7.6:
+                            break
+                        merged_end = nxt_sp["end"]
+                        merged_txt = f"{merged_txt} {nxt_sp['text']}".strip()
+                    dur_m = float(merged_end) - float(merged_start)
+                    if 3.8 <= dur_m <= 7.6:
+                        conflict_m = _score_hook_text(merged_txt)
+                        ordered_spans.append((conflict_m, segment, {
+                            "start": merged_start,
+                            "end": merged_end,
+                            "duration": dur_m,
+                            "text": merged_txt,
+                            "sentence_start": seg_spans[idx_s][2]["sentence_start"],
+                            "sentence_end": seg_spans[idx_s + span_cnt - 1][2]["sentence_end"],
+                            "estimated": False,
+                        }))
+    if is_v3 and ordered_spans:
+        ranked_single: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+        for conflict_m, seg_m, sp_m in sorted(ordered_spans, key=lambda r: (r[0], r[2]["duration"]), reverse=True):
+            s_m0 = float(seg_m["source_start"])
+            e_m0 = float(seg_m["source_end"])
+            seg_dur_m = max(1.0, e_m0 - s_m0)
+            spoiler_ceil_m = min(e_m0 - 15.0, s_m0 + 0.84 * seg_dur_m) if seg_dur_m >= 60.0 else max(s_m0 + 25.0, e_m0 - 2.0)
+            if seg_dur_m >= 60.0 and spoiler_ceil_m > s_m0 + 20.0 and float(sp_m["end"]) > spoiler_ceil_m:
+                continue
+            en_m = measure(seg_m, sp_m["start"], sp_m["end"], ffmpeg)
+            if en_m >= .02:
+                rel_start_frac = (float(sp_m["start"]) - s_m0) / seg_dur_m
+                if seg_dur_m >= 60.0:
+                    mid_zone_bonus = 2.5 if 0.20 <= rel_start_frac <= 0.82 else 0.0
+                    spoiler_pen = 4.0 if float(sp_m["end"]) > s_m0 + 0.84 * seg_dur_m else 0.0
+                else:
+                    mid_zone_bonus = 2.5 if float(sp_m["start"]) >= s_m0 + 0.40 * seg_dur_m else 0.0
+                    spoiler_pen = 0.0
+                dur_pref_bonus = 2.0 if 4.5 <= float(sp_m["duration"]) <= 7.6 else 0.0
+                sc_m = conflict_m + mid_zone_bonus - spoiler_pen + dur_pref_bonus + 12 * en_m
+                ranked_single.append((sc_m, seg_m, sp_m))
+                if len(ranked_single) >= 16:
+                    break
+        built_fb: list[dict[str, Any]] = []
+        for _, seg_m, sp_m in sorted(ranked_single, key=lambda item: item[0], reverse=True):
+            a, b = sp_m["start"], sp_m["end"]
+            cut = [w for w in seg_m["cut_words"] if a - 0.02 <= float(w.get("start", -1)) and float(w.get("end", -1)) <= b + 0.02]
+            row = _build_hook_row(cut, seg_m, 1)
+            if row is not None:
+                built_fb.append(row)
+        if built_fb:
+            chosen_fb = max(
+                built_fb,
+                key=lambda r: (
+                    _score_hook_text(r["text"])
+                    + (3.0 if (r.get("lead_gap", 0.0) >= 0.08 and r.get("trail_gap", 0.0) >= 0.10) else (-1.5 if r.get("trail_gap", 0.0) < 0.05 else 0.0))
+                    + 12.0 * float(r["cold_open_rms"])
+                ),
+            )
+            print(f"[cold_open] v3_fallback_single=1 total={chosen_fb['duration']:.1f}s", flush=True)
+            return [chosen_fb]
+    scored = []
+    for conflict, segment, span in sorted(candidates, key=lambda row: (row[0], row[2]["duration"]), reverse=True)[:12]:
+        energy = measure(segment, span["start"], span["end"], ffmpeg)
+        if energy >= .025:
+            scored.append((conflict + 8 * energy, energy, segment, span))
+    fb_counts = (2, 3, 4) if is_v3 else (3, 4, 5)
+    fb_min_tot, fb_max_tot = (5.5, 16.0) if is_v3 else (18, 45)
+    montages = (group for count in fb_counts for group in combinations(scored, count)
+                if fb_min_tot <= sum(row[3]["duration"] for row in group) <= fb_max_tot)
+    chosen = max(montages, key=lambda group: sum(row[0] for row in group) / len(group), default=())
+    if not chosen and is_v3 and scored:
+        picked = []
+        tot_s = 0.0
+        for row in sorted(scored, key=lambda r: r[0], reverse=True):
+            dur_r = float(row[3]["duration"])
+            if not picked or tot_s + dur_r <= 18.0:
+                picked.append(row)
+                tot_s += dur_r
+            if len(picked) >= 3:
+                break
+        chosen = tuple(picked)
+    ordered = []
+    if chosen:
+        strongest = max(chosen, key=lambda row: row[0])
+        rest = sorted((row for row in chosen if row is not strongest), key=lambda row: row[3]["start"])
+        ordered = [strongest, *rest]
+    result = []
+    for index, (_, energy, segment, span) in enumerate(ordered):
+        a, b = span["start"], span["end"]
+        cut = [word for word in segment["cut_words"] if a <= word["start"] < b]
+        result.append({**{key: segment[key] for key in ("source_path", "source_id", "source_sha256", "source_time_offset",
+                       "transcript", "evidence_ids", "evidence_attribution", "display_label") if key in segment},
+                       "id": f"cold_open_{index + 1}", "beat_type": "hook", "source_start": a, "source_end": b,
+                       "sentence_start": span["sentence_start"], "sentence_end": span["sentence_end"],
+                       "duration": b - a, "text": span["text"], "evidence_quote": span["text"], "cold_open_rms": energy,
+                       "cut_words": cut, "cut_diagnostics": snap_cut(cut, [], a, b, start_preroll=0, end_postroll=0)})
+    if result:
+        print(f"[cold_open] fallback_clips={len(result)} total={sum(r['duration'] for r in result):.1f}s", flush=True)
+    return result
+
+
+def validate_long(project):
+    segments = project.get("segments") or []
+    mode = project.get("source_dialogue_mode")
+    if not segments or mode not in {"single_source", "conversation_with_receipts", "trending_multi_clip"}:
+        return ["Choose single_source, conversation_with_receipts, or trending_multi_clip and provide source dialogue."]
+    if any(not isinstance(row, dict) or row.get("narration_path") or row.get("narration_text")
+           for row in segments):
+        return ["Every segment in the source-dialogue profile must retain original speech."]
+    count = project.get("cold_open_count", 0)
+    if count:
+        min_hooks = 1 if os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1" else 3
+        if (type(count) is not int or not min_hooks <= count <= 5 or count >= len(segments)
+                or project.get("brand_bumper_after") != count
+                or any(not row.get("cold_open_rms") or row.get("beat_type") != "hook" for row in segments[:count])):
+            return ["Cold-open clips must precede the brand bumper and intact source body."]
+        segments = segments[count:]
+    if mode == "single_source":
+        return [] if len(segments) == 1 else ["Single-source long form requires one intact passage."]
+    if mode == "trending_multi_clip":
+        src_ids = {str(r.get("source_id") or "").strip() for r in segments if str(r.get("source_id") or "").strip()}
+        if not (2 <= len(segments) <= 4) or len(src_ids) < 2:
+            return ["trending_multi_clip requires 2 to 4 acts spanning at least 2 distinct source videos."]
+        return []
+    receipts = [i for i, row in enumerate(segments) if row.get("beat_type") == "receipt"]
+    if not receipts:
+        return ["The conversation format needs a cue-linked receipt."]
+    for index in receipts:
+        receipt = segments[index]
+        cue = " ".join(str(receipt.get("receipt_cue_quote") or "").casefold().split())
+        if (not 0 < index < len(segments) - 1
+                or receipt.get("receipt_cue_segment_id") != segments[index - 1].get("id")
+                or not cue or cue not in " ".join(str(segments[index - 1].get("text") or "").casefold().split())
+                or receipt.get("source_id") == segments[index - 1].get("source_id")
+                or segments[index + 1].get("source_id") != segments[index - 1].get("source_id")
+                or not str(receipt.get("receipt_purpose") or "").strip()):
+            return ["Each receipt needs a different source, a quote from the preceding cue, an editorial purpose and a return to the conversation."]
+    return []
+
+
+def control_source(source):
+    from klippingsa_drama_research import CONTROL_IDS
+
+    url = urlsplit(source.get("original_url") or "")
+    identity = parse_qs(url.query).get("v", [""])[0] or url.path.rstrip("/").rsplit("/", 1)[-1]
+    return source.get("source_id") in CONTROL_IDS or identity in CONTROL_IDS
+
+
+def receipt_filter(input_label, output_label, width, height, portrait, *, background=None):
+    """Fit a source insert to an original ink matte without covering the source."""
+    if portrait:
+        box_height = round(height * .94 / 2) * 2
+        box_width = round(box_height * 9 / 16 / 2) * 2
+    else:
+        box_width = round(width * .84 / 2) * 2
+        box_height = round(height * .84 / 2) * 2
+    fit = (f"[{input_label}]scale={box_width}:{box_height}:force_original_aspect_ratio=decrease:"
+           "force_divisible_by=2:flags=lanczos")
+    if background:
+        graph = (f"{fit},setsar=1[insert];[{background}]scale={width}:{height}:"
+                 f"force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:0x142344,setsar=1,"
+                 f"eq=brightness=-0.18:saturation=0.65[spine];"
+                 f"[spine][insert]overlay=(W-w)/2:(H-h)/2:shortest=1[{output_label}]")
+    else:
+        graph = f"{fit},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:0x142344,setsar=1[{output_label}]"
+    return graph, {"layout": "source_receipt", "fit_box": [box_width, box_height], "canvas": [width, height],
+                   "background": "preceding_verified_spine_frame" if background else "ink_matte"}
+
+
+def _font(size):
+    from PIL import ImageFont
+
+    for candidate in ("C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+        if Path(candidate).is_file():
+            return ImageFont.truetype(candidate, size)
+    return ImageFont.load_default(size=size)
+
+
+def brand_intermediate(output, *, width, height, fps, outro, ffmpeg, montage=False, body_duration_s=None):
+    """Generate original brand art and music using bundled obsidian-gold KlippingSA assets."""
+    from PIL import Image, ImageDraw
+
+    is_v3_brand = os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1"
+    if outro:
+        if is_v3_brand and body_duration_s is not None:
+            bd = float(body_duration_s)
+            if bd < 180.0:
+                seconds = OUTRO_V3_SHORT_SECONDS
+            elif bd < 300.0:
+                seconds = OUTRO_V3_MID_SECONDS
+            else:
+                seconds = OUTRO_SECONDS
+        elif body_duration_s is not None and float(body_duration_s) < 75.0:
+            seconds = OUTRO_SHORT_LONG_SECONDS
+        else:
+            seconds = OUTRO_SECONDS
+    elif montage:
+        seconds = MONTAGE_BUMP_V3_SECONDS if is_v3_brand else MONTAGE_BUMP_SECONDS
+    else:
+        seconds = BUMP_SECONDS
+    brand_dir = Path(__file__).resolve().parent / "assets/klippingsa_brand"
+    outro_clip = brand_dir / "klippingsa_outro_long.mp4"
+    wordmark_png = brand_dir / "klippingsa_wordmark.png"
+    music_bed = brand_dir / "klippingsa_music_bed.m4a"
+
+    if outro and outro_clip.is_file():
+        pad_s = float(seconds) + 1.0
+        v_fade_d = 0.85 if float(seconds) >= 8 else 1.05
+        a_fade_d = 1.00 if float(seconds) >= 8 else 1.15
+        v_fade_st = max(0.0, float(seconds) - v_fade_d)
+        fade_st = max(0.0, float(seconds) - (1.15 if float(seconds) >= 8 else 1.20))
+        vf_outro = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:0x0B0F17,"
+            f"tpad=stop_mode=clone:stop_duration={pad_s:.2f},fps={fps},"
+            f"fade=t=in:st=0:d=0.35,fade=t=out:st={v_fade_st:.2f}:d={v_fade_d:.2f},format=yuv420p,setsar=1"
+        )
+        cmd_outro = [ffmpeg, "-nostdin", "-v", "error", "-n", "-i", str(outro_clip)]
+        outro_bed = music_bed
+        outro_vol = 0.22
+        try:
+            from klippingsa_viral_inserts import ensure_studio_bed_wav
+            outro_bed = ensure_studio_bed_wav(output.parent)
+            outro_vol = 0.30 if is_v3_brand else 0.45
+        except Exception:
+            pass
+        if outro_bed.is_file():
+            out_a_in = 0.85 if is_v3_brand else 0.18
+            out_a_fade_d = 1.60 if is_v3_brand else a_fade_d
+            out_a_fade_st = max(0.0, float(seconds) - out_a_fade_d)
+            out_lp = 3600 if is_v3_brand else 8500
+            cmd_outro += [
+                "-stream_loop", "-1", "-i", str(outro_bed),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-t", str(seconds),
+                "-vf", vf_outro,
+                "-af", f"highpass=f=45,lowpass=f={out_lp},volume={outro_vol:.2f},afade=t=in:st=0:d={out_a_in:.2f},afade=t=out:st={out_a_fade_st:.2f}:d={out_a_fade_d:.2f}",
+            ]
+        else:
+            cmd_outro += [
+                "-t", str(seconds),
+                "-vf", vf_outro,
+                "-af", f"apad=pad_dur={pad_s:.2f},afade=t=in:st=0:d=0.18,afade=t=out:st={fade_st:.2f}:d={a_fade_d:.2f}",
+            ]
+        cmd_outro += [
+            "-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000", str(output),
+        ]
+        subprocess.run(cmd_outro, capture_output=True, check=True, timeout=100)
+        return seconds
+
+    image_path = output.with_suffix(".png")
+    if wordmark_png.is_file():
+        frame = Image.new("RGBA", (width, height), "#0B0F17")
+        draw = ImageDraw.Draw(frame)
+        draw.ellipse((width * .18, height * .10, width * .82, height * .90), fill="#131B2B")
+        draw.rectangle((0, 0, width, max(3, round(height * .006))), fill="#FFD047")
+        draw.rectangle((0, height - max(3, round(height * .006)), width, height), fill="#FFD047")
+        with Image.open(wordmark_png) as wm:
+            wm_rgba = wm.convert("RGBA")
+            target_w = round(width * .54)
+            target_h = max(1, round(wm_rgba.height * (target_w / max(1, wm_rgba.width))))
+            wm_scaled = wm_rgba.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        wm_x = (width - target_w) // 2
+        wm_y = round(height * (.38 if outro else .44)) - target_h // 2
+        frame.alpha_composite(wm_scaled, (wm_x, wm_y))
+        tag = "SUBSCRIBE FOR THE NEXT STORY" if outro else "THE STORY, STRAIGHT FROM THE KLIPS"
+        tag_y = wm_y + target_h + round(height * .085)
+        draw.text((width // 2, tag_y), tag, font=_font(max(18, int(height * .034))), fill="#FFD047", anchor="mm")
+        frame.convert("RGB").save(image_path)
+    else:
+        frame = Image.new("RGB", (width, height), "#0B0F17")
+        draw = ImageDraw.Draw(frame)
+        draw.polygon([(width * .83, 0), (width, 0), (width, height), (width * .66, height)], fill="#141C2E")
+        draw.rectangle((width * .10, height * .33, width * .105, height * .65), fill="#FFD047")
+        draw.text((width * .13, height * .44), "KlippingSA", font=_font(int(height * .13)),
+                  fill="#FFF6DC", anchor="lm")
+        if outro:
+            draw.text((width * .135, height * .61), "Subscribe for the next story", font=_font(int(height * .038)),
+                      fill="#FFD047", anchor="lm")
+        frame.save(image_path)
+
+    sting_wav = None
+    try:
+        from klippingsa_viral_inserts import ensure_bumper_sting_wav
+        if not outro:
+            sting_wav = ensure_bumper_sting_wav(output.parent)
+    except Exception:
+        sting_wav = None
+
+    if sting_wav is not None and sting_wav.is_file():
+        audio_input = str(sting_wav)
+        if is_v3_brand and not outro and montage:
+            af = (
+                f"highpass=f=35,lowpass=f=4500,volume=0.38,"
+                f"afade=t=in:st=0:d=0.02,afade=t=out:st={max(0.0, float(seconds) - 0.18):.2f}:d=0.18"
+            )
+        else:
+            af = f"highpass=f=35,lowpass=f=4500,volume=0.52,afade=t=in:st=0:d=0.05,afade=t=out:st={max(0.0, seconds - 0.30):.2f}:d=0.30"
+        audio_opts = ["-stream_loop", "-1", "-i", audio_input]
+    elif music_bed.is_file():
+        audio_input = str(music_bed)
+        af = f"highpass=f=45,lowpass=f=9000,volume=0.24,afade=t=in:st=0:d=0.08,afade=t=out:st={max(0.0, seconds - 0.35):.2f}:d=0.35"
+        audio_opts = ["-stream_loop", "-1", "-ss", "1.5", "-i", audio_input]
+    else:
+        audio_path = output.with_suffix(".wav")
+        rate = 48000
+        hits = (.10, .54, 1.31) if not outro else (.12, .43, .87, 1.73, 2.61, 3.05, 3.90, 4.33)
+        notes = (52, 49, 59, 55)
+        samples = array("h")
+        for index in range(int(round(rate * float(seconds)))):
+            t = index / rate
+            value = 0.0
+            for i, hit in enumerate(hits):
+                age = t - hit
+                if 0 <= age < .4:
+                    phase = math.tau * (notes[i % len(notes)] * age + 2.5 * (1 - math.exp(-35 * age)))
+                    value += .13 * min(1, age / .009) * math.exp(-9 * age) * (math.sin(phase) + .2 * math.sin(2 * phase))
+            samples.append(int(32767 * value * min(1, (seconds - t) / .35)))
+        with wave_open(str(audio_path), "wb") as wave:
+            wave.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            wave.writeframes(samples.tobytes())
+        audio_input = str(audio_path)
+        af = "anull"
+        audio_opts = ["-i", audio_input]
+
+    bump_fade = (
+        f"fade=t=in:st=0:d=0.14,fade=t=out:st={max(0.0, float(seconds) - 0.30):.2f}:d=0.30"
+        if outro
+        else (
+            f"fade=t=out:st={max(0.0, float(seconds) - 0.14):.2f}:d=0.14"
+            if (is_v3_brand and montage)
+            else f"fade=t=in:st=0:d=0.14,fade=t=out:st={max(0.0, float(seconds) - 0.24):.2f}:d=0.24"
+        )
+    )
+    z_expr = "1.28-0.26*min(1,on/8)" if (is_v3_brand and not outro and montage) else "1.22-0.20*min(1,on/12)"
+    vf = (
+        f"scale={width * 2}:{height * 2},zoompan=z='{z_expr}':d=1:"
+        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps},"
+        f"{bump_fade},format=yuv420p"
+    )
+    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-n", "-loop", "1", "-framerate", str(fps),
+                    "-i", str(image_path), *audio_opts, "-t", str(seconds),
+                    "-vf", vf, "-af", af,
+                    "-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-pix_fmt", "yuv420p",
+                    "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000", str(output)],
+                   capture_output=True, check=True, timeout=100)
+    return seconds
+
+
+def thumbnail(project, destination, *, ffmpeg):
+    from klippingsa_thumbnail import render_thumbnail
+
+    return render_thumbnail(project, destination, ffmpeg=ffmpeg)

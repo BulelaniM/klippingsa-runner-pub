@@ -1,0 +1,179 @@
+{
+  "schema_version": "1.0.0",
+  "profile_id": "shorts_energy_v1",
+  "author": "rule_based",
+  "source": {
+    "asset_id": "sample_interview_001",
+    "duration_s": 3.2,
+    "source_id": "sample_interview_001"
+  },
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30.0
+  },
+  "segments": [
+    {
+      "segment_id": "seg_source_001",
+      "source_start_s": 0.0,
+      "source_end_s": 3.2,
+      "timeline_start_s": 0.0,
+      "timeline_end_s": 3.2,
+      "reason": "Conservative source-preserving segment; no verified shot boundary was supplied."
+    }
+  ],
+  "word_timings": [
+    {
+      "text": "This",
+      "start_s": 0.1,
+      "end_s": 0.28,
+      "speaker_id": null,
+      "confidence": null,
+      "timing_source": "aligned"
+    },
+    {
+      "text": "is",
+      "start_s": 0.29,
+      "end_s": 0.38,
+      "speaker_id": null,
+      "confidence": null,
+      "timing_source": "aligned"
+    },
+    {
+      "text": "important!",
+      "start_s": 0.39,
+      "end_s": 0.9,
+      "speaker_id": null,
+      "confidence": null,
+      "timing_source": "aligned"
+    },
+    {
+      "text": "Watch",
+      "start_s": 1.2,
+      "end_s": 1.42,
+      "speaker_id": null,
+      "confidence": null,
+      "timing_source": "aligned"
+    },
+    {
+      "text": "this",
+      "start_s": 1.43,
+      "end_s": 1.68,
+      "speaker_id": null,
+      "confidence": null,
+      "timing_source": "aligned"
+    },
+    {
+      "text": "now.",
+      "start_s": 1.7,
+      "end_s": 2.03,
+      "speaker_id": null,
+      "confidence": null,
+      "timing_source": "aligned"
+    }
+  ],
+  "beats": [
+    {
+      "beat_id": "beat_0001",
+      "start_word": 0,
+      "end_word": 2,
+      "start_s": 0.1,
+      "end_s": 0.9,
+      "emotion": "surprise",
+      "emphasis_words": [
+        "IMPORTANT"
+      ],
+      "reason": "terminal exclamation punctuation cue; not an emotion diagnosis",
+      "source_ids": [
+        "sample_interview_001"
+      ]
+    },
+    {
+      "beat_id": "beat_0002",
+      "start_word": 3,
+      "end_word": 5,
+      "start_s": 1.2,
+      "end_s": 2.03,
+      "emotion": "neutral",
+      "emphasis_words": [],
+      "reason": "rule-based default; no model-inferred emotion",
+      "source_ids": [
+        "sample_interview_001"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "event_id": "caption_0001",
+      "segment_id": "seg_source_001",
+      "kind": "caption",
+      "type": "phrase_caption",
+      "start_s": 0.1,
+      "end_s": 0.9,
+      "text": "THIS IS IMPORTANT!",
+      "emotion": "surprise",
+      "emphasis_words": [
+        "IMPORTANT"
+      ],
+      "reason": "Caption phrase formed from supplied word boundaries.",
+      "params": {
+        "line_limit": 2,
+        "max_words": 6
+      },
+      "colour": "#20C997"
+    },
+    {
+      "event_id": "effect_0001",
+      "segment_id": "seg_source_001",
+      "kind": "effect",
+      "type": "push_in",
+      "start_s": 0.1,
+      "end_s": 0.8,
+      "reason": "Explicit exclamation punctuation cue; no effect is added for ordinary caption changes.",
+      "params": {
+        "start_scale": 1.0,
+        "end_scale": 1.04,
+        "easing": "smoothstep",
+        "priority": 1.0
+      }
+    },
+    {
+      "event_id": "caption_0002",
+      "segment_id": "seg_source_001",
+      "kind": "caption",
+      "type": "phrase_caption",
+      "start_s": 1.2,
+      "end_s": 2.03,
+      "text": "WATCH THIS NOW.",
+      "emotion": "neutral",
+      "emphasis_words": [],
+      "reason": "Caption phrase formed from supplied word boundaries.",
+      "params": {
+        "line_limit": 2,
+        "max_words": 6
+      },
+      "colour": "#FFFFFF"
+    }
+  ],
+  "metadata": {
+    "rule_set": "edl_author.rule_based_edl",
+    "mode": "short",
+    "timing_source_summary": "supplied timings preserved; rows default to estimated when timing_source is absent",
+    "assumptions": [
+      "No cut points are invented when reliable shot-boundary evidence is absent.",
+      "Punctuation and lexical emphasis are cues only, not verified emotional states.",
+      "Captions use provided word times; timing quality depends on the source alignment."
+    ],
+    "normalization": {
+      "version": "1.0.0",
+      "word_boundary_tolerance_s": 0.04,
+      "changes": [],
+      "warnings": [],
+      "dropped_unknown_events": 0,
+      "effect_count": 1,
+      "overlay_count": 0,
+      "caption_count": 2,
+      "sfx_count": 0
+    }
+  }
+}

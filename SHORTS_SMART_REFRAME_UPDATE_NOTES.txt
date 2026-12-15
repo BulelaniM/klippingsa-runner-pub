@@ -1,0 +1,52 @@
+KlippingSA Editorial Pro v9.2.5 — Smart Shorts Reframing
+=======================================================
+
+PURPOSE
+-------
+Adds conservative, time-varying face-follow crop positioning for Shorts, so a detected speaker can stay framed as they move. Long-form framing, research, source discovery, scriptwriting, narration generation and upload behavior are not intentionally changed.
+
+HOW IT WORKS
+------------
+- For Shorts at least 4.5 seconds long, and where source and target aspect ratios differ, sample faces across the clip interval.
+- Require repeated detections (default minimum ratio 0.55 and at least three tracked samples) before using a moving crop.
+- Convert detected face positions to legal crop offsets, smooth the path, and cap movement speed to reduce jitter.
+- If tracking confidence is low, use the existing static face-aware crop, then the normal centered crop as a safe fallback.
+- Dynamic tracking is optional and can be turned off through config.json.
+- No extra software install is required. If OpenCV/NumPy or the face detector is unavailable, existing fallback framing remains available.
+
+DEFAULT CONFIG
+--------------
+The bot defaults to:
+  "short_smart_reframe_enabled": true
+  "short_reframe_samples": 5
+  "short_reframe_min_clip_seconds": 4.5
+  "short_reframe_min_detection_ratio": 0.55
+  "short_reframe_min_motion_fraction": 0.025
+
+These are defaults merged by the bot. Do not replace your working config.json. To disable dynamic Shorts reframing, add or set only:
+  "short_smart_reframe_enabled": false
+inside the existing JSON object.
+
+FILES IN THIS PATCH
+-------------------
+bot.py and bot_editorial_pro.py      Updated entry points; kept byte-identical
+editorial_vision.py                  New repeated face sampling / smoothed crop track
+short_reframe.py                     Crop mapping and FFmpeg motion-expression helpers
+style_profile.py                     Retains the working Windows-safe end-card implementation and static fallback
+*test*.py                            Focused regression tests and adjusted v9.2.5 assertions
+
+INSTALL
+-------
+1. Stop the bot and back up bot.py, bot_editorial_pro.py, editorial_vision.py,
+   short_reframe.py, style_profile.py and the included test files.
+2. Extract this ZIP directly into C:\Users\Bulel\sa_viral_bot, allowing included files to overwrite.
+3. Do not replace config.json, state.json, .env, cookies, tokens or credentials.
+4. Run the tests listed in PROJECT_CONTINUATION_CHECKPOINT_V9_2_5.md.
+
+NOTES / LIMITATIONS
+-------------------
+- This is a conservative Haar-cascade face detector with sparse samples, not a full person/object tracker. It can miss profiles, occlusions, low-light faces, small faces and screen-only footage.
+- A crop track is used only when repeated detections and meaningful movement are present. Otherwise it deliberately falls back to static framing.
+- No live production video was rendered on the user's Windows PC as part of this patch. Synthetic FFmpeg and targeted bot integration tests passed in the development environment.
+- The full historical test_bot_editorial_pro suite was attempted but timed out in a long FFmpeg caption-render test. Targeted smart-reframe, privacy and audio integration tests passed.
+- PIPELINE_VERSION is 9.2.5. Existing in-progress run caches versioned to an older pipeline are invalidated when resumed; persistent output media and saved output plans are not deliberately deleted by the version invalidation function.

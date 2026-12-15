@@ -1,0 +1,36 @@
+KlippingSA Editorial Pro v9.2.3 — source-audio seek fix
+
+Problem reproduced
+- The supplied 20261012_1800_story.mp4 has an AAC audio stream but is effectively silent from 00:04.6 to nearly the end.
+- In the smooth clip renderer, FFmpeg's output-side -ss was applied after filter_complex, where video timestamps had been reset but the audio filter timeline had not. A synthetic source-with-tone test reproduced an audio level of -91 dB (digital silence) while the video rendered normally.
+
+Fixes
+- Move -ss to immediately before the source video input. FFmpeg's accurate input seeking trims to the requested timestamp; the option applies only to that source input, not later sticker/SFX inputs.
+- Increment PIPELINE_VERSION from 9.2.2 to 9.2.3 so version-sensitive cached render metadata is invalidated and affected clips are rebuilt.
+- Add a QA critical failure if detected near-silence reaches 85% of runtime (configurable with qa_critical_silent_pct_threshold). A video can no longer pass critical QA merely because an audio stream exists.
+- Preserve the Gemini 503 fallback fix and existing transition-quality behavior.
+- Add rerender_output.py to rebuild one existing output from the saved plan, without rerunning news discovery/scriptwriting, making new Gemini calls, or uploading.
+
+Tests
+- Python compilation passed.
+- The audio regression test fails against the previous code as intended (-91 dB) and passes against v9.2.3.
+- QA regression test passed: a 100%-silent video is marked critical_failure.
+- Rerender helper regression test passed.
+- Focused suite: 43 passed.
+- Existing bot regression suite: 58 passed, 1 skipped because the brand intro asset is not present in that isolated test copy.
+
+Install
+1. Stop the bot.
+2. Back up bot.py, bot_editorial_pro.py, and test_bot_editorial_pro.py.
+3. Extract this ZIP into C:\Users\Bulel\sa_viral_bot, allowing listed files to overwrite.
+4. Do NOT replace config.json or state.json. No package installation is required.
+5. Validate:
+   python -m py_compile bot.py bot_editorial_pro.py rerender_output.py test_cut_audio_regression.py test_rerender_output.py test_model_fallback_503.py test_bot_editorial_pro.py
+   python -m unittest -v test_cut_audio_regression test_rerender_output test_model_fallback_503
+6. Run a targeted re-render of the same saved story (no research; no upload):
+   python rerender_output.py 20261012_1800 story
+   It reads out\20261012_1800_meta.json and rewrites out\20261012_1800_story.mp4 from the saved edit plan. If that metadata is missing or invalid, it stops safely and tells you what is missing.
+7. The resulting QA summary should show a low silent-audio percentage and no critical audio-silence failure. If it fails, do not publish; share the full error and QA output.
+
+Important
+- This patch cannot reconstruct missing audio inside the already-rendered MP4. That file must be re-rendered from the saved source plan with v9.2.3.

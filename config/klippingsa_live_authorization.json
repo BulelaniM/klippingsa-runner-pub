@@ -1,0 +1,23 @@
+{
+  "owner_authorized": true,
+  "channel": "klippingsa",
+  "youtube_channel_id": "UCJLbAuOveOzeMdN5Zq94SYg",
+  "formats": [
+    "long",
+    "short"
+  ],
+  "allowed_operations": [
+    "discover",
+    "plan",
+    "render",
+    "private_upload",
+    "public_promote"
+  ],
+  "owner_accepts_editorial_reuse_risk": true,
+  "permission_verified": false,
+  "waive_first_five_manual_review": true,
+  "media_quality_gates_required": true,
+  "authorization_date": "2026-11-12",
+  "authorization_basis": "Owner explicitly requested KlippingSA-only long/short main-bot live uploads and autonomous publishing with full approval; other channels held.",
+  "recorded_at": "2026-11-12T16:39:34.808636+00:00"
+}

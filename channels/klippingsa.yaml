@@ -1,0 +1,86 @@
+channel: klippingsa
+archetype: entertainment_commentary
+reference_models:
+- Clipped SA
+- Plug SA
+motto: The uncut viral record
+safety_locks:
+  sa_bot_no_upload: true
+  sa_bot_no_publish: true
+  publish_enabled: false
+  review_gate_first_n: 5
+  first_n_videos_to_review: 5
+audio_spec:
+  target_lufs: -14.0
+  lufs_tolerance_lu: 1.0
+  true_peak_max_dbtp: -1.0
+  sync_delta_max_s: 0.05
+  jl_cut_overlap_range_s:
+  - 0.3
+  - 0.8
+pacing_spec:
+  asl_range_s:
+  - 2.5
+  - 4.0
+  min_shot_s: 1.2
+  cuts_per_minute_min: 10.0
+evidence_card_spec:
+  receipt_within_s: 3.0
+  max_cards_per_20s: 2.0
+  card_hold_formula: (words / 3.0) + 0.5
+caption_spec:
+  style: word_highlight_safe_zone
+  max_sync_offset_ms: 80
+  no_face_overlap: true
+legal_and_compliance:
+  sa_minor_naming_prohibited: false
+  statutory_authorities: []
+  speaker_intact_required: true
+  never_cut_speaker_mid_sentence: true
+acts:
+- act_id: 1
+  name: explosive_hook
+  target_pct: 0.05
+  rule: High-tension audio/visual soundbite
+- act_id: 2
+  name: context_2lines
+  target_pct: 0.05
+  rule: Exactly 2 lines explaining the cultural setup
+- act_id: 3
+  name: loop_of_claim
+  target_pct: 0.1
+  rule: Replay disputed assertion with kinetic highlight
+- act_id: 4
+  name: intact_source_clip
+  target_pct: 0.3
+  rule: Never cut speaker mid-sentence; keep cadence intact
+- act_id: 5
+  name: contradiction_receipt
+  target_pct: 0.15
+  rule: Irrefutable proof of contradiction
+- act_id: 6
+  name: verdict
+  target_pct: 0.1
+  rule: Clear, decisive editorial ruling
+- act_id: 7
+  name: escalating_beats
+  target_pct: 0.15
+  rule: Escalating follow-up reactions and soundbites
+- act_id: 8
+  name: final_turn
+  target_pct: 0.05
+  rule: Decisive plot twist or unexpected admission
+- act_id: 9
+  name: one_line_takeaway
+  target_pct: 0.05
+  rule: Punchy memorable closing line
+beat_skeleton:
+- explosive_hook
+- context_2lines
+- loop_of_claim
+- intact_source_clip
+- contradiction_receipt
+- verdict
+- escalating_beats
+- final_turn
+- one_line_takeaway

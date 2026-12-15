@@ -1,0 +1,17 @@
+{
+  "aliases": {
+    "hangwani maumela": "Hangwani Morgan Maumela",
+    "hangwani morgan maumela": "Hangwani Morgan Maumela",
+    "stefan govindraju": "Stefan Joel Govindraju",
+    "stefan joel govindraju": "Stefan Joel Govindraju",
+    "andy mothibi": "Advocate Andy Mothibi",
+    "advocate andy mothibi": "Advocate Andy Mothibi",
+    "babita deokaran": "Babita Deokaran",
+    "vusi matlala": "Vusi 'Cat' Matlala",
+    "vusi cat matlala": "Vusi 'Cat' Matlala",
+    "special investigating unit": "Special Investigating Unit (SIU)",
+    "siu": "Special Investigating Unit (SIU)",
+    "tembisa hospital": "Tembisa Provincial Tertiary Hospital"
+  },
+  "_note": "Migrated case-specific aliases; generic algorithm is data-driven."
+}

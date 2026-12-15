@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "public_sources_only": true,
+  "cookies_or_access_workarounds": false,
+  "image_pass_seconds": 70,
+  "video_search_limit": 3,
+  "unavailable_retry_seconds": 21600
+}

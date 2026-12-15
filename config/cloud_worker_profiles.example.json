@@ -1,0 +1,22 @@
+{
+  "approved_chatterbox": {
+    "owner_approved": false,
+    "license_verified": false,
+    "version": "REQUIRES_OWNER_APPROVED_VERSION",
+    "tasks": ["narration"],
+    "model_path": "models/chatterbox/REQUIRES_PINNED_MODEL_FILE",
+    "model_path_sha256": "REQUIRES_SHA256",
+    "model_cache": "models/chatterbox",
+    "additional_model_sha256": {},
+    "processor_path": "cloud_production/processors.py",
+    "processor_path_sha256": "REQUIRES_SHA256",
+    "legacy_worker_path": "work/experiments/plan_v3_editing_director/channel_director_v2_prevoice_phase5/chatterbox_worker.py",
+    "legacy_worker_sha256": "REQUIRES_SHA256",
+    "packages": {"torch": "REQUIRES_PINNED_GPU_VERSION", "chatterbox-tts": "REQUIRES_PINNED_VERSION"},
+    "voices": {
+      "klippingsa": {"permission_verified": false, "reference_path": "voices/klippingsa.wav", "reference_sha256": "REQUIRES_SHA256"},
+      "the_paper_trail": {"permission_verified": false, "reference_path": "voices/the_paper_trail.wav", "reference_sha256": "REQUIRES_SHA256"},
+      "cold_joburg": {"permission_verified": false, "reference_path": "voices/cold_joburg.wav", "reference_sha256": "REQUIRES_SHA256"}
+    }
+  }
+}

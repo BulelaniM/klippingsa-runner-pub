@@ -1,0 +1,23 @@
+{
+  "shot_seconds": 5.5695,
+  "fg_brightness": 0.0892,
+  "fg_contrast": 1.1499,
+  "fg_saturation": 0.9366,
+  "bed_audio_gain": 0.0485,
+  "overlay_mix_bias": 0.98,
+  "overlay_schedule": [
+    "chapter",
+    "speaker",
+    "evidence"
+  ],
+  "candidate_index": 1,
+  "policy_mode": "NEURAL_EXPLORATION_1",
+  "unit_activations": [
+    0.6294,
+    0.9511,
+    0.6425,
+    0.5523,
+    0.1232,
+    0.98
+  ]
+}

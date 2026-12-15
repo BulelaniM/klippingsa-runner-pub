@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KlippingSA restricted model director proposal; no final timestamps",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "story_id", "profile_id", "beats"],
+  "properties": {
+    "schema_version": {"const": "2.0.0"},
+    "story_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "profile_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "beats": {"type": "array", "minItems": 1, "maxItems": 10000, "items": {"type": "object", "additionalProperties": false,
+      "required": ["beat_id", "chapter_id", "order", "purpose", "narrative_role", "phrase_ids", "claim_ids", "evidence_ids", "source_ids", "visual_intent", "visual_category", "candidate_asset_ids", "transition_intent"],
+      "properties": {
+        "beat_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "chapter_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "order": {"type": "integer", "minimum": 0},
+        "purpose": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "narrative_role": {"type": "string", "enum": ["hook", "context", "setup", "claim", "counterpoint", "evidence_reveal", "explanation", "reaction", "transition", "consequence", "resolution", "cta", "other"]},
+        "phrase_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+        "claim_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "evidence_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "source_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "visual_intent": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "visual_category": {"type": "string", "enum": ["direct_evidence", "recorded_event", "contextual_stock", "explanatory_graphic", "illustration", "human_context", "talking_head", "reaction", "document", "map", "timeline", "photo", "other"]},
+        "candidate_asset_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "motion_in": {"type": "string", "maxLength": 160},
+        "motion_hold": {"type": "string", "maxLength": 160},
+        "motion_out": {"type": "string", "maxLength": 160},
+        "transition_intent": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "continuity_constraints": {"type": "array", "items": {"type": "string", "maxLength": 500}},
+        "notes": {"type": "string", "maxLength": 4000},
+        "warnings": {"type": "array", "items": {"type": "string", "maxLength": 1000}}
+      }
+    }}
+  }
+}

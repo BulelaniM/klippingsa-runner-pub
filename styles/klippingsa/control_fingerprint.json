@@ -1,0 +1,249 @@
+{
+  "channel": "klippingsa",
+  "status": "CONTROL_MEASURED",
+  "source": "OBSERVED_LOCAL_MP4_MEASUREMENTS_NOT_STYLE_GUESSES",
+  "references": [
+    {
+      "path": "C:\\Users\\Bulel\\sa_viral_bot_dev_planv2_gate_20261014_172223\\inputs\\control_videos\\klippingsa\\9vgQmCDJwg4.mp4",
+      "sha256": "8a852ac263dcb06a3d721d7308c8f70f448d3a89e81deb397fe701a961093816",
+      "bytes": 156317748,
+      "duration_seconds": 416.534,
+      "streams": [
+        {
+          "codec_name": "vp9",
+          "codec_type": "video",
+          "width": 1920,
+          "height": 1080,
+          "r_frame_rate": "30/1"
+        },
+        {
+          "codec_name": "opus",
+          "codec_type": "audio",
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "scene": {
+        "analysis_seconds": 240,
+        "scene_boundaries": [
+          28.83,
+          32.83
+        ],
+        "median_shot_seconds": 28.83,
+        "cuts_per_minute": 0.5,
+        "scdet_exit": 0
+      },
+      "loudness": {
+        "analysis_seconds": 240,
+        "integrated_lufs": -20.6,
+        "true_peak_dbtp": 0.7,
+        "ebur128_exit": 0
+      },
+      "signalstats": {
+        "mean_y_luma": 126.182,
+        "samples": 48,
+        "signalstats_exit": 0
+      },
+      "visual": {
+        "luma_mean": 0.4934,
+        "luma_std": 0.2316,
+        "edge_strength": 0.0531,
+        "bottom_edge_density": 0.0644
+      },
+      "frame_sample_seconds": [
+        41.65,
+        83.31,
+        124.96,
+        166.61,
+        208.27,
+        249.92,
+        291.57,
+        333.23,
+        374.88
+      ],
+      "transcription": "UNVERIFIED_NOT_RUN",
+      "copyright": "ANALYSIS_ONLY_NO_REPUBLISHING_RIGHTS_ASSUMED",
+      "source_id": "9vgQmCDJwg4",
+      "original_url": "https://youtu.be/9vgQmCDJwg4"
+    },
+    {
+      "path": "C:\\Users\\Bulel\\sa_viral_bot_dev_planv2_gate_20261014_172223\\inputs\\control_videos\\klippingsa\\6zEA3mVrPTs.mp4",
+      "sha256": "25b3f999030dadd3dbe5b86cdcb5fbf5eaea2d75ffaa32da926dc322673ed32c",
+      "bytes": 487589190,
+      "duration_seconds": 1153.014,
+      "streams": [
+        {
+          "codec_name": "vp9",
+          "codec_type": "video",
+          "width": 1920,
+          "height": 1080,
+          "r_frame_rate": "30/1"
+        },
+        {
+          "codec_name": "opus",
+          "codec_type": "audio",
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "scene": {
+        "analysis_seconds": 240,
+        "scene_boundaries": [
+          1.67,
+          6.67,
+          14.5,
+          17.5,
+          22.33,
+          24.83,
+          25.17,
+          30.5,
+          33.33,
+          35.33,
+          39.33,
+          41.17,
+          45.17,
+          52.33,
+          55.33,
+          61.5,
+          63.17,
+          69.33,
+          77.17,
+          78.5,
+          83.67,
+          86.0,
+          91.67,
+          93.83,
+          103.33,
+          109.83,
+          111.0,
+          120.0,
+          174.33,
+          175.67,
+          177.83,
+          187.83,
+          189.83,
+          199.83,
+          202.5,
+          212.5,
+          215.83,
+          219.17,
+          222.67,
+          224.17,
+          226.67,
+          232.5
+        ],
+        "median_shot_seconds": 3.5,
+        "cuts_per_minute": 10.5,
+        "scdet_exit": 0
+      },
+      "loudness": {
+        "analysis_seconds": 240,
+        "integrated_lufs": -15.8,
+        "true_peak_dbtp": 1.2,
+        "ebur128_exit": 0
+      },
+      "signalstats": {
+        "mean_y_luma": 130.118,
+        "samples": 48,
+        "signalstats_exit": 0
+      },
+      "visual": {
+        "luma_mean": 0.5788,
+        "luma_std": 0.276,
+        "edge_strength": 0.1279,
+        "bottom_edge_density": 0.1744
+      },
+      "frame_sample_seconds": [
+        115.3,
+        230.6,
+        345.9,
+        461.21,
+        576.51,
+        691.81,
+        807.11,
+        922.41,
+        1037.71
+      ],
+      "transcription": "UNVERIFIED_NOT_RUN",
+      "copyright": "ANALYSIS_ONLY_NO_REPUBLISHING_RIGHTS_ASSUMED",
+      "source_id": "6zEA3mVrPTs",
+      "original_url": "https://youtu.be/6zEA3mVrPTs"
+    },
+    {
+      "path": "C:\\Users\\Bulel\\sa_viral_bot_dev_planv2_gate_20261014_172223\\inputs\\control_videos\\klippingsa\\-Mk-ZH2M-mw.mp4",
+      "sha256": "3d502cf477b4ec67a7a6d7762b8157437df576b2623b5d98bbe31f94077d4ad0",
+      "bytes": 175321696,
+      "duration_seconds": 552.174,
+      "streams": [
+        {
+          "codec_name": "vp9",
+          "codec_type": "video",
+          "width": 1920,
+          "height": 1080,
+          "r_frame_rate": "30/1"
+        },
+        {
+          "codec_name": "opus",
+          "codec_type": "audio",
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "scene": {
+        "analysis_seconds": 240,
+        "scene_boundaries": [
+          9.17,
+          22.0,
+          35.17,
+          37.17,
+          43.33,
+          73.33,
+          73.5,
+          77.83,
+          79.83,
+          143.33,
+          143.67,
+          189.5,
+          216.67
+        ],
+        "median_shot_seconds": 11.0,
+        "cuts_per_minute": 3.25,
+        "scdet_exit": 0
+      },
+      "loudness": {
+        "analysis_seconds": 240,
+        "integrated_lufs": -15.2,
+        "true_peak_dbtp": -0.3,
+        "ebur128_exit": 0
+      },
+      "signalstats": {
+        "mean_y_luma": 88.481,
+        "samples": 48,
+        "signalstats_exit": 0
+      },
+      "visual": {
+        "luma_mean": 0.2522,
+        "luma_std": 0.2259,
+        "edge_strength": 0.0545,
+        "bottom_edge_density": 0.0541
+      },
+      "frame_sample_seconds": [
+        55.22,
+        110.43,
+        165.65,
+        220.87,
+        276.09,
+        331.3,
+        386.52,
+        441.74,
+        496.96
+      ],
+      "transcription": "UNVERIFIED_NOT_RUN",
+      "copyright": "ANALYSIS_ONLY_NO_REPUBLISHING_RIGHTS_ASSUMED",
+      "source_id": "-Mk-ZH2M-mw",
+      "original_url": "https://youtu.be/-Mk-ZH2M-mw"
+    }
+  ],
+  "failures": [],
+  "coverage": 3,
+  "expected": 3,
+  "downloaded_from_url": true,
+  "release": "HOLD_INDEPENDENT_REVIEW_AND_OWNER_APPROVAL"
+}

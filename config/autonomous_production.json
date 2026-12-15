@@ -1,0 +1,121 @@
+{
+  "enabled": true,
+  "private_only": true,
+  "channels": {
+    "klippingsa": {
+      "enabled": true,
+      "youtube_channel_id": "UCJLbAuOveOzeMdN5Zq94SYg",
+      "voice_profile": {
+        "voice": null,
+        "tts_order": [],
+        "engines": {},
+        "owner_approved": false,
+        "license_permission_verified": false,
+        "status": "BLOCKED_PENDING_OWNER_APPROVAL"
+      },
+      "formats": [
+        "short"
+      ],
+      "narration_style": "clear contemporary SA highlights; original source audio preferred for clips",
+      "source_audio_only": true,
+      "narration_required": false
+    },
+    "the_paper_trail": {
+      "enabled": false,
+      "youtube_channel_id": "UCWQzOn4vgTXRj0cbKOQDhSw",
+      "voice_profile": {
+        "voice": "Existing owner Chatterbox reference",
+        "tts_order": [
+          "chatterbox"
+        ],
+        "engines": {
+          "chatterbox": {
+            "reference_audio": "voices/chatterbox/frozen_20261105_conditioning.wav",
+            "reference_audio_sha256": "b53fffe43de8818a321f67795e16e164f4dd860c599ba401a4dfea509d18a118",
+            "reference_permission_verified": true,
+            "model_cache": "C:\\Users\\Bulel\\.cache\\huggingface",
+            "snapshot_path": "C:\\Users\\Bulel\\.cache\\huggingface\\hub\\models--ResembleAI--chatterbox\\snapshots\\5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18",
+            "cache_sha256": {
+              "conds.pt": "6552d70568833628ba019c6b03459e77fe71ca197d5c560cef9411bee9d87f4e",
+              "s3gen.safetensors": "2b78103c654207393955e4900aac14a12de8ef25f4b09424f1ef91941f161d4e",
+              "t3_cfg.safetensors": "914cb1696f47527fe8852ca8f1fe1fa63cb34f76f9c715e84e067b744dd0da81",
+              "tokenizer.json": "d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5",
+              "ve.safetensors": "f0921cab452fa278bc25cd23ffd59d36f816d7dc5181dd1bef9751a7fb61f63c"
+            },
+            "python_executable": "C:\\Users\\Bulel\\Downloads\\voice_kit\\voice_kit\\venv_cb\\Scripts\\python.exe",
+            "python_executable_sha256": "35b4bd456823c5ea3aba0856b95e113da92d5362a6fa7643f12aef9cc1a1875b",
+            "execution": "runpod",
+            "runtime_record": "reports\\autonomous_production_20261027\\existing_chatterbox_runtime_doctor.json",
+            "runtime_record_sha256": "bbe2f6131e42395fff96437313a3d647c160c0d0d80274b81081101bf27b9c10",
+            "remote_runtime_record": "reports\\autonomous_production_20261027\\existing_chatterbox_remote_runtime.json",
+            "remote_runtime_record_sha256": "41b593a9466166fe387bda8498fa99f51629acefa4b27f3a2fe65b1031965225",
+            "channel": "the_paper_trail",
+            "voice_settings": {
+              "cfg_weight": 0.72,
+              "exaggeration": 0.35
+            },
+            "model_profile": "existing_chatterbox",
+            "model_profile_sha256": "fe94cdf0088cfadca096427672f991634c07fe11f8fe84890e8e33bc77cd6bb5"
+          }
+        },
+        "owner_approved": true,
+        "license_permission_verified": true,
+        "local_heavy_fallback_enabled": false
+      },
+      "formats": [
+        "long"
+      ],
+      "narration_style": "measured investigative financial and legal narration"
+    },
+    "cold_joburg": {
+      "enabled": false,
+      "youtube_channel_id": "UCKddrIk8tdszpd8yYCahTVw",
+      "voice_profile": {
+        "voice": "Existing owner Chatterbox reference",
+        "tts_order": [
+          "chatterbox"
+        ],
+        "engines": {
+          "chatterbox": {
+            "reference_audio": "voices/chatterbox/frozen_20261105_conditioning.wav",
+            "reference_audio_sha256": "b53fffe43de8818a321f67795e16e164f4dd860c599ba401a4dfea509d18a118",
+            "reference_permission_verified": true,
+            "model_cache": "C:\\Users\\Bulel\\.cache\\huggingface",
+            "snapshot_path": "C:\\Users\\Bulel\\.cache\\huggingface\\hub\\models--ResembleAI--chatterbox\\snapshots\\5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18",
+            "cache_sha256": {
+              "conds.pt": "6552d70568833628ba019c6b03459e77fe71ca197d5c560cef9411bee9d87f4e",
+              "s3gen.safetensors": "2b78103c654207393955e4900aac14a12de8ef25f4b09424f1ef91941f161d4e",
+              "t3_cfg.safetensors": "914cb1696f47527fe8852ca8f1fe1fa63cb34f76f9c715e84e067b744dd0da81",
+              "tokenizer.json": "d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5",
+              "ve.safetensors": "f0921cab452fa278bc25cd23ffd59d36f816d7dc5181dd1bef9751a7fb61f63c"
+            },
+            "python_executable": "C:\\Users\\Bulel\\Downloads\\voice_kit\\voice_kit\\venv_cb\\Scripts\\python.exe",
+            "python_executable_sha256": "35b4bd456823c5ea3aba0856b95e113da92d5362a6fa7643f12aef9cc1a1875b",
+            "execution": "runpod",
+            "runtime_record": "reports\\autonomous_production_20261027\\existing_chatterbox_runtime_doctor.json",
+            "runtime_record_sha256": "bbe2f6131e42395fff96437313a3d647c160c0d0d80274b81081101bf27b9c10",
+            "remote_runtime_record": "reports\\autonomous_production_20261027\\existing_chatterbox_remote_runtime.json",
+            "remote_runtime_record_sha256": "41b593a9466166fe387bda8498fa99f51629acefa4b27f3a2fe65b1031965225",
+            "channel": "cold_joburg",
+            "voice_settings": {
+              "cfg_weight": 0.72,
+              "exaggeration": 0.35
+            },
+            "model_profile": "existing_chatterbox",
+            "model_profile_sha256": "fe94cdf0088cfadca096427672f991634c07fe11f8fe84890e8e33bc77cd6bb5"
+          }
+        },
+        "owner_approved": true,
+        "license_permission_verified": true,
+        "local_heavy_fallback_enabled": false
+      },
+      "formats": [
+        "long"
+      ],
+      "narration_style": "restrained factual current-affairs and true-crime narration"
+    }
+  },
+  "discovery_seconds": 1800,
+  "max_topics": 1,
+  "query": "South Africa latest public interest news"
+}

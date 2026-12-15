@@ -1,0 +1,1002 @@
+--- v8.2/bot.py
++++ v9.2/bot.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-sa_viral_bot Editorial Pro v8.2: private-first, concurrent multi-format South African video production pipeline.
++sa_viral_bot Editorial Pro v9.2: opt-in natural editing, deterministic word-boundary scoring and private-first multi-format production.
+ 
+     python bot.py doctor   # checks everything is installed and working
+     python bot.py auth     # one-time YouTube login
+@@ -59,12 +59,37 @@
+     thumbnail_engine = None
+ 
+ try:
++    import cut_scorer
++except Exception:  # new deterministic cut timing remains optional for legacy configs
++    cut_scorer = None
++
++try:
++    import smooth_renderer
++except Exception:
++    smooth_renderer = None
++
++try:
++    import join_judge
++except Exception:
++    join_judge = None
++
++try:
++    import style_profile
++except Exception:
++    style_profile = None
++
++try:
++    import edit_telemetry
++except Exception:
++    edit_telemetry = None
++
++try:
+     from pydantic import BaseModel
+ except ImportError:  # only for offline self-test; real runs have pydantic via google-genai
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "8.3"
++PIPELINE_VERSION = "9.2"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+@@ -115,6 +140,35 @@
+     "avoid_duplicate_source_captions": True, "subtitle_detection_samples": 5,
+     "master_audio_normalization": True, "master_loudness_lufs": -14.0,
+     "master_true_peak_db": -1.5, "master_loudness_range": 11.0,
++    # Natural-editing v9: every feature is independently switchable. When all feature flags are False,
++    # the existing v8.2 caption-snapped/legacy renderer path remains active.
++    "natural_editing_enabled": False,
++    "caption_id_selection_enabled": False,
++    "word_timestamp_scoring_enabled": False,
++    "cut_silence_snap_enabled": False,
++    "join_scoring_enabled": False,
++    "join_autoresnap_enabled": False,
++    "join_drop_weak_clip_enabled": False,
++    "smooth_rendering_enabled": False,
++    "gemini_join_review_enabled": False,
++    "style_profile_enabled": False,
++    "join_logging_enabled": False,
++    "long_teaser_template_enabled": False,
++    "subscribe_overlay_enabled": False,
++    "end_card_enabled": False,
++    "word_timestamp_model": "base.en", "word_timestamp_max_minutes": 45,
++    "caption_candidate_max_seconds": 10.0, "caption_candidate_max_words": 48,
++    "cut_sentence_expand_seconds": 5.0, "join_gemini_model": "", "join_gemini_sample_seconds_each_side": 3.0,
++    "cut_preroll_word_seconds": 0.12, "cut_postroll_word_seconds": 0.25,
++    "cut_silence_threshold_db": -35.0, "cut_silence_min_seconds": 0.15, "cut_silence_snap_tolerance_seconds": 0.30,
++    "join_score_threshold": 70, "join_audio_crossfade_seconds": 0.05, "clip_edge_fade_seconds": 0.05,
++    "join_max_retries": 2, "join_gemini_max_per_video": 12, "join_gemini_min_overall": 70,
++    "smooth_master_loudness_lufs": -12.0, "style_target_avg_shot_seconds": 26.8,
++    "style_min_avg_shot_seconds": 15.0, "style_target_hook_min_seconds": 15.0, "style_target_hook_max_seconds": 25.0,
++    "long_teaser_seconds": 20.0, "long_teaser_max_clips": 3, "long_teaser_min_seconds": 15.0,
++    "long_teaser_min_sentence_seconds": 2.5, "long_teaser_max_sentence_seconds": 8.0,
++    "long_teaser_text": "Coming up....", "subscribe_overlay_text": "SUBSCRIBE FOR MORE",
++    "subscribe_overlay_seconds": 4.0, "end_card_seconds": 4.0, "end_card_text": "THANKS FOR WATCHING",
+     "upload": True, "privacy": "private", "max_uploads_per_day": 6,
+     "notify_url": "", "run_every_hours": 8,
+     "discovery_queries": 8, "discovery_results": 5, "remote_components": "ejs:github", "ytdlp_channel": "nightly",
+@@ -395,6 +449,23 @@
+     moments: list[Moment]
+ 
+ 
++class CaptionSelectedMoment(BaseModel):
++    id: str
++    caption_ids: list[str]
++    quote: str
++    end_quote: str
++    who: str
++    summary: str
++    when: str
++    event_order: int
++    importance: int
++    role: str
++
++
++class CaptionSelectedMoments(BaseModel):
++    moments: list[CaptionSelectedMoment]
++
++
+ class Card(BaseModel):
+     mid: str
+     long_card: str
+@@ -779,6 +850,8 @@
+ 
+ 
+ _WHISPER = {"model": None}
++_NATURAL_SOURCE_CACHE = {}
++_NATURAL_SOURCE_CACHE_LOCK = threading.RLock()
+ 
+ 
+ def whisper_lines(vid):
+@@ -943,6 +1016,16 @@
+ - Prefer materially different source moments; avoid extracting multiple moments that make the same point. Skip ads, intros, filler and repeated points.
+ - Never force two conflicting opinions into one video just to create drama. Preserve each speaker's context and attribute opinions/allegations accurately."""
+ 
++
++MOMENT_CAPTION_ID_SYS = """You are a documentary researcher selecting spoken moments, not an editor setting timestamps. Select 30-60 strong, distinct moments from the supplied caption-ID candidates.
++HARD RULES:
++- Return video label id exactly (V1, V2, etc.) and a list of 1-5 caption_ids from ONLY one video. Prefer consecutive IDs which form a complete thought. Never invent caption IDs.
++- You are not given timestamps and must not return any timestamps, starts, ends, durations, frame numbers or timecodes. Code maps the chosen IDs to timings and aligns word boundaries.
++- Prefer self-contained complete thoughts, a short setup plus a strong statement, response, evidence, consequence, reaction or joke. Reject fragments, repeated points, ads, intros and material whose relation to the topic is unclear.
++- quote and end_quote must reproduce exact words from the selected text so code can verify the selection.
++- who is a speaker label supported by source context, otherwise 'Unidentified speaker'. summary is a neutral sentence, not sensationalized. Never invent a contradiction, quote, fact, motive or event date.
++- event_order is a sequence rank, not a timestamp. importance is 1-10 based on evidence, relevance, standalone clarity and emotional force, not outrage alone. role is setup | context | escalation | evidence | response | aftermath | consequence | reaction | joke.
++Return JSON matching the schema: moments[{id,caption_ids,quote,end_quote,who,summary,when,event_order,importance,role}]. No other keys."""
+ 
+ def norm(x):
+     return re.sub(r"[^a-z0-9 ]", "", x.lower()).strip()
+@@ -1070,7 +1153,8 @@
+             ps, pe = limit(lines, s, e, PUNCH_MAX)
+         out.append({"vid": vid, "s": s, "e": e, "ps": ps, "pe": pe, "who": m.get("who", ""),
+                     "summary": m.get("summary", ""), "text": spoken_text, "boundary_quality": boundary_quality,
+-                    "when": m.get("when", ""), "order": order, "imp": imp, "role": m.get("role", "")})
++                    "when": m.get("when", ""), "order": order, "imp": imp, "role": m.get("role", ""),
++                    "selected_caption_ids": list(m.get("selected_caption_ids", []))})
+     out.sort(key=lambda x: (x["vid"], x["s"]))
+     keep = []
+     for m in out:  # drop overlapping duplicates within a video
+@@ -1567,14 +1651,35 @@
+     alias = {f"V{i}": v["id"] for i, v in enumerate(vids, 1)}
+ 
+     def moments_stage():
+-        corpus = "\n\n".join(
+-            f"=== VIDEO {a} | uploaded {v['date']} | channel {v['channel']} | role {v['role']} | title: {v['title']}\n"
+-            f"{chunk_text(a, caps[v['id']])}" for a, v in zip(alias, vids))
+-        raw = ask_json(f"TOPIC: {topic['topic']}\nBACKGROUND: {topic['summary']}\n\nTRANSCRIPTS:\n{corpus}",
+-                       MOMENTS_SYS, schema=Moments)
+-        raw = raw if isinstance(raw, dict) else {"moments": raw}
++        if CFG.get("natural_editing_enabled", False) and CFG.get("caption_id_selection_enabled", False) and cut_scorer is not None:
++            candidate_map = {}
++            videos_text = []
++            for a, v in zip(alias, vids):
++                candidates = cut_scorer.caption_candidates(
++                    a, caps[v["id"]], max_seconds=float(CFG.get("caption_candidate_max_seconds", 10.0)),
++                    max_words=int(CFG.get("caption_candidate_max_words", 48)))
++                candidate_map.update({c["caption_id"]: c for c in candidates})
++                # Crucially, timestamps are intentionally omitted from the model input.
++                candidate_text = "\n".join(f"[{c['caption_id']}] {c['text']}" for c in candidates)
++                videos_text.append(f"=== VIDEO {a} | channel {v['channel']} | role {v['role']} | title: {v['title']}\n{candidate_text}")
++            corpus = "\n\n".join(videos_text)
++            selected = ask_json(f"TOPIC: {topic['topic']}\nBACKGROUND: {topic['summary']}\n\nCAPTION-ID CANDIDATES (timestamps intentionally withheld):\n{corpus}",
++                                MOMENT_CAPTION_ID_SYS, schema=CaptionSelectedMoments)
++            raw = cut_scorer.selections_to_moments(selected if isinstance(selected, dict) else {"moments": selected}, candidate_map)
++            log(f"caption-ID selection: {len(candidate_map)} time-hidden candidates; {len(raw.get('moments', []))} selections; timestamps resolved by code")
++        else:
++            corpus = "\n\n".join(
++                f"=== VIDEO {a} | uploaded {v['date']} | channel {v['channel']} | role {v['role']} | title: {v['title']}\n"
++                f"{chunk_text(a, caps[v['id']])}" for a, v in zip(alias, vids))
++            raw = ask_json(f"TOPIC: {topic['topic']}\nBACKGROUND: {topic['summary']}\n\nTRANSCRIPTS:\n{corpus}",
++                           MOMENTS_SYS, schema=Moments)
++            raw = raw if isinstance(raw, dict) else {"moments": raw}
+         (RUN / "moments_raw.json").write_text(json.dumps(raw, indent=2), "utf-8")  # for debugging
+-        return process_moments(raw, caps, alias)
++        moments = process_moments(raw, caps, alias)
++        if (CFG.get("natural_editing_enabled", False) and CFG.get("word_timestamp_scoring_enabled", False)
++                and cut_scorer is not None):
++            moments = refine_moment_word_boundaries(moments, caps)
++        return moments
+ 
+     ms = stage("moments", moments_stage)
+     # Rehydrate transcript text when resuming an older cached run created before v3 stored it.
+@@ -2222,7 +2327,7 @@
+ 
+ 
+ def cut(vid, s0, e0, kind, out, idx, reaction=None, effect=None, overlay_text="", overlay_style="standard",
+-        overlay_seconds=2.2, overlay_start_seconds=None, max_tail_seconds=None, importance=5, visual_purpose=""):
++        overlay_seconds=2.2, overlay_start_seconds=None, max_tail_seconds=None, importance=5, visual_purpose="", subscribe_overlay=False):
+     """Render a source interval with sentence-safe tail, styled captions, tasteful end labels and semantic micro-effects."""
+     W, H = LAYOUT[kind][:2]
+     try:
+@@ -2331,10 +2436,17 @@
+         else:
+             fg = base_video + "[fg];"
+ 
+-    fade_out = min(0.08, max(0.03, dur * 0.01))
+-    # Tail extension happens before this very short anti-click fade, so fades do not eat speech.
+-    audio = (f"[0:a:0]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,"
+-             f"afade=t=in:st=0:d=0.06,afade=t=out:st={max(0, dur - fade_out):.2f}:d={fade_out:.2f}[a]")
++    if CFG.get("natural_editing_enabled", False) and CFG.get("smooth_rendering_enabled", False):
++        fade_edge = max(0.04, min(0.06, float(CFG.get("clip_edge_fade_seconds", 0.05))))
++        # Do not normalize every tiny segment: keep laughs/reactions/dynamics, then master the full mix.
++        audio = (f"[0:a:0]aresample=44100,aformat=channel_layouts=stereo,"
++                 f"afade=t=in:st=0:d={fade_edge:.3f},"
++                 f"afade=t=out:st={max(0, dur-fade_edge):.3f}:d={fade_edge:.3f}[a]")
++    else:
++        fade_out = min(0.08, max(0.03, dur * 0.01))
++        # Legacy per-clip loudness and fades are unchanged when v9 rendering is switched off.
++        audio = (f"[0:a:0]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,"
++                 f"afade=t=in:st=0:d=0.06,afade=t=out:st={max(0, dur - fade_out):.2f}:d={fade_out:.2f}[a]")
+     sticker = reaction_asset(reaction)
+     textfile = None
+     if str(overlay_text or "").strip():
+@@ -2354,7 +2466,13 @@
+             except (TypeError, ValueError):
+                 show_from = default_start
+             show_to = min(dur - 0.02, show_from + show_for)
+-            if overlay_style == "teaser_end":
++            if overlay_style == "coming_up":
++                fontsize = 70 if kind == "short" else 58
++                yexpr = "(h-text_h)/2"
++                graph_video += (f"{current}drawtext={fontarg()}textfile='{ff_filter_path(textfile)}':fontcolor=white:fontsize={fontsize}:"
++                                f"borderw=4:bordercolor=black@0.95:shadowcolor=black@0.55:shadowx=3:shadowy=3:"
++                                f"x=(w-text_w)/2:y={yexpr}:enable='between(t\\,{show_from:.2f}\\,{show_to:.2f})'[vtext];")
++            elif overlay_style == "teaser_end":
+                 # Compact premium end-slate label, revealed only at the end of the final highlight.
+                 fontsize = 38 if kind == "short" else 30
+                 yexpr = "h*0.70" if kind == "short" else "h*0.78"
+@@ -2368,6 +2486,23 @@
+                                 f"borderw=2:bordercolor=black:box=1:boxcolor=black@0.48:boxborderw=14:"
+                                 f"x=(w-text_w)/2:y={yexpr}:enable='between(t\\,{show_from:.2f}\\,{show_to:.2f})'[vtext];")
+             current = "[vtext]"
++        if subscribe_overlay and kind == "long":
++            try:
++                sub_seconds = max(1.0, min(8.0, float(CFG.get("subscribe_overlay_seconds", 4.0))))
++            except (TypeError, ValueError):
++                sub_seconds = 4.0
++            sub_start = max(0.0, dur - sub_seconds)
++            sub_end = max(sub_start + 0.2, dur - 0.02)
++            sub_path = RUN / "overlays" / f"{idx}_subscribe.txt"
++            sub_path.parent.mkdir(parents=True, exist_ok=True)
++            atomic_write_text(sub_path, str(CFG.get("subscribe_overlay_text", "SUBSCRIBE FOR MORE"))[:40])
++            sub_fs = 27
++            graph_video += (f"{current}drawbox=x=iw*0.68:y=ih*0.12:w=iw*0.28:h=ih*0.055:color=0x101217@0.78:t=fill:"
++                            f"enable='between(t\\,{sub_start:.3f}\\,{sub_end:.3f})'[subbg];"
++                            f"[subbg]drawtext={fontarg()}textfile='{ff_filter_path(sub_path)}':fontcolor=white:fontsize={sub_fs}:"
++                            f"borderw=1:bordercolor=black:x=main_w*0.695:y=main_h*0.133:fix_bounds=1:"
++                            f"enable='between(t\\,{sub_start:.3f}\\,{sub_end:.3f})'[vsubscribe];")
++            current = "[vsubscribe]"
+         actual_effect = effect or ("loading" if reaction == "loading" else None)
+         if actual_effect == "loading":
+             # An original, restrained buffering gag: a compact progress badge, not a random meme cutaway.
+@@ -2383,7 +2518,14 @@
+             graph_video += f"{current}subtitles='{ff_filter_path(ROOT / ass)}'[v0]"
+         else:
+             graph_video += f"{current}null[v0]"
+-        cmd = [exe("ffmpeg"), "-y", "-ss", f"{s:.2f}", "-i", str(src)]
++        smooth_clip_seek = bool(CFG.get("natural_editing_enabled", False) and CFG.get("smooth_rendering_enabled", False))
++        cmd = [exe("ffmpeg"), "-y"]
++        if smooth_clip_seek:
++            # All inputs are added first; the output-side -ss below is frame-accurate and does not
++            # accidentally seek the later sticker/SFX inputs. Legacy path stays unchanged when off.
++            cmd += ["-i", str(src)]
++        else:
++            cmd += ["-ss", f"{s:.2f}", "-i", str(src)]
+         graph = graph_video + ";" + audio
+         vmap = "[v0]"
+         audio_map = "[a]"
+@@ -2410,6 +2552,8 @@
+                 graph += (f";[{next_input}:a]volume={vol:.3f},pan=stereo|c0=c0|c1=c0,adelay=250|250[loadingsfx];"
+                           f"[a][loadingsfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
+                 audio_map = "[aout]"
++        if smooth_clip_seek:
++            cmd += ["-ss", f"{s:.3f}"]  # accurate output-side seek after every input, including SFX/stickers
+         cmd += ["-t", f"{dur:.2f}", "-filter_complex", graph, "-map", vmap, "-map", audio_map, *enc(), str(out)]
+         r = run(cmd, full=True)
+         if r.returncode == 0:
+@@ -2702,7 +2846,8 @@
+     media_path = Path(media_path)
+     if not CFG.get("master_audio_normalization", True):
+         return {"status": "disabled"}
+-    target_i = float(CFG.get("master_loudness_lufs", -14.0))
++    target_i = float(CFG.get("smooth_master_loudness_lufs", -12.0) if CFG.get("natural_editing_enabled", False)
++                     and CFG.get("smooth_rendering_enabled", False) else CFG.get("master_loudness_lufs", -14.0))
+     target_tp = float(CFG.get("master_true_peak_db", -1.5))
+     target_lra = float(CFG.get("master_loudness_range", 11.0))
+     mastered = media_path.with_name(media_path.stem + ".mastered.mp4")
+@@ -2949,10 +3094,377 @@
+     return actual
+ 
+ 
++def _natural_source_data(vid, fallback_lines=None, start_seconds=None, end_seconds=None):
++    """Load cached word timing and silence data; long sources are aligned only around selected moments.
++
++    Short/medium sources keep the existing per-video cache. If a source exceeds the configured
++    ASR duration limit, a small region around the chosen moment is extracted to mono 16 kHz WAV,
++    aligned locally, then its timestamps are shifted back to source time. This avoids disabling
++    word-level alignment for long podcasts while avoiding a full multi-hour CPU transcription.
++    """
++    if cut_scorer is None:
++        return {"source": None, "words": [], "silences": [], "quality": "unavailable", "note": "cut_scorer module unavailable"}
++
++    key = str(vid)
++    with _NATURAL_SOURCE_CACHE_LOCK:
++        # A cached full-source result is valid for any requested interval. Region-specific entries
++        # are keyed separately and created only for sources above word_timestamp_max_minutes.
++        cached = _NATURAL_SOURCE_CACHE.get(key)
++        if cached is not None and (cached.get("alignment_scope") == "full_source"
++                                   or start_seconds is None or end_seconds is None):
++            return cached
++        src = download(key)
++        caps = fallback_lines if fallback_lines else captions(key)
++        try:
++            src_meta = Path(src).stat()
++            size, mtime_ns = src_meta.st_size, src_meta.st_mtime_ns
++        except OSError:
++            size, mtime_ns = 0, 0
++        try:
++            media_probe = probe_media(src)
++            source_duration = float((media_probe.get("format") or {}).get("duration") or 0)
++        except Exception:
++            source_duration = 0.0
++        max_minutes = max(1.0, float(CFG.get("word_timestamp_max_minutes", 45)))
++        use_region = bool(source_duration > max_minutes * 60 and start_seconds is not None and end_seconds is not None
++                          and float(end_seconds) > float(start_seconds))
++        timing_media = Path(src)
++        timing_caps = caps
++        offset = 0.0
++        cache_key = key
++        region_key = key
++
++        if use_region:
++            # Add context on both ends to let alignment see punctuation and avoid clipping a boundary.
++            context = max(6.0, float(CFG.get("cut_sentence_expand_seconds", 5.0)) + 1.0)
++            region_start = max(0.0, float(start_seconds) - context)
++            region_end = min(source_duration, float(end_seconds) + context)
++            if region_end - region_start < 2.0:
++                region_start = max(0.0, float(start_seconds) - 2.0)
++                region_end = min(source_duration, float(end_seconds) + 2.0)
++            safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", key)
++            region_key = f"{safe_key}_{size}_{mtime_ns}_{int(region_start*1000)}_{int(region_end*1000)}"
++            mem_key = f"{key}::{region_key}"
++            cached_region = _NATURAL_SOURCE_CACHE.get(mem_key)
++            if cached_region is not None:
++                return cached_region
++            region_dir = CACHE / "word_regions"
++            region_dir.mkdir(parents=True, exist_ok=True)
++            audio_region = region_dir / f"{region_key}.wav"
++            if not audio_region.is_file() or audio_region.stat().st_size < 32000:
++                audio_region.unlink(missing_ok=True)
++                cmd = [exe("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
++                       "-ss", f"{region_start:.3f}", "-t", f"{region_end-region_start:.3f}",
++                       "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio_region)]
++                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
++                if proc.returncode or not audio_region.is_file() or audio_region.stat().st_size < 32000:
++                    audio_region.unlink(missing_ok=True)
++                    raise RuntimeError("could not extract audio region for local word alignment: " +
++                                       proc.stderr.decode("utf-8", "replace")[-300:])
++            timing_media = audio_region
++            offset = region_start
++            cache_key = region_key
++            timing_caps = []
++            for row in caps or []:
++                try:
++                    ca, cb, text = float(row[0]), float(row[1]), str(row[2] or "")
++                except (TypeError, ValueError, IndexError, KeyError):
++                    continue
++                if cb <= region_start or ca >= region_end:
++                    continue
++                timing_caps.append((max(0.0, ca-region_start), min(region_end, cb)-region_start, text))
++
++        try:
++            word_data = cut_scorer.get_word_timestamps(
++                cache_key, timing_media, CACHE / "word_timestamps",
++                model_name=str(CFG.get("word_timestamp_model", CFG.get("whisper_model", "base.en"))),
++                language=str(CFG.get("whisper_language", "en")),
++                max_minutes=max_minutes if not use_region else max(1.0, (region_end-region_start)/60.0 + 0.5),
++                fallback_lines=timing_caps, ffprobe=exe("ffprobe"))
++            words = [dict(w) for w in word_data.get("words", [])]
++            quality, note = word_data.get("quality", "unknown"), word_data.get("note", "")
++            if offset:
++                for word in words:
++                    word["start"] = round(float(word.get("start", 0)) + offset, 4)
++                    word["end"] = round(float(word.get("end", 0)) + offset, 4)
++        except Exception as exc:
++            fallback_for_scope = timing_caps if use_region else (caps or captions(key))
++            words = cut_scorer.caption_lines_to_words(fallback_for_scope or [])
++            quality, note = "caption_estimate", f"word timestamps unavailable: {type(exc).__name__}: {str(exc)[:140]}"
++            if use_region:
++                for word in words:
++                    word["start"] = round(float(word.get("start", 0)) + offset, 4)
++                    word["end"] = round(float(word.get("end", 0)) + offset, 4)
++
++        silences = []
++        if CFG.get("cut_silence_snap_enabled", False) or CFG.get("join_scoring_enabled", False):
++            try:
++                silence_path = CACHE / "silences" / f"{region_key if use_region else key}.json"
++                silences = cut_scorer.detect_silences(
++                    timing_media, ffmpeg=exe("ffmpeg"), threshold_db=float(CFG.get("cut_silence_threshold_db", -35)),
++                    min_duration=float(CFG.get("cut_silence_min_seconds", 0.15)), cache_file=silence_path)
++                if offset:
++                    silences = [{"start": round(float(span["start"])+offset, 4),
++                                 "end": round(float(span["end"])+offset, 4)} for span in silences]
++            except Exception as exc:
++                log(f"silence scan unavailable for {key}; word-safe boundaries remain active:", str(exc)[:140])
++        scope = "regional" if use_region else ("full_source" if source_duration <= max_minutes * 60 else "caption_fallback")
++        record = {"source": src, "words": words, "silences": silences, "quality": quality, "note": note,
++                  "alignment_scope": scope,
++                  "region": {"start": offset, "end": offset + (region_end-region_start)} if use_region else None}
++        _NATURAL_SOURCE_CACHE[mem_key if use_region else key] = record
++        log(f"cut timing data {key}: {len(words)} words, {len(silences)} silence intervals, quality={quality}"
++            + (f" region={offset:.2f}s" if use_region else "") + (f" ({note})" if note else ""))
++        return record
++
++
++def refine_moment_word_boundaries(moments, caps):
++    """Replace timestamp estimates with code-derived word boundaries; no model times are used."""
++    if cut_scorer is None or not CFG.get("word_timestamp_scoring_enabled", False):
++        return moments
++    refined = []
++    for original in moments:
++        m = dict(original)
++        try:
++            data = _natural_source_data(m["vid"], caps.get(m["vid"], []), start_seconds=m.get("s"), end_seconds=m.get("e"))
++            words, silences = data["words"], data["silences"]
++            if not words:
++                refined.append(m); continue
++            repaired = cut_scorer.repair_complete_thought(
++                words, float(m["s"]), float(m["e"]),
++                max_context_seconds=float(CFG.get("cut_sentence_expand_seconds", 5.0)))
++            rs, re_ = float(repaired["start"]), float(repaired["end"])
++            cap = float(CFG.get("sentence_max_seconds", 75))
++            if re_ > rs and re_ - rs <= cap + float(CFG.get("cut_sentence_expand_seconds", 5.0)):
++                m["s"], m["e"] = rs, re_
++            if CFG.get("cut_silence_snap_enabled", False):
++                snap = cut_scorer.snap_cut(
++                    words, silences, float(m["s"]), float(m["e"]),
++                    start_preroll=float(CFG.get("cut_preroll_word_seconds", 0.12)),
++                    end_postroll=float(CFG.get("cut_postroll_word_seconds", 0.25)),
++                    silence_tolerance=float(CFG.get("cut_silence_snap_tolerance_seconds", 0.30)))
++                if snap.get("quality") in {"word_aligned", "caption_estimate"} and snap["end"] > snap["start"]:
++                    if snap["end"] - snap["start"] <= cap + 5.0:
++                        m["s"], m["e"] = float(snap["start"]), float(snap["end"])
++                        m["cut_diagnostics"] = snap
++                        m["cut_quality"] = snap.get("quality", data["quality"])
++            m["word_timing_quality"] = data["quality"]
++            m["complete_thought_repair"] = repaired
++            if (m.get("boundary_quality") and m["boundary_quality"].startswith("caption")) or data["quality"] == "word_aligned":
++                m["boundary_quality"] = data["quality"]
++        except Exception as exc:
++            log(f"word-boundary refinement skipped for {m.get('vid')}:", str(exc)[:160])
++        refined.append(m)
++    return refined
++
++
++def prepare_natural_edit_items(items, kind, name=""):
++    """Opt-in word-safe boundary repair and deterministic weak-join handling.
++
++    The default (natural_editing_enabled=False) returns an untouched copy so v8.2
++    behavior is preserved. Models only choose sentence/caption IDs; this function
++    alone changes source timestamps.
++    """
++    planned = [dict(it) for it in items]
++    if not CFG.get("natural_editing_enabled", False) or cut_scorer is None:
++        return planned
++
++    preroll = float(CFG.get("cut_preroll_word_seconds", 0.12))
++    postroll = float(CFG.get("cut_postroll_word_seconds", 0.25))
++    tolerance = float(CFG.get("cut_silence_snap_tolerance_seconds", 0.30))
++    max_len = float(CFG.get("sentence_max_seconds", 75)) + float(CFG.get("cut_sentence_expand_seconds", 5.0))
++
++    def resnap(item, data):
++        if item.get("k") != "clip" or not item.get("vid") or not data.get("words"):
++            return False
++        initial_s, initial_e = float(item.get("s", 0)), float(item.get("e", 0))
++        old_s, old_e = initial_s, initial_e
++        words, silences = data.get("words", []), data.get("silences", [])
++        repaired = cut_scorer.repair_complete_thought(
++            words, old_s, old_e, max_context_seconds=float(CFG.get("cut_sentence_expand_seconds", 5.0)))
++        try_s, try_e = float(repaired.get("start", old_s)), float(repaired.get("end", old_e))
++        if try_e > try_s and try_e - try_s <= max_len:
++            old_s, old_e = try_s, try_e
++        snapped = cut_scorer.snap_cut(words, silences, old_s, old_e,
++            start_preroll=preroll if CFG.get("word_timestamp_scoring_enabled", False) else 0.0,
++            end_postroll=postroll if CFG.get("word_timestamp_scoring_enabled", False) else 0.0,
++            silence_tolerance=tolerance if CFG.get("cut_silence_snap_enabled", False) else 0.0)
++        if (snapped.get("quality") in {"word_aligned", "caption_estimate"}
++                and float(snapped.get("end", 0)) > float(snapped.get("start", 0))
++                and float(snapped["end"]) - float(snapped["start"]) <= max_len
++                and not snapped.get("cut_inside_word", False)):
++            item["s"], item["e"] = float(snapped["start"]), float(snapped["end"])
++            item["cut_diagnostics"] = snapped
++            item["cut_quality"] = data.get("quality", snapped.get("quality"))
++            item["complete_thought_repair"] = repaired
++            return abs(item["s"] - initial_s) > 1e-4 or abs(item["e"] - initial_e) > 1e-4
++        item["cut_diagnostics"] = snapped
++        return False
++
++    # First pass: repair each selected moment using code-owned word/silence boundaries.
++    if CFG.get("word_timestamp_scoring_enabled", False) or CFG.get("cut_silence_snap_enabled", False):
++        for item in planned:
++            if item.get("k") != "clip" or not item.get("vid"):
++                continue
++            try:
++                data = _natural_source_data(item["vid"], start_seconds=item.get("s"), end_seconds=item.get("e"))
++                resnap(item, data)
++            except Exception as exc:
++                log(f"EDL boundary refinement skipped for {item.get('vid')}:", str(exc)[:150])
++
++    if not CFG.get("join_scoring_enabled", False):
++        return planned
++
++    threshold = float(CFG.get("join_score_threshold", 70))
++    i = 0
++    while i < len(planned) - 1:
++        a, b = planned[i], planned[i + 1]
++        if a.get("k") != "clip" or b.get("k") != "clip" or not a.get("vid") or not b.get("vid"):
++            i += 1
++            continue
++        try:
++            da, db = (_natural_source_data(a["vid"], start_seconds=a.get("s"), end_seconds=a.get("e")),
++                          _natural_source_data(b["vid"], start_seconds=b.get("s"), end_seconds=b.get("e")))
++            score = cut_scorer.score_join(a, b, words_a=da.get("words", []), words_b=db.get("words", []),
++                silences_a=da.get("silences", []), silences_b=db.get("silences", []), threshold=threshold)
++            original_score = float(score.get("score", 0))
++            resnapped = False
++            timing_ready = bool(da.get("words")) and bool(db.get("words"))
++            if original_score < threshold and CFG.get("join_autoresnap_enabled", False) and timing_ready:
++                # Retry once at code-computed complete-word boundaries; Gemini never supplies times.
++                resnapped = resnap(a, da) or resnapped
++                resnapped = resnap(b, db) or resnapped
++                da, db = (_natural_source_data(a["vid"], start_seconds=a.get("s"), end_seconds=a.get("e")),
++                          _natural_source_data(b["vid"], start_seconds=b.get("s"), end_seconds=b.get("e")))
++                score = cut_scorer.score_join(a, b, words_a=da.get("words", []), words_b=db.get("words", []),
++                    silences_a=da.get("silences", []), silences_b=db.get("silences", []), threshold=threshold)
++                log(f"join {a.get('mid') or a.get('vid')} -> {b.get('mid') or b.get('vid')}: "
++                    f"score {original_score:.1f} -> {score['score']:.1f} after {'re-snap' if resnapped else 'boundary check'}")
++
++            decision = ("preflight_keep" if float(score.get("score", 0)) >= threshold else
++                        "preflight_needs_transcription" if not timing_ready else "preflight_flag")
++            if float(score.get("score", 0)) < threshold and timing_ready and CFG.get("join_drop_weak_clip_enabled", False):
++                clip_count = sum(1 for x in planned if x.get("k") == "clip")
++                minimum = 1 if kind == "short" else 3
++                if clip_count > minimum:
++                    def weakness(x):
++                        try: importance = int(x.get("importance", x.get("imp", 5)))
++                        except (TypeError, ValueError): importance = 5
++                        length = max(0.0, float(x.get("e", 0)) - float(x.get("s", 0)))
++                        diag = x.get("cut_diagnostics") or {}
++                        penalty = 25 if diag.get("sentence_complete") is False or diag.get("cut_inside_word") else 0
++                        return importance * 10 + min(length, 60) / 6 - penalty
++                    loser = i if weakness(a) < weakness(b) else i + 1
++                    removed = planned.pop(loser)
++                    decision = "dropped_weaker_clip_after_resnap"
++                    log(f"join remained below {threshold:.1f} (score={score['score']:.1f}); "
++                        f"dropped weaker clip {removed.get('mid') or removed.get('vid')} after one deterministic re-snap")
++                    if edit_telemetry is not None and CFG.get("join_logging_enabled", False):
++                        edit_telemetry.log_join(LOGS / "edit_joins.jsonl", video_id=name or "pre-render",
++                            clip_a=a.get("mid") or a.get("vid"), clip_b=b.get("mid") or b.get("vid"),
++                            factor_scores=score.get("factors", {}), code_score=score.get("score"),
++                            final_decision=decision, issues=score.get("issues", []),
++                            metadata={"output_kind": kind, "score_before_resnap": original_score,
++                                      "resnapped": resnapped})
++                    i = max(0, i - 1)
++                    continue
++            if edit_telemetry is not None and CFG.get("join_logging_enabled", False):
++                edit_telemetry.log_join(LOGS / "edit_joins.jsonl", video_id=name or "pre-render",
++                    clip_a=a.get("mid") or a.get("vid") or a.get("k"), clip_b=b.get("mid") or b.get("vid") or b.get("k"),
++                    factor_scores=score.get("factors", {}), code_score=score.get("score"),
++                    final_decision=decision, issues=score.get("issues", []),
++                    metadata={"output_kind": kind, "score_before_resnap": original_score, "resnapped": resnapped})
++        except Exception as exc:
++            log("code-based join scoring skipped for one boundary:", str(exc)[:140])
++        i += 1
++    return planned
++
++
++def prepare_long_form_templates(items, kind, name=""):
++    """Apply optional reference-style teaser, subscribe pill and end card.
++
++    This is opt-in and applies only to long-form outputs. Teaser timestamps are selected
++    from local word/caption timing with code, never supplied by the LLM. If there are not
++    enough sentence-safe snippets, the teaser is skipped instead of cutting arbitrary words.
++    """
++    planned = [dict(it) for it in items]
++    if kind != "long":
++        return planned
++
++    if CFG.get("long_teaser_template_enabled", False) and not any(it.get("hook_teaser") for it in planned):
++        target = max(15.0, min(25.0, float(CFG.get("long_teaser_seconds", 20.0))))
++        max_clips = max(1, min(5, int(CFG.get("long_teaser_max_clips", 3))))
++        min_sentence = max(1.5, float(CFG.get("long_teaser_min_sentence_seconds", 2.5)))
++        max_sentence = max(min_sentence, min(10.0, float(CFG.get("long_teaser_max_sentence_seconds", 8.0))))
++        candidates = []
++        seen = set()
++        # Prefer high-value moments, but favour distinct sources and roles instead of repeats.
++        source_clips = [it for it in planned if it.get("k") == "clip" and it.get("vid") and not it.get("hook_teaser")]
++        source_clips.sort(key=lambda it: (int(it.get("importance", 5) or 5), float(it.get("e", 0))-float(it.get("s", 0))), reverse=True)
++        for item in source_clips:
++            vid = str(item.get("vid"))
++            if vid in seen:
++                continue
++            try:
++                data = _natural_source_data(vid, start_seconds=item.get("s"), end_seconds=item.get("e"))
++                words = data.get("words", [])
++                spans = cut_scorer.complete_sentence_spans(words, float(item.get("s", 0)), float(item.get("e", 0)),
++                    min_seconds=min_sentence, max_seconds=max_sentence,
++                    preroll=float(CFG.get("cut_preroll_word_seconds", 0.12)),
++                    postroll=float(CFG.get("cut_postroll_word_seconds", 0.25))) if cut_scorer is not None and words else []
++                if not spans:
++                    continue
++                span = max(spans, key=lambda row: (min(10, len(str(row.get("text", "")).split())) +
++                                                   int(item.get("importance", 5) or 5),
++                                                   -abs(float(row["duration"])-6.0)))
++                if span.get("estimated"):
++                    # Caption fallback is explicitly lower confidence but still useful to generate a plan.
++                    item_quality = "caption_estimate"
++                else:
++                    item_quality = "word_aligned"
++                duration = float(span["end"]) - float(span["start"])
++                if duration < min_sentence or duration > max_sentence + 0.6:
++                    continue
++                candidate = dict(item)
++                candidate.update({"s": float(span["start"]), "e": float(span["end"]),
++                                  "hook_teaser": True, "teaser_source": True,
++                                  "transcript_excerpt": str(span["text"]), "cut_quality": item_quality,
++                                  "overlay_text": str(CFG.get("long_teaser_text", "Coming up....")) if not candidates else "",
++                                  "overlay_style": "coming_up" if not candidates else "standard",
++                                  "overlay_seconds": min(5.0, duration - 0.1), "overlay_start_seconds": 0.1,
++                                  "max_tail_seconds": 0.7, "subscribe_overlay": False})
++                candidates.append(candidate)
++                seen.add(vid)
++                total = sum(float(x["e"])-float(x["s"]) for x in candidates)
++                if len(candidates) >= max_clips or total >= target:
++                    break
++            except Exception as exc:
++                log(f"long teaser sentence selection skipped {vid}:", str(exc)[:150])
++        teaser_duration = sum(float(x["e"])-float(x["s"]) for x in candidates)
++        if teaser_duration >= float(CFG.get("long_teaser_min_seconds", 15.0)):
++            planned = candidates + planned
++            log(f"long-form teaser template added {len(candidates)} sentence-safe clips ({teaser_duration:.1f}s) before main story for {name}")
++        else:
++            log(f"long-form teaser template skipped for {name}: only {teaser_duration:.1f}s of complete distinct-source moments found")
++
++    if CFG.get("subscribe_overlay_enabled", False):
++        # Add a separate graphic to the last source clip without overwriting its reaction or caption layer.
++        for item in reversed(planned):
++            if item.get("k") == "clip" and item.get("vid") and not item.get("hook_teaser"):
++                item["subscribe_overlay"] = True
++                break
++
++    if CFG.get("end_card_enabled", False) and not any(it.get("template") == "end_card" for it in planned):
++        planned.append({"k": "card", "template": "end_card",
++                       "text": str(CFG.get("end_card_text", "THANKS FOR WATCHING")),
++                       "chapter": "End card", "source_role": "end_card"})
++    return planned
++
++
+ def render_plan_signature(items, kind):
+     """Signature includes intro asset and caption settings, preventing stale render reuse after style changes."""
+     fields = ("k", "vid", "s", "e", "text", "narration", "reaction", "effect", "overlay_text",
+-              "overlay_style", "overlay_seconds", "overlay_start_seconds", "chapter", "mid", "role")
++              "overlay_style", "overlay_seconds", "overlay_start_seconds", "chapter", "mid", "role", "subscribe_overlay", "template", "hook_teaser")
+     normalized = []
+     for item in items:
+         row = {key: item.get(key) for key in fields if key in item}
+@@ -2972,14 +3484,131 @@
+                     "caption_chunk_words_short", "caption_chunk_words_long", "caption_word_highlight",
+                     "caption_word_highlight_color", "caption_outline_px", "caption_shadow_px",
+                     "caption_bottom_margin_short", "caption_bottom_margin_long", "burn_captions")
++    v9_keys = ("natural_editing_enabled", "caption_id_selection_enabled", "word_timestamp_scoring_enabled",
++               "cut_silence_snap_enabled", "join_scoring_enabled", "join_autoresnap_enabled",
++               "join_drop_weak_clip_enabled", "smooth_rendering_enabled", "gemini_join_review_enabled",
++               "style_profile_enabled", "join_logging_enabled", "long_teaser_template_enabled",
++               "subscribe_overlay_enabled", "end_card_enabled", "cut_preroll_word_seconds",
++               "cut_postroll_word_seconds", "cut_silence_threshold_db", "cut_silence_min_seconds",
++               "cut_silence_snap_tolerance_seconds", "join_score_threshold", "join_audio_crossfade_seconds",
++               "clip_edge_fade_seconds", "smooth_master_loudness_lufs", "long_teaser_seconds",
++               "long_teaser_text", "long_teaser_min_seconds", "long_teaser_max_clips", "long_teaser_min_sentence_seconds",
++               "long_teaser_max_sentence_seconds", "subscribe_overlay_text", "subscribe_overlay_seconds",
++               "end_card_seconds", "end_card_text")
+     signature = {"pipeline": PIPELINE_VERSION, "kind": kind, "items": normalized,
+-                 "captions": {key: CFG.get(key) for key in caption_keys}}
++                 "captions": {key: CFG.get(key) for key in caption_keys},
++                 "natural_editing": {key: CFG.get(key) for key in v9_keys}}
+     payload = json.dumps(signature, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+ 
+ 
++def _render_join_records(name, parts, part_items, part_durations, crossfade_seconds=0.0):
++    """Score actual encoded joins and map each join to the code-owned timeline."""
++    records = []
++    cumulative = 0.0
++    threshold = float(CFG.get("join_score_threshold", 70))
++    for i in range(1, len(parts)):
++        left, right = part_items[i - 1], part_items[i]
++        xfade = float(crossfade_seconds) if CFG.get("smooth_rendering_enabled", False) else 0.0
++        # Smooth renderer shortens every preceding picture part by the overlap amount.
++        t = max(0.0, cumulative + float(part_durations[i - 1]) - xfade)
++        score_result = {"score": 75.0, "factors": {}, "issues": [], "recommended_action": "code_score_unavailable"}
++        if cut_scorer is not None and CFG.get("natural_editing_enabled", False) and CFG.get("join_scoring_enabled", False):
++            try:
++                da = _natural_source_data(left["vid"], start_seconds=left.get("s"), end_seconds=left.get("e")) if left.get("k") == "clip" and left.get("vid") else {"words": [], "silences": []}
++                db = _natural_source_data(right["vid"], start_seconds=right.get("s"), end_seconds=right.get("e")) if right.get("k") == "clip" and right.get("vid") else {"words": [], "silences": []}
++                score_result = cut_scorer.score_join(left, right, words_a=da.get("words", []), words_b=db.get("words", []),
++                    silences_a=da.get("silences", []), silences_b=db.get("silences", []), media_a=parts[i-1], media_b=parts[i],
++                    ffmpeg=exe("ffmpeg"), threshold=threshold)
++            except Exception as exc:
++                log("rendered join scorer unavailable for one join:", str(exc)[:150])
++        records.append({"join_id": f"{name}__j{i:03d}", "time": t, "left_index": i-1, "right_index": i,
++                        "clip_a_id": left.get("mid") or left.get("vid") or left.get("k"),
++                        "clip_b_id": right.get("mid") or right.get("vid") or right.get("k"),
++                        "code_score": score_result.get("score", 75.0), "factor_scores": score_result.get("factors", {}),
++                        "issues": score_result.get("issues", []), "details": score_result.get("details", {}),
++                        "left_kind": left.get("k"), "right_kind": right.get("k")})
++        cumulative += float(part_durations[i - 1]) - (float(crossfade_seconds) if CFG.get("smooth_rendering_enabled", False) else 0.0)
++    return records
++
++
++def _weaker_join_side(record, part_items):
++    """Choose a clip for removal deterministically; never allow Gemini to choose a timestamp."""
++    li, ri = int(record["left_index"]), int(record["right_index"])
++    if li >= len(part_items) or ri >= len(part_items):
++        return None
++    a, b = part_items[li], part_items[ri]
++    if a.get("k") != "clip" or b.get("k") != "clip":
++        return None
++    def weakness(x):
++        try: importance = int(x.get("importance", 5))
++        except (TypeError, ValueError): importance = 5
++        text = str(x.get("transcript_excerpt") or x.get("editorial_summary") or "")
++        quality_penalty = 20 if any(t in text.lower().split()[-3:] for t in ("and", "but", "because", "to", "with")) else 0
++        duration = max(0.0, float(x.get("e", 0)) - float(x.get("s", 0)))
++        return importance * 12 + min(75.0, duration) / 8 - quality_penalty
++    return li if weakness(a) < weakness(b) else ri
++
++
++def _run_gemini_join_retry_loop(temp_final, parts, part_items, part_durations, name, kind, initial_info):
++    """At most configured retries; Gemini judges samples, deterministic code chooses repairs."""
++    if not CFG.get("gemini_join_review_enabled", False) or join_judge is None or not CFG.get("smooth_rendering_enabled", False):
++        records = _render_join_records(name, parts, part_items, part_durations,
++                                       float(CFG.get("join_audio_crossfade_seconds", 0.05))) if len(parts) > 1 else []
++        return parts, part_items, part_durations, initial_info, records, [], 0
++    crossfade = float(initial_info.get("crossfade_seconds", CFG.get("join_audio_crossfade_seconds", 0.05)))
++    max_retries = max(0, min(2, int(CFG.get("join_max_retries", 2))))
++    retry_count = 0; all_gemini = []; final_records = []
++    while True:
++        records = _render_join_records(name, parts, part_items, part_durations, crossfade) if len(parts) > 1 else []
++        if not records:
++            final_records = records; break
++        reviewed = join_judge.review_rendered_joins(
++            temp_final, records, api_key=str(CFG.get("gemini_api_key", "")),
++            model=str(CFG.get("join_gemini_model") or CFG.get("model", "gemini-3.5-flash-lite")),
++            sample_dir=RUN / f"join_samples_{name}", ffmpeg=exe("ffmpeg"),
++            max_reviews=int(CFG.get("join_gemini_max_per_video", 12)))
++        all_gemini.extend(reviewed)
++        bad = [r for r in reviewed if r.get("review_status") == "reviewed" and
++               (float(r.get("overall", 100)) < float(CFG.get("join_gemini_min_overall", 70)) or
++                r.get("issue") in {"chopped_word", "incomplete_thought", "possible_audio_click", "visual_glitch"})]
++        final_records = records
++        if not bad or retry_count >= max_retries:
++            break
++        worst = min(bad, key=lambda r: float(r.get("overall", 0)))
++        matching = next((j for j in records if j.get("join_id") == worst.get("join_id")), None)
++        if not matching:
++            break
++        removed_index = None
++        if worst.get("issue") in {"chopped_word", "incomplete_thought"} and CFG.get("join_drop_weak_clip_enabled", False):
++            removed_index = _weaker_join_side(matching, part_items)
++            min_parts = 1 if kind == "short" else 3
++            if removed_index is not None and len(parts) > min_parts:
++                log(f"Gemini join judge flagged {worst.get('issue')}; deterministically dropping weaker part index {removed_index}")
++                parts.pop(removed_index); part_items.pop(removed_index); part_durations.pop(removed_index)
++        if removed_index is None:
++            # Increase the deterministic audio overlap (never alter cut timestamps based on the model).
++            next_crossfade = min(0.08, max(crossfade + 0.025, crossfade))
++            if next_crossfade <= crossfade + 0.001:
++                break
++            crossfade = next_crossfade
++            log(f"Gemini join judge found a weak join (score {worst.get('overall')}); retry {retry_count+1} with {crossfade:.3f}s audio overlap")
++        retry_count += 1
++        temp_final.unlink(missing_ok=True)
++        initial_info = smooth_renderer.concat_with_audio_crossfades(
++            parts, temp_final, ffmpeg=exe("ffmpeg"), ffprobe=exe("ffprobe"),
++            crf=int(CFG.get("encoder_crf", 18)), preset=str(CFG.get("encoder_preset", "fast")),
++            threads=int(CFG.get("ffmpeg_threads_per_render", 2)), crossfade_seconds=crossfade,
++            edge_fade_seconds=float(CFG.get("clip_edge_fade_seconds", 0.05)))
++    return parts, part_items, part_durations, initial_info, final_records, all_gemini, retry_count
++
+ def render(items, kind, name):
+-    """Render from the EDL, validate cache reuse, and fall back to re-encoding if concat-copy fails."""
++    """Render from the EDL; v9 timing/scoring/joins are opt-in and all cut times remain code-owned."""
++    items = prepare_long_form_templates(items, kind, name)
++    if CFG.get("natural_editing_enabled", False):
++        items = prepare_natural_edit_items(items, kind, name)
++    else:
++        items = [dict(it) for it in items]  # immutable input copy; legacy output logic remains unchanged
+     final = OUT / f"{name}.mp4"
+     side = RUN / f"{name}_render.json"
+     if final.exists() and side.exists():
+@@ -3013,6 +3642,7 @@
+         side.unlink(missing_ok=True)
+ 
+     parts, marks, planned_t = [], [], 0.0
++    part_items, part_durations = [], []
+     pdir = RUN / f"parts_{name}"
+     pdir.mkdir(parents=True, exist_ok=True)
+     for i, it in enumerate(items):
+@@ -3022,7 +3652,17 @@
+         if it["k"] == "intro":
+             d = render_brand_intro(it, kind, out) if kind == "long" else 0.0
+         elif it["k"] == "card":
+-            d = card(it["text"], kind, out, bg=card_bg_ref(items, i))
++            if it.get("template") == "end_card" and style_profile is not None and CFG.get("end_card_enabled", False):
++                try:
++                    card_info = style_profile.make_end_card(out, text=it.get("text", "Subscribe for more"),
++                        width=LAYOUT[kind][0], height=LAYOUT[kind][1], seconds=float(CFG.get("end_card_seconds", 4.0)),
++                        ffmpeg=exe("ffmpeg"), crf=int(CFG.get("encoder_crf", 18)))
++                    d = float(card_info.get("duration_seconds", 0))
++                except Exception as exc:
++                    log("fixed end-card template failed; falling back to legacy card:", str(exc)[:160])
++                    d = card(it["text"], kind, out, bg=card_bg_ref(items, i))
++            else:
++                d = card(it["text"], kind, out, bg=card_bg_ref(items, i))
+         elif it["k"] == "voiceover":
+             d = render_voiceover(it, kind, out, f"{name}_{i}")
+         else:
+@@ -3032,10 +3672,17 @@
+                     overlay_seconds=it.get("overlay_seconds", 2.2),
+                     overlay_start_seconds=it.get("overlay_start_seconds"),
+                     max_tail_seconds=it.get("max_tail_seconds"),
+-                    importance=it.get("importance", 5), visual_purpose=it.get("role", ""))
++                    importance=it.get("importance", 5), visual_purpose=it.get("role", ""),
++                    subscribe_overlay=bool(it.get("subscribe_overlay", False) and CFG.get("subscribe_overlay_enabled", False)))
+         if d and out.exists() and out.stat().st_size > 10_000:
+             parts.append(out)
+-            planned_t += d
++            part_items.append(dict(it))
++            try:
++                actual_part_duration = smooth_renderer.media_duration(out, exe("ffprobe")) if smooth_renderer is not None else float(d)
++            except Exception:
++                actual_part_duration = float(d)
++            part_durations.append(actual_part_duration)
++            planned_t += actual_part_duration
+         else:
+             log(f"{kind} EDL item {i + 1} ({it.get('k')}) did not render; it will not be concatenated")
+     min_parts = 1 if kind == "short" else 3
+@@ -3049,11 +3696,38 @@
+     lst.write_text("".join(f"file '{ffconcat_quote(p)}'\n" for p in parts), "utf-8")
+     temp_final = final.with_name(final.stem + ".rendering.mp4")
+     temp_final.unlink(missing_ok=True)
+-    copy = run([exe("ffmpeg"), "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", lst,
+-                "-c", "copy", "-movflags", "+faststart", temp_final], check=False, full=True)
++    smooth_enabled = bool(CFG.get("natural_editing_enabled", False) and CFG.get("smooth_rendering_enabled", False) and smooth_renderer is not None)
++    smooth_info = None
+     good = False
+     actual_t = 0.0
+-    if copy.returncode == 0 and temp_final.exists():
++    copy = None
++    if smooth_enabled:
++        try:
++            smooth_info = smooth_renderer.concat_with_audio_crossfades(
++                parts, temp_final, ffmpeg=exe("ffmpeg"), ffprobe=exe("ffprobe"),
++                crf=int(CFG.get("encoder_crf", 18)), preset=str(CFG.get("encoder_preset", "fast")),
++                threads=int(CFG.get("ffmpeg_threads_per_render", 2)),
++                crossfade_seconds=float(CFG.get("join_audio_crossfade_seconds", 0.05)),
++                edge_fade_seconds=float(CFG.get("clip_edge_fade_seconds", 0.05)))
++            data = probe_media(temp_final)
++            streams = data.get("streams", [])
++            actual_t = float((data.get("format") or {}).get("duration") or 0)
++            good = (any(x.get("codec_type") == "video" for x in streams) and
++                    any(x.get("codec_type") == "audio" for x in streams) and actual_t > 0)
++            if good:
++                decoded = run([exe("ffmpeg"), "-hide_banner", "-xerror", "-v", "error", "-i", temp_final, "-f", "null", "-"],
++                              check=False, full=True)
++                good = decoded.returncode == 0
++            if not good:
++                log("smooth concat output failed stream/decode validation")
++        except Exception as exc:
++            log("smooth rendering failed; retrying the legacy normalized concat path:", str(exc)[:260])
++            smooth_enabled = False
++            temp_final.unlink(missing_ok=True)
++    if not smooth_enabled:
++        copy = run([exe("ffmpeg"), "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", lst,
++                    "-c", "copy", "-movflags", "+faststart", temp_final], check=False, full=True)
++    if not smooth_enabled and copy is not None and copy.returncode == 0 and temp_final.exists():
+         try:
+             data = probe_media(temp_final)
+             streams = data.get("streams", [])
+@@ -3069,7 +3743,7 @@
+                     log("stream-copy result failed full decode verification; will re-encode")
+         except Exception as exc:
+             log("stream-copy concat verification failed:", str(exc)[:180])
+-    if not good:
++    if not good and not smooth_enabled:
+         log(f"{kind} stream-copy concat failed validation; retrying with a normalized re-encode")
+         temp_final.unlink(missing_ok=True)
+         fallback = run([exe("ffmpeg"), "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", lst,
+@@ -3092,15 +3766,87 @@
+         if decoded.returncode != 0 or re.search(r"(error while decoding|corrupt input packet|moov atom not found)", decoded.stderr or "", re.I):
+             temp_final.unlink(missing_ok=True)
+             raise RuntimeError("normalized concat output failed full decode verification: " + (decoded.stderr or "unknown decode error")[-600:])
++    join_records, gemini_results, retry_count = [], [], 0
++    if smooth_enabled and smooth_info:
++        # Rendered visual/audio review: Gemini only scores the clip sample; all fixes remain deterministic.
++        try:
++            parts, part_items, part_durations, smooth_info, join_records, gemini_results, retry_count = _run_gemini_join_retry_loop(
++                temp_final, parts, part_items, part_durations, name, kind, smooth_info)
++            data = probe_media(temp_final); streams = data.get("streams", [])
++            actual_t = float((data.get("format") or {}).get("duration") or 0)
++            if not any(x.get("codec_type") == "video" for x in streams) or not any(x.get("codec_type") == "audio" for x in streams):
++                raise RuntimeError("join-reviewed render lost an essential media stream")
++        except Exception as exc:
++            log("Gemini join-review loop unavailable; retaining code-reviewed render:", str(exc)[:260])
++            join_records = _render_join_records(name, parts, part_items, part_durations,
++                float((smooth_info or {}).get("crossfade_seconds", CFG.get("join_audio_crossfade_seconds", 0.05))) if smooth_info else 0.0)
++    elif len(parts) > 1 and CFG.get("natural_editing_enabled", False) and CFG.get("join_scoring_enabled", False):
++        join_records = _render_join_records(name, parts, part_items, part_durations, 0.0)
++
++    if edit_telemetry is not None and CFG.get("join_logging_enabled", False):
++        gemini_by_id = {r.get("join_id"): r for r in gemini_results}
++        dropped_ids = {str(x.get("mid") or x.get("vid") or x.get("k")) for x in items}
++        for rec in join_records:
++            gr = gemini_by_id.get(rec.get("join_id"), {})
++            edit_telemetry.log_join(LOGS / "edit_joins.jsonl", video_id=name,
++                clip_a=rec.get("clip_a_id"), clip_b=rec.get("clip_b_id"), factor_scores=rec.get("factor_scores", {}),
++                code_score=rec.get("code_score"), gemini_score=gr.get("overall"),
++                final_decision="kept_after_join_review" if gr.get("review_status") == "reviewed" else "kept_code_review",
++                retry_count=retry_count, issues=list(rec.get("issues", [])) + ([gr.get("issue")] if gr.get("issue") and gr.get("issue") != "none" else []),
++                human_feedback=None, metadata={"output_kind": kind, "gemini": gr})
++
+     master_info = master_audio_track(temp_final)
+     # Re-probe after mastering: this is the media that will actually be published privately.
+     mastered_probe = probe_media(temp_final)
+     actual_t = float((mastered_probe.get("format") or {}).get("duration") or 0)
+     os.replace(temp_final, final)
++    if smooth_enabled and part_durations:
++        xf = float((smooth_info or {}).get("crossfade_seconds", CFG.get("join_audio_crossfade_seconds", 0.05)))
++        planned_t = max(0.0, sum(part_durations) - xf * max(0, len(part_durations) - 1))
++        # Recompute chapter marks because an automatic retry may drop a weaker part.
++        marks = []
++        t_cursor = 0.0
++        for j, item in enumerate(part_items):
++            if item.get("chapter"):
++                marks.append((round(t_cursor, 3), item["chapter"]))
++            if j < len(part_durations) - 1:
++                t_cursor += max(0.0, part_durations[j] - xf)
++            else:
++                t_cursor += part_durations[j]
+     log(f"rendered {final.name} (planned {planned_t:.1f}s, actual {actual_t:.1f}s, {len(parts)} parts)")
++    profile_stats = None
++    if style_profile is not None and CFG.get("natural_editing_enabled", False) and CFG.get("style_profile_enabled", False):
++        try:
++            style_shots = list(part_durations)
++            if smooth_enabled and style_shots:
++                xf = float((smooth_info or {}).get("crossfade_seconds", CFG.get("join_audio_crossfade_seconds", 0.05)))
++                style_shots = [max(0.0, d - xf) if i < len(style_shots)-1 else d for i, d in enumerate(style_shots)]
++            hook_secs = 0.0
++            for it, d in zip(part_items, style_shots):
++                if it.get("hook_teaser"):
++                    hook_secs += float(d)
++                elif hook_secs > 0:
++                    break
++            profile_stats = style_profile.profile_video(final, shot_durations=style_shots, hook_seconds=hook_secs,
++                profile=kind, ffmpeg=exe("ffmpeg"), target_avg_shot=float(CFG.get("style_target_avg_shot_seconds", 26.8)),
++                min_avg_shot=float(CFG.get("style_min_avg_shot_seconds", 15.0)),
++                target_hook_min=float(CFG.get("style_target_hook_min_seconds", 15.0)),
++                target_hook_max=float(CFG.get("style_target_hook_max_seconds", 25.0)),
++                target_lufs=float(CFG.get("smooth_master_loudness_lufs", -12.0) if smooth_enabled else CFG.get("master_loudness_lufs", -14.0)))
++            profile_path = OUT / f"{name}_style_profile.json"
++            atomic_write_text(profile_path, json.dumps(profile_stats, indent=2, ensure_ascii=False))
++            if profile_stats.get("warnings"):
++                log(f"style profile warnings for {final.name}:", "; ".join(profile_stats["warnings"]))
++            if edit_telemetry is not None and CFG.get("join_logging_enabled", False):
++                edit_telemetry.log_video(LOGS / "video_stats.jsonl", video_id=name, stats=profile_stats, output_path=final, human_feedback=None)
++        except Exception as exc:
++            log("style profile measurement unavailable:", str(exc)[:200])
+     atomic_write_text(side, json.dumps({"version": PIPELINE_VERSION, "plan_signature": render_plan_signature(items, kind),
+                                         "t": planned_t, "actual_t": actual_t, "marks": marks, "parts": len(parts),
+-                                        "audio_master": master_info, "sha256": sha256_file(final)}, indent=2, ensure_ascii=False))
++                                        "audio_master": master_info, "smooth_rendering": smooth_info,
++                                        "join_records": join_records, "gemini_join_reviews": gemini_results,
++                                        "join_retry_count": retry_count, "style_profile": profile_stats,
++                                        "sha256": sha256_file(final)}, indent=2, ensure_ascii=False))
+     return planned_t, marks
+ 
+ 
+@@ -4104,7 +4850,7 @@
+ if __name__ == "__main__":
+     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+     if cmd in {"-h", "--help", "help"}:
+-        print("""SA video bot v8.1 commands:
++        print("""Editorial Pro v9.2 commands:
+   python bot.py doctor             Check dependencies, API access and download/TTS readiness
+   python bot.py auth               Authorize YouTube once
+   python bot.py run                Run one production cycle; eligible output tiers render concurrently

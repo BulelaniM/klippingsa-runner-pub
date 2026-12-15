@@ -1,0 +1,12 @@
+{
+  "natural_editing_enabled": true,
+  "word_timestamp_scoring_enabled": true,
+  "cut_silence_snap_enabled": true,
+  "phase3_strict_word_boundaries_enabled": true,
+  "phase3_motion_continuity_enabled": true,
+  "phase3_motion_max_velocity_fraction_per_second": 0.18,
+  "phase3_motion_smoothing_strength": 0.35,
+  "phase3_motion_interpolation": "smoothstep",
+  "phase3_source_time_tolerance_seconds": 0.08,
+  "phase3_min_zoom_event_gap_seconds": 11.0
+}

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KlippingSA Plan V2 Claim Ledger",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "story_id", "sources", "claims"],
+  "properties": {
+    "schema_version": {"const": "2.0.0"},
+    "story_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "sources": {"type": "array", "maxItems": 50000, "items": {"type": "object", "additionalProperties": false,
+      "required": ["source_id", "source_type", "title"],
+      "properties": {
+        "source_id": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[A-Za-z0-9_.:-]+$"},
+        "source_type": {"type": "string", "enum": ["official_record", "court_record", "government", "news", "interview", "primary_document", "social_post", "academic", "company_statement", "other"]},
+        "title": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "publisher": {"type": ["string", "null"], "maxLength": 500},
+        "url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096},
+        "local_asset_id": {"type": ["string", "null"], "maxLength": 160},
+        "publication_date": {"type": ["string", "null"], "format": "date"},
+        "accessed_at": {"type": ["string", "null"], "format": "date-time"},
+        "reliability_note": {"type": "string", "maxLength": 4000},
+        "sha256": {"type": ["string", "null"], "pattern": "^[a-fA-F0-9]{64}$"},
+        "notes": {"type": "string", "maxLength": 4000}
+      }
+    }},
+    "claims": {"type": "array", "maxItems": 50000, "items": {"type": "object", "additionalProperties": false,
+      "required": ["claim_id", "claim_text", "claim_type", "confidence_basis", "supporting_source_ids", "contrary_source_ids", "response_or_denial_source_ids", "fact_check_status"],
+      "properties": {
+        "claim_id": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[A-Za-z0-9_.:-]+$"},
+        "claim_text": {"type": "string", "minLength": 1, "maxLength": 12000},
+        "claim_type": {"type": "string", "enum": ["verified_fact", "attributed_claim", "allegation", "interpretation", "disputed", "unknown"]},
+        "confidence_basis": {"type": "string", "minLength": 1, "maxLength": 4000},
+        "supporting_source_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+        "contrary_source_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+        "response_or_denial_source_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+        "publication_date": {"type": ["string", "null"], "format": "date"},
+        "fact_check_status": {"type": "string", "enum": ["approved", "needs_review", "rejected", "unverified"]},
+        "approved_narration_phrase": {"type": ["string", "null"], "maxLength": 4000},
+        "legal_or_sensitivity_flag": {"type": "array", "items": {"type": "string", "enum": ["none", "legal_review", "allegation", "personal_data", "minor", "health", "financial", "safety", "other"]}},
+        "notes": {"type": "string", "maxLength": 4000}
+      }
+    }},
+    "metadata": {"type": "object"}
+  }
+}

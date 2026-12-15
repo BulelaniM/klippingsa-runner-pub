@@ -1,0 +1,29 @@
+{
+  "ENABLE_CAPABILITY_ROUTER": true,
+  "groq_enabled": true,
+  "groq_daily_request_cap": 1,
+  "groq_max_completion_tokens": 512,
+  "capability_request_budget": 1,
+  "provider_root": "C:\\Users\\Bulel\\sa_viral_bot_dev_planv2_gate_20261014_172223",
+  "capability_catalog": [
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "project_id": "groq_key_4d60a906e8db4d16",
+      "configured": true,
+      "verified_free": true,
+      "account_verified": true,
+      "capabilities": [
+        "text",
+        "json"
+      ],
+      "context_tokens": 131072,
+      "free_eligibility_evidence": {
+        "project_id": "groq_key_4d60a906e8db4d16",
+        "billing_enabled": false,
+        "expires_at": "2026-10-27T17:08:30.743805+00:00",
+        "verification_record": "Owner confirmed free plan/billing disabled in chat on 2026-10-26; models endpoint authenticated HTTP 200"
+      }
+    }
+  ]
+}

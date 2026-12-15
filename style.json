@@ -1,0 +1,10 @@
+{
+  "gold": "#FFC857",
+  "green": "#20C997",
+  "charcoal": "#101217",
+  "white": "#FFFFFF",
+  "muted": "#C9CED8",
+  "font": "Arial Black",
+  "font_fallback": "Impact",
+  "corner_radius": 24
+}

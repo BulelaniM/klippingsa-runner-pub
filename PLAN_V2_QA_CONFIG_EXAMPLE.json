@@ -1,0 +1,18 @@
+{
+  "plan_v2_audio_targets_enabled": true,
+  "short_master_loudness_lufs": -12.5,
+  "plan_v2_master_true_peak_db": -2.0,
+  "plan_v2_audio_true_peak_ceiling_db": -1.0,
+  "plan_v2_outro_required": true,
+  "qa_block_caption_text_collisions": true,
+  "qa_long_silence_critical_seconds": 3.0,
+  "master_audio_normalization": true,
+  "background_music_enabled": true,
+  "background_music_long_only": true,
+  "background_music_dir": "assets/music",
+  "background_music_volume_db": -22.0,
+  "background_music_duck_threshold": 0.025,
+  "background_music_duck_ratio": 8.0,
+  "background_music_fade_seconds": 6.0,
+  "end_card_seconds": 8.0
+}

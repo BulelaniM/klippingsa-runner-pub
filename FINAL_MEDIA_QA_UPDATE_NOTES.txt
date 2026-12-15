@@ -1,0 +1,45 @@
+KlippingSA Editorial Pro — Final Media QA hardening (based on v9.2.5)
+===================================================================
+
+WHAT CHANGED
+------------
+- The existing `bot.py qa FILE [long|short]` audit now records frame aspect ratio and orientation.
+- Short outputs are checked against an expected portrait 9:16 ratio. Long outputs are checked against an expected landscape 16:9 ratio. These are review warnings, not critical failures, to preserve support for legacy and intentionally alternate formats.
+- When burned captions are configured and visual analysis has enough samples, a failure to confidently detect subtitle-like text adds a manual-review warning. It is a lower-frame heuristic and never a definite caption failure.
+- New `qa_batch.py` audits existing MP4 files without rendering, running research, contacting Gemini or uploading. It prints warnings/critical failures and writes `qa_batch_summary.json` plus per-video reports.
+- Existing `qa_report` checks remain active: stream integrity, full media decode, audio presence, near-silence, loudness/true peak, duration, short max duration, black frames, duplicate-shot and visual/framing hints where available.
+- `bot.py` and `bot_editorial_pro.py` remain byte-identical. Upload policy logic is unchanged.
+- This is QA-only; `PIPELINE_VERSION` intentionally remains 9.2.5 to avoid invalidating render caches for a validation-only change.
+
+FILES IN PATCH
+--------------
+bot.py, bot_editorial_pro.py, qa_batch.py, test_final_quality_gate.py, test notes, test results and a continuation checkpoint.
+The patch deliberately does NOT include `config.json`, `.env`, state, tokens, credentials, or `style_profile.py`; your working style_profile remains untouched.
+
+INSTALL
+-------
+1. Stop the bot.
+2. Back up `bot.py` and `bot_editorial_pro.py`.
+3. Extract the patch into C:\Users\Bulel\sa_viral_bot, allowing the two entrypoint files and new QA files to be added/replaced.
+4. Run the test commands below. No new package is required.
+
+TESTS
+-----
+  python -m py_compile bot.py bot_editorial_pro.py qa_batch.py test_final_quality_gate.py
+  python -m unittest -v test_final_quality_gate
+  python -m unittest -v test_short_smart_reframe test_animated_end_card test_model_fallback_503 test_cut_audio_regression test_rerender_output
+  python -m unittest -v test_bot_editorial_pro.EditorialProTests.test_upload_policy_is_private_only test_bot_editorial_pro.EditorialProTests.test_public_config_is_overridden_to_private test_bot_editorial_pro.EditorialProTests.test_warnings_do_not_block_private_upload test_bot_editorial_pro.EditorialProTests.test_critical_media_failure_blocks_upload test_bot_editorial_pro.EditorialProTests.test_missing_or_invalid_qa_blocks_upload test_bot_editorial_pro.EditorialProTests.test_fast_qa_without_prior_decode_proof_blocks_upload test_bot_editorial_pro.EditorialProTests.test_fast_qa_with_render_decode_proof_allows_warning_only_upload test_bot_editorial_pro.EditorialProTests.test_visibility_is_confirmed_if_private test_bot_editorial_pro.EditorialProTests.test_real_media_integrity_check
+
+BATCH AUDIT USAGE
+-----------------
+Audit the five newest MP4s in `out`:
+  python qa_batch.py out --latest 5
+Audit one Long output:
+  python qa_batch.py out\20261012_1800_story.mp4 --kind long
+Audit all MP4s in a directory (may take a long time):
+  python qa_batch.py out --latest 0
+The utility creates per-video `*_qa.json` reports and a `qa_batch_summary.json`. Full decode/analysis is enabled by default. Results with warnings may still pass; inspect the report/contact sheet. Any critical failure makes the batch command exit 1. No upload is attempted.
+
+LIMITATIONS
+-----------
+Caption visibility detection is heuristic and may false-negative. Shot duplication, black-frame, face-position and visual hints require human review. The report cannot judge whether the narrative is interesting or whether every transition is editorially appropriate. Private-only publish enforcement remains in the existing bot and was regression-tested; `qa_batch.py` itself does not publish.

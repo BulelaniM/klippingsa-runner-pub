@@ -1,0 +1,104 @@
+{
+  "channel": "cold_joburg",
+  "status": "HOLD_SECOND_TRUE_CRIME_REFERENCE_NOT_PROVIDED",
+  "source": "OBSERVED_LOCAL_MP4_MEASUREMENTS_NOT_STYLE_GUESSES",
+  "references": [
+    {
+      "path": "C:\\Users\\Bulel\\sa_viral_bot_dev_planv2_gate_20261014_172223\\inputs\\control_videos\\cold_joburg\\zPDA0reaxq4.mp4",
+      "sha256": "eb09e909e5fdb4e3c7892a4ddce8a320def21dbd5141309422c80aa97edc5896",
+      "bytes": 77510794,
+      "duration_seconds": 1107.814,
+      "streams": [
+        {
+          "codec_name": "av1",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 720,
+          "r_frame_rate": "60/1"
+        },
+        {
+          "codec_name": "opus",
+          "codec_type": "audio",
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "scene": {
+        "analysis_seconds": 240,
+        "scene_boundaries": [
+          8.0,
+          8.67,
+          11.5,
+          14.33,
+          15.5,
+          17.17,
+          21.0,
+          43.5,
+          63.17,
+          64.67,
+          72.17,
+          86.33,
+          100.67,
+          108.67,
+          120.67,
+          120.83,
+          140.17,
+          152.17,
+          166.0,
+          169.83,
+          173.33,
+          173.67,
+          175.0,
+          176.33,
+          182.0,
+          192.0,
+          200.83,
+          205.0,
+          211.5,
+          219.5,
+          224.67,
+          230.17
+        ],
+        "median_shot_seconds": 5.67,
+        "cuts_per_minute": 8.0,
+        "scdet_exit": 0
+      },
+      "loudness": {
+        "analysis_seconds": 240,
+        "integrated_lufs": -15.8,
+        "true_peak_dbtp": -1.2,
+        "ebur128_exit": 0
+      },
+      "signalstats": {
+        "mean_y_luma": 106.539,
+        "samples": 48,
+        "signalstats_exit": 0
+      },
+      "visual": {
+        "luma_mean": 0.409,
+        "luma_std": 0.2591,
+        "edge_strength": 0.0922,
+        "bottom_edge_density": 0.1048
+      },
+      "frame_sample_seconds": [
+        110.78,
+        221.56,
+        332.34,
+        443.13,
+        553.91,
+        664.69,
+        775.47,
+        886.25,
+        997.03
+      ],
+      "transcription": "UNVERIFIED_NOT_RUN",
+      "copyright": "ANALYSIS_ONLY_NO_REPUBLISHING_RIGHTS_ASSUMED",
+      "source_id": "zPDA0reaxq4",
+      "original_url": "https://youtu.be/zPDA0reaxq4"
+    }
+  ],
+  "failures": [],
+  "coverage": 1,
+  "expected": 1,
+  "downloaded_from_url": true,
+  "release": "HOLD_INDEPENDENT_REVIEW_AND_OWNER_APPROVAL"
+}

@@ -1,0 +1,6 @@
+{
+  "plan_v2_render_gate_enabled": false,
+  "plan_v2_render_gate_mode": "draft",
+  "plan_v2_contract_bundle_dir": "work/plan_v2_contracts",
+  "upload": false
+}

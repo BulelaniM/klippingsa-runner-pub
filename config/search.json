@@ -1,0 +1,64 @@
+{
+  "use_multi_source": false,
+  "article_fetch_enabled": false,
+  "social_metadata_enabled": false,
+  "asset_download_enabled": false,
+  "wikimedia_enabled": false,
+  "max_image_entities": 12,
+  "workers": 4,
+  "source_timeout_s": 10,
+  "retries": 2,
+  "cache_ttl_s": 1800,
+  "circuit_errors": 3,
+  "circuit_ttl_s": 1800,
+  "max_items": 50,
+  "max_articles": 8,
+  "image_limit": 8,
+  "max_image_bytes": 10000000,
+  "rights_checks": true,
+  "sources": {
+    "google_news": true,
+    "google_top": true,
+    "gdelt": false,
+    "rss": false,
+    "trends": false,
+    "social": false,
+    "youtube": false,
+    "instagram": false,
+    "x": false
+  },
+  "feeds": [],
+  "feed_pages": [],
+  "query": "South Africa",
+  "credible_news_domains": [
+    "news24.com",
+    "iol.co.za",
+    "timeslive.co.za",
+    "dailymaverick.co.za",
+    "ewn.co.za",
+    "sabcnews.com"
+  ],
+  "authoritative_primary_domains": [
+    "gov.za"
+  ],
+  "paid_request_budget": 0,
+  "gemini_request_budget": 0,
+  "x_daily_reads": 0,
+  "youtube_search_daily_cap": 30,
+  "youtube_daily_units": 10000,
+  "delays": {
+    "google_news": 1,
+    "google_top": 1,
+    "gdelt": 5,
+    "rss": 2,
+    "trends": 2,
+    "social": 2
+  },
+  "heat_weights": {
+    "diversity": 0.3,
+    "growth": 0.2,
+    "trends": 0.1,
+    "za": 0.2,
+    "recency": 0.2
+  }
+}

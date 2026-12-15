@@ -1,0 +1,19 @@
+{
+  "owner_authorized": true,
+  "pod_id": "t4911tylb9g5cn",
+  "max_session_usd": 1,
+  "cumulative_cap_usd": 27,
+  "protected_floor_usd": 3,
+  "new_resources_authorized": "single_RTX_4090_replacement_only",
+  "authorization": "Owner requests script-managed replacement when a Pod is unavailable, maximum one RTX 4090; no involvement in routine operation; existing $1 session/$27 total/$3 reserve remain",
+  "automatic_replacement_authorized": true,
+  "gpu_id": "NVIDIA GeForce RTX 4090",
+  "max_gpu_count": 1,
+  "max_compute_hourly_usd": 0.89,
+  "narration_failover": {
+    "restart_attempts": 2,
+    "restart_elapsed_seconds": 900,
+    "retry_seconds": 900,
+    "max_replacements": 2
+  }
+}

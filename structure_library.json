@@ -1,0 +1,327 @@
+{
+  "version": "2.0.0",
+  "description": "Canonical South African Viral Bot channel beat structures, retention laws, and card/caption rules.",
+  "global_retention_laws": [
+    "Hook must land in <= 3.0s with clear premise or damning receipt",
+    "Receipt cards must appear within <= 3.0s of the spoken factual claim",
+    "Card display frequency must not exceed 1 card per 20 seconds",
+    "Card hold duration must satisfy (word_count / 3.0) + 0.5 seconds",
+    "All speech captions must be word-highlighted and stay within safe zones",
+    "Captions and insets must NEVER occlude primary speaker face bounding boxes",
+    "Audio true peak must never exceed -1.0 dBTP; integrated loudness locked to -14.0 LUFS +/- 1.0 LU",
+    "Absolute video vs audio duration sync checksum |V_dur - A_dur| <= 0.05s",
+    "First 5 production videos per channel strictly route to /review gate"
+  ],
+  "channels": {
+    "paper_trail": {
+      "channel_name": "paper_trail",
+      "archetype": "investigative_documentary",
+      "reference_models": [
+        "Coffeezilla",
+        "Zimasa",
+        "Mooshtaffa"
+      ],
+      "motto": "Show me the paper",
+      "humor_ratio": 0.20,
+      "forensic_ratio": 0.80,
+      "editorial_tone": "80% forensic receipts + 20% sharp, dry Coffeezilla/Zimasa-style wit & satirical humor. You are NOT a stiff TV news anchor; make 20% of the script witty, darkly funny, and sharply satirical while keeping 100% of facts/numbers strictly grounded in the documents.",
+      "target_lufs": -14.0,
+      "lufs_tolerance_lu": 1.0,
+      "true_peak_max_dbtp": -1.0,
+      "sync_delta_max_s": 0.05,
+      "asl_range_s": [
+        4.0,
+        7.0
+      ],
+      "min_shot_s": 1.2,
+      "receipt_within_s": 3.0,
+      "max_cards_per_20s": 1.0,
+      "card_hold_min_formula": "(words / 3.0) + 0.5",
+      "review_gate_first_n": 5,
+      "publish_enabled": false,
+      "visual_devices": [
+        "animated_line_highlights",
+        "slow_eased_zooms",
+        "anti_jitter_float_math",
+        "split_screen_contract_verification"
+      ],
+      "acts": [
+        {
+          "act_id": 1,
+          "name": "cold_open_damning_proof",
+          "target_pct": 0.05,
+          "rule": "Open directly on single most damning document receipt; proof visible within 3s"
+        },
+        {
+          "act_id": 2,
+          "name": "stakes_and_promise",
+          "target_pct": 0.15,
+          "rule": "State financial magnitude, public interest, and investigation roadmap"
+        },
+        {
+          "act_id": 3,
+          "name": "chapters_claim_receipt_3s_meaning",
+          "target_pct": 0.6,
+          "rule": "Chaptered proofs: spoken claim -> receipt on screen <= 3s -> forensic explanation"
+        },
+        {
+          "act_id": 4,
+          "name": "the_turn",
+          "target_pct": 0.1,
+          "rule": "Direct confrontation: official denials vs documented bank/procurement reality"
+        },
+        {
+          "act_id": 5,
+          "name": "verdict_unknowns_right_of_reply_takeaway",
+          "target_pct": 0.1,
+          "rule": "Statutory verdict, open questions, documented right-of-reply, and viewer action"
+        }
+      ],
+      "beat_skeleton": [
+        "cold_open_damning_proof",
+        "stakes_and_promise",
+        "chapters_claim_receipt_3s_meaning",
+        "the_turn",
+        "verdict_unknowns_right_of_reply_takeaway"
+      ]
+    },
+    "klippingsa": {
+      "channel_name": "klippingsa",
+      "archetype": "entertainment_commentary",
+      "reference_models": [
+        "Clipped SA",
+        "Plug SA"
+      ],
+      "motto": "The uncut viral record",
+      "target_lufs": -14.0,
+      "lufs_tolerance_lu": 1.0,
+      "true_peak_max_dbtp": -1.0,
+      "sync_delta_max_s": 0.05,
+      "asl_range_s": [
+        2.5,
+        4.0
+      ],
+      "min_shot_s": 1.2,
+      "speaker_intact": true,
+      "never_cut_speaker_mid_sentence": true,
+      "jl_cut_overlap_range_s": [
+        0.3,
+        0.8
+      ],
+      "max_cards_per_20s": 2.0,
+      "review_gate_first_n": 5,
+      "publish_enabled": false,
+      "caption_style": "word_highlight_safe_zone",
+      "side_inset_safe_zone": {
+        "position": "top_left",
+        "max_width_pct": 0.38,
+        "max_height_pct": 0.38,
+        "no_face_overlap": true
+      },
+      "acts": [
+        {
+          "act_id": 1,
+          "name": "explosive_hook",
+          "target_pct": 0.05,
+          "rule": "High-tension audio/visual soundbite"
+        },
+        {
+          "act_id": 2,
+          "name": "context_2lines",
+          "target_pct": 0.05,
+          "rule": "Exactly 2 lines explaining the cultural setup"
+        },
+        {
+          "act_id": 3,
+          "name": "loop_of_claim",
+          "target_pct": 0.1,
+          "rule": "Replay disputed assertion with kinetic highlight"
+        },
+        {
+          "act_id": 4,
+          "name": "intact_source_clip",
+          "target_pct": 0.3,
+          "rule": "Never cut speaker mid-sentence; keep cadence intact"
+        },
+        {
+          "act_id": 5,
+          "name": "contradiction_receipt",
+          "target_pct": 0.15,
+          "rule": "Irrefutable proof of contradiction"
+        },
+        {
+          "act_id": 6,
+          "name": "verdict",
+          "target_pct": 0.1,
+          "rule": "Clear, decisive editorial ruling"
+        },
+        {
+          "act_id": 7,
+          "name": "escalating_beats",
+          "target_pct": 0.15,
+          "rule": "Escalating follow-up reactions and soundbites"
+        },
+        {
+          "act_id": 8,
+          "name": "final_turn",
+          "target_pct": 0.05,
+          "rule": "Decisive plot twist or unexpected admission"
+        },
+        {
+          "act_id": 9,
+          "name": "one_line_takeaway",
+          "target_pct": 0.05,
+          "rule": "Punchy memorable closing line"
+        }
+      ],
+      "beat_skeleton": [
+        "explosive_hook",
+        "context_2lines",
+        "loop_of_claim",
+        "intact_source_clip",
+        "contradiction_receipt",
+        "verdict",
+        "escalating_beats",
+        "final_turn",
+        "one_line_takeaway"
+      ]
+    },
+    "cold_joburg": {
+      "channel_name": "cold_joburg",
+      "archetype": "true_crime_documentary",
+      "reference_models": [
+        "Investigative True Crime",
+        "Plug SA visual reference"
+      ],
+      "motto": "Atmospheric truth and accountability",
+      "target_lufs": -14.0,
+      "lufs_tolerance_lu": 1.0,
+      "true_peak_max_dbtp": -1.0,
+      "sync_delta_max_s": 0.05,
+      "asl_range_s": [
+        5.0,
+        9.0
+      ],
+      "min_shot_s": 1.2,
+      "silence_beat_range_s": [
+        0.8,
+        1.5
+      ],
+      "silence_ratio_target": 0.12,
+      "sa_minor_naming_prohibited": true,
+      "legal_compliance": [
+        "Child Justice Act 75 of 2008",
+        "Criminal Procedure Act 51 of 1977 s154(3)"
+      ],
+      "review_gate_first_n": 5,
+      "publish_enabled": false,
+      "acts": [
+        {
+          "act_id": 1,
+          "name": "cold_open_single_human_moment",
+          "target_pct": 0.1,
+          "rule": "Visceral single human moment cold open (never an abstract rhetorical question or summary)"
+        },
+        {
+          "act_id": 2,
+          "name": "who_person_was",
+          "target_pct": 0.15,
+          "rule": "Humanizing background before the crime"
+        },
+        {
+          "act_id": 3,
+          "name": "timeline",
+          "target_pct": 0.25,
+          "rule": "Strict chronological breakdown using minimal understated timeline cards"
+        },
+        {
+          "act_id": 4,
+          "name": "investigation",
+          "target_pct": 0.3,
+          "rule": "Forensics, police dockets, intentional 0.8-1.5s silence beats preceding major reveals"
+        },
+        {
+          "act_id": 5,
+          "name": "unanswered_question",
+          "target_pct": 0.1,
+          "rule": "Central unresolved anomaly or administrative failure"
+        },
+        {
+          "act_id": 6,
+          "name": "close_open_loop_or_appeal",
+          "target_pct": 0.1,
+          "rule": "Close on haunting open loop or statutory police appeal for public information"
+        }
+      ],
+      "beat_skeleton": [
+        "cold_open_single_human_moment",
+        "who_person_was",
+        "timeline",
+        "investigation",
+        "unanswered_question",
+        "close_open_loop_or_appeal"
+      ]
+    },
+    "shorts": {
+      "channel_name": "shorts",
+      "archetype": "vertical_viral_shorts",
+      "reference_models": [
+        "YouTube Shorts",
+        "TikTok SA"
+      ],
+      "target_lufs": -14.0,
+      "lufs_tolerance_lu": 1.0,
+      "true_peak_max_dbtp": -1.0,
+      "asl_range_s": [
+        1.5,
+        2.5
+      ],
+      "min_shot_s": 0.8,
+      "seamless_audio_loop": true,
+      "center_safe_zone": {
+        "top_margin_pct": 0.15,
+        "bottom_margin_pct": 0.2,
+        "side_margin_pct": 0.08
+      },
+      "acts": [
+        {
+          "act_id": 1,
+          "name": "hook_3s",
+          "target_pct": 0.1,
+          "rule": "Immediate 3s thumb-stopping hook"
+        },
+        {
+          "act_id": 2,
+          "name": "rapid_context",
+          "target_pct": 0.25,
+          "rule": "Rapid escalation"
+        },
+        {
+          "act_id": 3,
+          "name": "loop_hook_setup",
+          "target_pct": 0.35,
+          "rule": "Tension build to climax"
+        },
+        {
+          "act_id": 4,
+          "name": "punchline_or_climax",
+          "target_pct": 0.2,
+          "rule": "Decisive punchline"
+        },
+        {
+          "act_id": 5,
+          "name": "seamless_loop_transition",
+          "target_pct": 0.1,
+          "rule": "Seamless audio/visual loop match"
+        }
+      ],
+      "beat_skeleton": [
+        "hook_3s",
+        "rapid_context",
+        "loop_hook_setup",
+        "punchline_or_climax",
+        "seamless_loop_transition"
+      ]
+    }
+  }
+}

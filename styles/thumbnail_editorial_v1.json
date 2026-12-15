@@ -1,0 +1,53 @@
+{
+  "profile_id": "thumbnail_editorial_v1",
+  "profile_version": "1.0.0",
+  "format": "thumbnail",
+  "canvas": {
+    "width": 1280,
+    "height": 720
+  },
+  "pacing_principles": [
+    "Create 2-3 meaningfully different compositions, not cosmetic duplicates."
+  ],
+  "shot_grammar": [
+    "Face plus headline",
+    "Evidence-led split composition",
+    "Document/receipt-led composition"
+  ],
+  "motion_policy": {
+    "not_applicable": true
+  },
+  "caption_policy": {
+    "headline_words_max": 4,
+    "mobile_legibility_required": true,
+    "minimum_contrast_ratio": 4.5
+  },
+  "framing_policy": {
+    "canvas": "16:9",
+    "full_canvas_no_black_bars": true,
+    "face_height_min_fraction": 0.3
+  },
+  "audio_policy": {
+    "not_applicable": true
+  },
+  "graphics_policy": {
+    "logo_corner": true,
+    "outlined_subject_optional": true,
+    "all labels must be factually consistent": true
+  },
+  "outro_policy": {
+    "not_applicable": true
+  },
+  "prohibited_behaviours": [
+    "Inventing events or quotations",
+    "Misrepresenting expression/context",
+    "Black bars",
+    "Hard-to-read mobile headline"
+  ],
+  "golden_case_ids": [],
+  "evidence_status": "draft",
+  "notes": "Draft layout and factual-accuracy profile for thumbnail tests.",
+  "source_reference_ids": [
+    "KlippingSA_Advanced_AI_Director_Plan_V2.md"
+  ]
+}

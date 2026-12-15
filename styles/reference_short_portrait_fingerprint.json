@@ -1,0 +1,90 @@
+{
+  "profile_id": "shorts_energy_v1",
+  "profile_version": "1.0.0",
+  "format": "shorts",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "evidence_status": "draft",
+  "source_reference_ids": [
+    "ref_portrait_ending"
+  ],
+  "source_reference_file": "The-ENDING-is-SnapYT.App.mp4",
+  "measurement": {
+    "method": "Re-measured with bundled style_fingerprint.py on 2026-10-14; FFprobe metadata, FFmpeg sequential scan at 8 Hz luminance and 2 Hz scene/face sample. Rates remain heuristic, not frame-perfect edit labels.",
+    "measured_media": {
+      "duration_s": 56.0,
+      "width": 360,
+      "height": 480,
+      "fps": 30.0,
+      "orientation": "portrait",
+      "video_codec": "h264",
+      "audio_present": true,
+      "audio_codec": "aac",
+      "audio_sample_rate_hz": 44100
+    },
+    "visual": {
+      "available": true,
+      "analysis_sample_count": 448,
+      "requested_scene_face_sample_fps": 2.0,
+      "brightness_flash_sample_fps": 8.0,
+      "scene_change_threshold": 0.12,
+      "visual_changes_per_min": 85.714,
+      "scene_change_count_sampled_approx": 80,
+      "average_shot_s_approx": 0.691,
+      "mean_frame_luma_0_255": 112.93,
+      "black_frame_pct_sampled": 1.339,
+      "bw_beats_per_min_approx": 0.0,
+      "bw_run_count_sampled_approx": 0,
+      "flashes_per_min_approx": 3.214,
+      "flash_detector_note": "Sampled luminance heuristic; brief flashes may be missed. Not a certified frame-level flash detector.",
+      "face_detector_available": true,
+      "face_samples": 112,
+      "face_samples_with_face_pct": 15.179,
+      "potential_face_caption_anchor_overlap_pct": 41.176,
+      "face_overlap_note": "Potential overlap with an estimated caption-anchor band; this does not locate the actual rendered caption box or identify a person."
+    },
+    "audio": {
+      "available": true,
+      "pcm_duration_s": 56.007,
+      "analysis_window_s": 0.1,
+      "silence_threshold_dbfs_rms_approx": -50.3,
+      "silent_pct": 0.0,
+      "transient_peaks_per_min_approx": 1.071,
+      "note": "Transient peaks are a heuristic and are not proof of authored sound effects.",
+      "integrated_lufs": -8.72,
+      "loudness_range_lu": 5.3,
+      "true_peak_dbtp": 1.22,
+      "threshold_lufs": -18.85
+    },
+    "measurement_limits": [
+      "Scene/visual-change counts are algorithm-sensitive and can count motion or lighting changes as edits.",
+      "Face detections locate faces and do not identify named people.",
+      "Reference audio loudness is recorded for research only and is not adopted as a target."
+    ]
+  },
+  "targets": {
+    "visual_changes_per_min": 28.929,
+    "average_shot_s_approx": 2.0,
+    "bw_beats_per_min_approx": 0.0
+  },
+  "tolerances": {
+    "visual_changes_per_min": 8.0,
+    "average_shot_s_approx": 0.8,
+    "bw_beats_per_min_approx": 1.0
+  },
+  "weights": {
+    "visual_changes_per_min": 0.55,
+    "average_shot_s_approx": 0.35,
+    "bw_beats_per_min_approx": 0.1
+  },
+  "style_notes": "Observed portrait edit: rapid montage rhythm, selective emphatic captions, and frequent contextual/reaction changes. Apply general pacing principles only, not its exact watermark or graphics.",
+  "confidence_and_limits": [
+    "Profile remains draft: one reference clip is not a broad style corpus.",
+    "Scene changes, flash counts, black frames and face/caption-anchor overlap are sampled heuristics.",
+    "Reference branding, watermarks, typography artwork and source assets are not to be copied.",
+    "Audio loudness and true peak are measured observations, not normalization targets."
+  ]
+}

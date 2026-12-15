@@ -1,0 +1,110 @@
+{
+  "profile_id": "conversation_multicam_v1",
+  "profile_version": "1.1.0",
+  "format": "conversation",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30
+  },
+  "pacing_principles": [
+    "Use master/wide shots as spatial anchors.",
+    "Cut to the active speaker, reaction, or meaningful insert when the conversation supports it.",
+    "Preserve qualifications and adjacent context that affect meaning."
+  ],
+  "shot_grammar": [
+    "Wide/multi-person master",
+    "Speaker close-up",
+    "Reaction close-up",
+    "Purposeful inset/cutaway"
+  ],
+  "motion_policy": {
+    "longform_per_clip_zoom": false,
+    "timer_driven_pattern_interrupts": false,
+    "semantic_punch_in_requires": [
+      "appropriate editorial cue",
+      "nearby named-person mention where applicable",
+      "face detected in output"
+    ]
+  },
+  "caption_policy": {
+    "case": "sentence case",
+    "max_lines": 2,
+    "placement": "bottom-centre by default",
+    "burned_in_subtitle_detection": "conservative; warn on uncertain collision"
+  },
+  "framing_policy": {
+    "canvas": "16:9",
+    "scale": "proportional_only",
+    "no_stretch": true,
+    "preserve_speaker_and_source_text": true
+  },
+  "audio_policy": {
+    "target_lufs": -14.0,
+    "lufs_tolerance": 1.0,
+    "true_peak_max_dbtp": -1.0,
+    "sfx_spacing_s": 6.0,
+    "keep_dialogue_intelligible": true
+  },
+  "graphics_policy": {
+    "transitions": "hard cuts by default; crossfade only for meaningful chapter change",
+    "overlays_max_per_segment": 6,
+    "avoid_double_subtitles": true
+  },
+  "outro_policy": {
+    "minimum_seconds": 8,
+    "animated_required": true,
+    "after_final_complete_thought": true,
+    "audio_carry_and_gradual_fade": true
+  },
+  "prohibited_behaviours": [
+    "Mid-word or mid-thought cuts",
+    "Arbitrary timer zooms",
+    "Overlay obscures face/evidence",
+    "Double subtitles",
+    "Audio dropping to silence under closing card"
+  ],
+  "golden_case_ids": [
+    "G01",
+    "G03",
+    "G09"
+  ],
+  "evidence_status": "draft",
+  "notes": "Draft profile for continuous conversational/multicam material. Do not use as the numeric comparison profile for the supplied KlippingSA multi-source story render; use longform_narrative_v1 for its editorial rules until a matching story-format reference is available.",
+  "source_reference_ids": [
+    "ref_conversation_naqueeda",
+    "20261012_1800_story.rendering"
+  ],
+  "targets": {
+    "visual_changes_per_min": 9.97,
+    "average_shot_s_approx": 5.965,
+    "flashes_per_min_approx": 0.18,
+    "bw_beats_per_min_approx": 0.449
+  },
+  "tolerances": {
+    "visual_changes_per_min": 4.0,
+    "average_shot_s_approx": 3.0,
+    "flashes_per_min_approx": 0.8,
+    "bw_beats_per_min_approx": 0.8
+  },
+  "weights": {
+    "visual_changes_per_min": 0.39,
+    "average_shot_s_approx": 0.33,
+    "flashes_per_min_approx": 0.11,
+    "bw_beats_per_min_approx": 0.17
+  },
+  "target_evidence": {
+    "evidence_status": "draft",
+    "reference_fingerprint": "styles/reference_conversation_landscape_fingerprint.json",
+    "note": "One reference video only. Frame-change rate can count camera movement, lighting changes and motion; approximate shot interval is not a human-verified hard-cut count. Use this profile only for format-matched conversation footage."
+  },
+  "applicability": {
+    "intended_for": "continuous podcast, interview or studio conversation where master/wide, speaker close-ups, reaction shots and occasional inserts are the main visual grammar",
+    "not_for": [
+      "narration-led multi-source story",
+      "documentary montage with unrelated source classes",
+      "asset-led social teaser"
+    ],
+    "measurement_warning": "reference targets describe one supplied conversation clip and the bundled frame-change heuristic; a high style-distance value does not establish editorial quality or actual hard-cut frequency"
+  }
+}

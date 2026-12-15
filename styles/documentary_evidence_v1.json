@@ -1,0 +1,67 @@
+{
+  "profile_id": "documentary_evidence_v1",
+  "profile_version": "1.0.0",
+  "format": "documentary",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30
+  },
+  "pacing_principles": [
+    "Build around a clear question, progression and resolution.",
+    "Choose visuals that explain narration; prefer authentic documents, sourced footage, maps, timelines and data.",
+    "Every material factual claim must map to claim/source records before production rollout."
+  ],
+  "shot_grammar": [
+    "Source footage",
+    "Authentic document/detail",
+    "Attributed photograph/video insert",
+    "Map/timeline/data visualization"
+  ],
+  "motion_policy": {
+    "deterministic_timing": true,
+    "motion_must_explain_or_guide": true
+  },
+  "caption_policy": {
+    "max_lines": 2,
+    "placement": "bottom-centre unless verified overlap requires a source-specific override"
+  },
+  "framing_policy": {
+    "scale": "proportional_only",
+    "documents_must_remain_legible": true
+  },
+  "audio_policy": {
+    "target_lufs": -14.0,
+    "lufs_tolerance": 1.0,
+    "true_peak_max_dbtp": -1.0
+  },
+  "graphics_policy": {
+    "claims_require_source_ids": true,
+    "rights_unresolved_blocks_production": true,
+    "attribution_is_not_permission": true
+  },
+  "outro_policy": {
+    "minimum_seconds": 8,
+    "animated_required": true,
+    "after_final_complete_thought": true,
+    "audio_carry_and_gradual_fade": true
+  },
+  "prohibited_behaviours": [
+    "Fabricated receipt or screenshot presented as authentic",
+    "Unsupported factual implication through editing",
+    "Unverified asset rights",
+    "Misleading crop of documents",
+    "Invented source attribution"
+  ],
+  "golden_case_ids": [
+    "G04",
+    "G07",
+    "G08",
+    "G10"
+  ],
+  "evidence_status": "draft",
+  "notes": "Draft profile only. Louaista reference remains outstanding; do not infer its exact timing or presentation.",
+  "source_reference_ids": [
+    "KlippingSA_Advanced_AI_Director_Plan_V2.md"
+  ]
+}

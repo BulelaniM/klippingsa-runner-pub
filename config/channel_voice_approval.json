@@ -1,0 +1,25 @@
+{
+  "status": "OWNER_APPROVED",
+  "approved_on": "2026-10-27",
+  "authorization": "Owner: The voices are good; go live with Private uploads",
+  "channels": {
+    "the_paper_trail": {
+      "primary": "chatterbox",
+      "audition_path": "reports\\autonomous_production_20261027\\chatterbox_gpu_auditions\\queue_the_paper_trail.wav",
+      "audition_sha256": "9f5e0bcad17f4244b03fcfaec26a0947637367394b79eb954a30ab22066cc1ca",
+      "voice_settings": {
+        "exaggeration": 0.5,
+        "cfg_weight": 0.5
+      }
+    },
+    "cold_joburg": {
+      "primary": "chatterbox",
+      "audition_path": "reports\\autonomous_production_20261027\\chatterbox_gpu_auditions\\queue_cold_joburg.wav",
+      "audition_sha256": "cc2631e85d6b950109f5aa45fd104555f5cec0c07e5bcd517dc1114d678ab99b",
+      "voice_settings": {
+        "exaggeration": 0.35,
+        "cfg_weight": 0.3
+      }
+    }
+  }
+}

@@ -1,0 +1,296 @@
+{
+  "paper_trail": [
+    {
+      "rule_id": "paper_trail_fix_7",
+      "stage": "Render",
+      "instruction": "Anchor soundbite cut abruptly mid-syllable",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T12:03:42.762744+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_6",
+      "stage": "Render",
+      "instruction": "Continued playback of unrelated murder investigation audio and CCTV footage cutting off mid-phrase at 08:30 ('in front of...')",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T11:02:24.408474+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_5",
+      "stage": "Render",
+      "instruction": "Unrelated audio track ('what the millennials say about him') plays over the PFMA public procurement dossier.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T10:22:16.971864+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_0",
+      "stage": "Render",
+      "instruction": "Decorative shopping cart illustration and text banner shown instead of primary document receipt backing the advance payment claim.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T00:20:59.636080+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_1",
+      "stage": "Render",
+      "instruction": "Decorative title graphic repeated as visual evidence.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T00:20:59.636080+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_2",
+      "stage": "Render",
+      "instruction": "Absence of milestone certificates mentioned in lower third is accompanied by generic graphics rather than proof.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T00:20:59.636080+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_3",
+      "stage": "Render",
+      "instruction": "Generic slide animation ('5 Principles of Public Procurement') violates evidence standard.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T00:20:59.636080+00:00"
+    },
+    {
+      "rule_id": "paper_trail_fix_4",
+      "stage": "Render",
+      "instruction": "Lacks an intentional 0.8-1.5s silent beat before transitioning into the interview reveal.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T00:20:59.636080+00:00"
+    }
+  ],
+  "channels": {
+    "paper_trail": [
+      {
+        "rule_id": "paper_trail_fix_7",
+        "stage": "Render",
+        "instruction": "Anchor soundbite cut abruptly mid-syllable",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T12:03:42.762744+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_6",
+        "stage": "Render",
+        "instruction": "Continued playback of unrelated murder investigation audio and CCTV footage cutting off mid-phrase at 08:30 ('in front of...')",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T11:02:24.408474+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_5",
+        "stage": "Render",
+        "instruction": "Unrelated audio track ('what the millennials say about him') plays over the PFMA public procurement dossier.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T10:22:16.971864+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_0",
+        "stage": "Render",
+        "instruction": "Decorative shopping cart illustration and text banner shown instead of primary document receipt backing the advance payment claim.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T00:20:59.636080+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_1",
+        "stage": "Render",
+        "instruction": "Decorative title graphic repeated as visual evidence.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T00:20:59.636080+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_2",
+        "stage": "Render",
+        "instruction": "Absence of milestone certificates mentioned in lower third is accompanied by generic graphics rather than proof.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T00:20:59.636080+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_3",
+        "stage": "Render",
+        "instruction": "Generic slide animation ('5 Principles of Public Procurement') violates evidence standard.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T00:20:59.636080+00:00"
+      },
+      {
+        "rule_id": "paper_trail_fix_4",
+        "stage": "Render",
+        "instruction": "Lacks an intentional 0.8-1.5s silent beat before transitioning into the interview reveal.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T00:20:59.636080+00:00"
+      }
+    ],
+    "klippingsa": [
+      {
+        "rule_id": "klippingsa_fix_3",
+        "stage": "Render",
+        "instruction": "Decorative channel card and animated transition break documentary pacing without presenting receipt evidence.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T09:11:53.763544+00:00"
+      },
+      {
+        "rule_id": "klippingsa_fix_4",
+        "stage": "Render",
+        "instruction": "Narration ends mid-sentence ('you have to ask yourself...') as audio cuts out.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T09:11:53.763544+00:00"
+      },
+      {
+        "rule_id": "klippingsa_fix_0",
+        "stage": "Render",
+        "instruction": "Decorative title card 'REAL PEOPLE / REAL STORIES' placed directly over subject's face.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T05:32:19.578199+00:00"
+      },
+      {
+        "rule_id": "klippingsa_fix_1",
+        "stage": "Render",
+        "instruction": "Graphic card overlay 'SPECIAL FOR YOU' obstructs the interviewee's face.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T05:32:19.578199+00:00"
+      },
+      {
+        "rule_id": "klippingsa_fix_2",
+        "stage": "Render",
+        "instruction": "Stacked kinetic typography 'SUCCESS UNSCRIPTED' obscures central subject.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T05:32:19.578199+00:00"
+      }
+    ],
+    "cold_joburg": [
+      {
+        "rule_id": "cold_joburg_fix_2",
+        "stage": "Render",
+        "instruction": "Off-topic commercial gambling banner ('10BET CO ZA BEST GAMES, PLAY NOW') occludes investigative broadcast footage.",
+        "severity": "HIGH",
+        "created_at": "2026-11-12T00:11:18.456507+00:00"
+      },
+      {
+        "rule_id": "cold_joburg_fix_3",
+        "stage": "Render",
+        "instruction": "Commercial promotional graphic ('10BET') reappears over crime reportage.",
+        "severity": "HIGH",
+        "created_at": "2026-11-12T00:11:18.456507+00:00"
+      },
+      {
+        "rule_id": "cold_joburg_fix_4",
+        "stage": "Render",
+        "instruction": "Third appearance of decorative 10Bet betting advertisement over evidence B-roll.",
+        "severity": "HIGH",
+        "created_at": "2026-11-12T00:11:18.456507+00:00"
+      },
+      {
+        "rule_id": "cold_joburg_fix_5",
+        "stage": "Render",
+        "instruction": "Narration abruptly truncates mid-sentence on 'This is the story about a notorious...' before abruptly cutting to a new thought.",
+        "severity": "HIGH",
+        "created_at": "2026-11-12T00:11:18.456507+00:00"
+      },
+      {
+        "rule_id": "cold_joburg_fix_6",
+        "stage": "Render",
+        "instruction": "Prolonged sequence of rapid, templated graphic cards with placeholder text rather than genuine primary investigative documents or source receipts.",
+        "severity": "HIGH",
+        "created_at": "2026-11-12T00:11:18.456507+00:00"
+      },
+      {
+        "rule_id": "cold_joburg_fix_0",
+        "stage": "Render",
+        "instruction": "Detected 8.77s of unrendered black frames.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T18:50:54.489399+00:00"
+      },
+      {
+        "rule_id": "cold_joburg_fix_1",
+        "stage": "Script",
+        "instruction": "Opening hook is formulaic or exceeds 30s threshold without establishing high-stakes premise.",
+        "severity": "HIGH",
+        "created_at": "2026-11-11T18:50:54.489399+00:00"
+      }
+    ]
+  },
+  "klippingsa": [
+    {
+      "rule_id": "klippingsa_fix_3",
+      "stage": "Render",
+      "instruction": "Decorative channel card and animated transition break documentary pacing without presenting receipt evidence.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T09:11:53.763544+00:00"
+    },
+    {
+      "rule_id": "klippingsa_fix_4",
+      "stage": "Render",
+      "instruction": "Narration ends mid-sentence ('you have to ask yourself...') as audio cuts out.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T09:11:53.763544+00:00"
+    },
+    {
+      "rule_id": "klippingsa_fix_0",
+      "stage": "Render",
+      "instruction": "Decorative title card 'REAL PEOPLE / REAL STORIES' placed directly over subject's face.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T05:32:19.578199+00:00"
+    },
+    {
+      "rule_id": "klippingsa_fix_1",
+      "stage": "Render",
+      "instruction": "Graphic card overlay 'SPECIAL FOR YOU' obstructs the interviewee's face.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T05:32:19.578199+00:00"
+    },
+    {
+      "rule_id": "klippingsa_fix_2",
+      "stage": "Render",
+      "instruction": "Stacked kinetic typography 'SUCCESS UNSCRIPTED' obscures central subject.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T05:32:19.578199+00:00"
+    }
+  ],
+  "cold_joburg": [
+    {
+      "rule_id": "cold_joburg_fix_2",
+      "stage": "Render",
+      "instruction": "Off-topic commercial gambling banner ('10BET CO ZA BEST GAMES, PLAY NOW') occludes investigative broadcast footage.",
+      "severity": "HIGH",
+      "created_at": "2026-11-12T00:11:18.456507+00:00"
+    },
+    {
+      "rule_id": "cold_joburg_fix_3",
+      "stage": "Render",
+      "instruction": "Commercial promotional graphic ('10BET') reappears over crime reportage.",
+      "severity": "HIGH",
+      "created_at": "2026-11-12T00:11:18.456507+00:00"
+    },
+    {
+      "rule_id": "cold_joburg_fix_4",
+      "stage": "Render",
+      "instruction": "Third appearance of decorative 10Bet betting advertisement over evidence B-roll.",
+      "severity": "HIGH",
+      "created_at": "2026-11-12T00:11:18.456507+00:00"
+    },
+    {
+      "rule_id": "cold_joburg_fix_5",
+      "stage": "Render",
+      "instruction": "Narration abruptly truncates mid-sentence on 'This is the story about a notorious...' before abruptly cutting to a new thought.",
+      "severity": "HIGH",
+      "created_at": "2026-11-12T00:11:18.456507+00:00"
+    },
+    {
+      "rule_id": "cold_joburg_fix_6",
+      "stage": "Render",
+      "instruction": "Prolonged sequence of rapid, templated graphic cards with placeholder text rather than genuine primary investigative documents or source receipts.",
+      "severity": "HIGH",
+      "created_at": "2026-11-12T00:11:18.456507+00:00"
+    },
+    {
+      "rule_id": "cold_joburg_fix_0",
+      "stage": "Render",
+      "instruction": "Detected 8.77s of unrendered black frames.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T18:50:54.489399+00:00"
+    },
+    {
+      "rule_id": "cold_joburg_fix_1",
+      "stage": "Script",
+      "instruction": "Opening hook is formulaic or exceeds 30s threshold without establishing high-stakes premise.",
+      "severity": "HIGH",
+      "created_at": "2026-11-11T18:50:54.489399+00:00"
+    }
+  ]
+}

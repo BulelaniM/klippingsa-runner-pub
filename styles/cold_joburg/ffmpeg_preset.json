@@ -1,0 +1,11 @@
+{
+  "channel": "cold_joburg",
+  "compositor": "tools/broadcast_compositor.py",
+  "resolution": [
+    1920,
+    1080
+  ],
+  "encoder": "libx264",
+  "requires_approved_edl": true,
+  "grading_intent": "cold_contrast"
+}

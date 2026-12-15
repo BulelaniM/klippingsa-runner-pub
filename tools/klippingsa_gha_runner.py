@@ -1,0 +1,2206 @@
+"""Standalone 24/7 Cloud Runner for KlippingSA (GitHub Actions + Private Kaggle Queue, zero Modal/card needed)."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+PERSIST_ROOT = Path(os.environ.get("KLIPPINGSA_PERSIST_ROOT", "/tmp/klippingsa_persist")).resolve()
+WORK_ROOT = Path(os.environ.get("KLIPPINGSA_WORK_ROOT", "/tmp/klippingsa_work")).resolve()
+CHANNEL_ID = os.environ.get("KLIPPINGSA_CHANNEL_ID", "UCJLbAuOveOzeMdN5Zq94SYg")
+CONTROL_IDS = frozenset({
+    "9vgQmCDJwg4", "6zEA3mVrPTs", "-Mk-ZH2M-mw", "zPDA0reaxq4", "9EFgNYyIX98", "j3FGcyzpGx4",
+})
+BLOCKED_CHANNEL_IDS = frozenset({
+    "UCjzMxK80T1QVR7SbJ5iuC7Q",  # Glitch Africa Studios (Nigeria)
+    "UCt-BrIcB7Df1MpkQqMn9ffA",  # IC Phoenix (UK/Nigeria)
+})
+BLOCKED_PUBLISHERS = frozenset({
+    "glitch africa studios",
+    "ic phoenix",
+    "honest bunch",
+    "glamoure",
+    "umgosi entertainment",
+    "mamgobhozi tv",
+})
+_CORPORATE_COPYRIGHT_PUB_RE = re.compile(
+    r"(?:netflix|africaonnetflix|showmax|multichoice|dstv|mzansi\s*magic|mzansi\s*wethu|"
+    r"mzansi\s*bioskop|1magic|moja\s*love|mojalove|honey\s*tv|kyknet|channel\s*o|bet\s*africa|mtv\s*base|"
+    r"trace\s*(?:tv|urban|africa)|\bsabc\b|\be\.?tv\b|\benca\b|newzroom\s*afrika|"
+    r"supersport|universal\s*music|sony\s*music|warner\s*music|\bumg\b|\bvevo\b|"
+    r"prime\s*video|amazon\s*mgm|disney\s*(?:plus|\+|channel)?|\bhbo\b|paramount|"
+    r"apple\s*tv|\bbbc\b|\bcnn\b|sky\s*news|al\s*jazeera)",
+    re.IGNORECASE,
+)
+_CORPORATE_COPYRIGHT_TITLE_RE = re.compile(
+    r"\b(?:official\s+(?:trailer|teaser|clip|music\s+video|audio|episode)|"
+    r"full\s+(?:episode|movie)|now\s+streaming\s+on\s+(?:netflix|showmax|dstv|prime))\b",
+    re.IGNORECASE,
+)
+CLIPPER_HUB_PUBLISHERS = frozenset({
+    "sip & relax",
+    "eish trends tv",
+    "daily scoop",
+    "sa streams",
+    "sa's top ghost",
+    "sa’s top ghost",
+    "clipped sa",
+    "mr clipper",
+    "maclippa",
+    "sa clips",
+    "mzansi clips",
+    "pod clips",
+    "rewind streams",
+    "rewind streams rsa",
+    "clip plug",
+    "klippingsa",
+})
+_CLIPPER_HUB_RE = re.compile(
+    r"\b(?:sip\s*&\s*relax|eish\s*trends(?:\s*tv)?|daily\s*scoop|sa\s*streams|sa['’]?s\s*top\s*ghost|"
+    r"clipped\s*sa|mr\s*clipper|maclippa|clippa\w*|sa\s*clips|mzansi\s*clips|pod\s*clips|"
+    r"rewind\s*streams(?:\s*rsa)?|clip\s*plug|klippingsa|tiktok\s*compilation)\b",
+    re.IGNORECASE,
+)
+_UNSAFE_YPP_TOPIC_RE = re.compile(
+    r"\b(?:grade\s*(?:8|9|10|11|12)\b.{0,35}\b(?:engaged|dating|sugar\s*daddy|blesser|pregnant|4[0-9]\s*yo)|"
+    r"(?:14|15|16|17)\s*(?:yr|year|yo)\b.{0,30}\b(?:engaged|dating|married|pregnant)|"
+    r"sleeping\s+pills|overdose[sd]?|suicide|self[- ]harm|kill\s+myself|commit\s+suicide)\b",
+    re.IGNORECASE,
+)
+
+
+def is_clipper_hub_source(publisher: str = "", title: str = "", channel_id: str = "") -> bool:
+    """Return True if a source is a secondary clip-reupload/compilation hub (YPP Reused Content risk)."""
+    cid = str(channel_id or "").strip()
+    pub = re.sub(r"\s+", " ", str(publisher or "")).strip()
+    ttl = re.sub(r"\s+", " ", str(title or "")).strip()
+    if cid and cid in BLOCKED_CHANNEL_IDS:
+        return True
+    if pub and pub.casefold() in CLIPPER_HUB_PUBLISHERS:
+        return True
+    if pub and _CLIPPER_HUB_RE.search(pub):
+        return True
+    if ttl and _CLIPPER_HUB_RE.search(ttl):
+        return True
+    return False
+
+
+def is_ypp_unsafe_topic(title: str = "") -> bool:
+    """Return True if title indicates minor-exploitation or self-harm ad-suitability risk."""
+    return bool(_UNSAFE_YPP_TOPIC_RE.search(str(title or "").strip()))
+
+
+def is_corporate_copyright_source(publisher: str = "", title: str = "", channel_id: str = "") -> bool:
+    """Return True if a source belongs to a corporate TV/streaming/music network with strike risk."""
+    cid = str(channel_id or "").strip()
+    pub = str(publisher or "").strip()
+    ttl = str(title or "").strip()
+    if cid and cid in BLOCKED_CHANNEL_IDS:
+        return True
+    if pub and pub.casefold() in BLOCKED_PUBLISHERS:
+        return True
+    if pub and _CORPORATE_COPYRIGHT_PUB_RE.search(pub):
+        return True
+    if ttl and _CORPORATE_COPYRIGHT_TITLE_RE.search(ttl):
+        return True
+    return False
+FALLBACK_WATCHLIST: dict[str, dict[str, Any]] = {
+    "Ghost Hlubi": {"channel_id": "UCF210wfiAt4jvfCxW4sSXaQ", "primary": True, "category": "streamer_youtuber"},
+    "Lasizwe Dambuza": {"channel_id": "UCVbVao4QtBLarbX01DX9YRg", "primary": True, "category": "celebrity_youtuber"},
+    "Sonwabile": {"channel_id": "UCA7zigOzo6dVDuyN7tp4e7g", "primary": True, "category": "streamer_youtuber"},
+    "SLIK TALK": {"channel_id": "UCM3GYa4qsuFxdhIifNj1bBA", "primary": True, "category": "celebrity_drama"},
+    "Boujee Space": {"channel_id": "UChxsQifCB4LdBY0kk_uyhcQ", "primary": True, "category": "celebrity_youtuber"},
+    "Zillewizzy": {"channel_id": "UCPv91aucisw0ARRQvaTlmJw", "primary": True, "category": "streamer_youtuber"},
+    "Naledi Mallela": {"channel_id": "UCJpo3s73jsS594aGvArP7sg", "primary": True, "category": "youtuber_drama"},
+    "MacG": {"channel_id": "UC7BXdXFxVgMPKmBeDgx2QrQ", "primary": False, "category": "podcast_drama"},
+    "Open Chats Podcast": {"channel_id": "UCu5Ycs3Zn_9qkr57sg_BOiA", "primary": False, "category": "streamer_podcast_drama"},
+    "L-Tido": {"channel_id": "UCv36EOUNAx2_l_5lmunaWNA", "primary": False, "category": "podcast_drama"},
+    "The Penuel Show": {"channel_id": "UCtdTwmNiROeEqmv_SGk513g", "primary": False, "category": "podcast_drama"},
+}
+_SA_CONTEXT_RE = re.compile(
+    r"(?:south africa|\#southafrica\b|🇿🇦|\b(?:south african|mzansi|macg|sol phenduka|podcast and chill|l-tido|sonwabile|"
+    r"johannesburg|joburg|cape town|soweto|pretoria|durban|ekasi|amapiano|mzansi magic|showmax|"
+    r"big brother mzansi|uthando|metro fm|cyan boujee|boujee space|ghost hlubi|gps streams|"
+    r"lasizwe|slik talk|naqueeda|seemah|zillewizzy|yanda woods|nota|shebeshxt|cassper|"
+    r"black coffee|kabza|maphorisa|makhadzi|kelvin momo|kamo mphela|sjava|inno morolong|"
+    r"tebogo thobejane|londie|somizi|mpho popps|open chats|upclose za|naledi mallela|"
+    r"sasma|sama|mtho|lerato nxumalo|mpho wa badimo)\b)",
+    re.IGNORECASE,
+)
+MAX_SHORT_AGE_DAYS = 7.0
+_PARODY_PROMO_RE = re.compile(
+    r"(?:#parody\b|\b(?:parody|spoof|official trailer|teaser|promo|livestream|"
+    r"new episode|episode\s+(?:dropping|out|today|tonight|at\s+\d)|premiere|coming soon|tune in)\b)",
+    re.IGNORECASE,
+)
+_NON_CLIP_TRENDING_RE = re.compile(
+    r"(?:\b(?:shein haul|zara haul|weekly vlog|vlogmas|life lately|week in the life|unboxing|homemaking|"
+    r"cooking|mental health break|official music video|official audio|lyrics|lyric video|full album|"
+    r"amapiano mix|gwijo song|minecraft|roblox|gta\s*5|gta\s*6|gameplay walkthrough|efootball|dls27|"
+    r"inyosi|nyala\s*o|nyalo\s*o|umkhokha|my\s+brother'?s\s+keeper|gqeberha\s*:\s*the\s+empire|"
+    r"sibongile\s*&\s*the\s+dlaminis|isitha|ithonga|uzalo|skeem\s+saam|generations\s*:\s*the\s+legacy|gomora|"
+    r"mzansi\s*magic|commission of inquiry|madlanga|superintendent|parliament|immigration|asylum|mayors crack down|"
+    r"passport|crime scene|docket|sabc news|enca|newzroom afrika|daily updates za|daily cast news|"
+    r"ramaphosa|malema|anc|eff|mk party|eskom|sars|izindaba|nuus|"
+    r"springboks|wallabies|nations championship|rugby|rubgy|post-match|dying seconds|caf awards|"
+    r"bafana|kaizer chiefs|orlando pirates|mamelodi sundowns|psl|premier league|champions league|"
+    r"highlights|itv sport|forever sports|etzebeth|dupont|volcano)\b|\s-\s*topic$)",
+    re.IGNORECASE,
+)
+_OFF_NICHE_GLOBAL_RE = re.compile(
+    r"\b(?:epstein|conan|trump|biden|joe rogan|elon musk)\b",
+    re.IGNORECASE,
+)
+_POLITICS_HARD_NEWS_RE = re.compile(
+    r"\b(?:spoiling\s+(?:ballots?|votes?)|ballot\s+paper|voting\s+station|iec\s+elections?|"
+    r"municipal\s+elections?|parliament(?:ary)?\s+debate|government\s+of\s+national\s+unity|"
+    r"load\s*shedding|eskom\s+tariff|state\s+capture|zondo\s+commission|sars\s+tax|"
+    r"budget\s+speech|finance\s+minister|municipal\s+budget)\b",
+    re.IGNORECASE,
+)
+_INTERNATIONAL_NON_SA_RE = re.compile(
+    r"(?:🇳🇬|\b(?:nigeria(?:ns?)?|naija|tinubu|peter obi|inec|naira|efcc|buhari|atiku|nollywood|"
+    r"lagos|abuja|asake|rema|wizkid|burna boy|davido|blaqbonez|portable|gehgeh|honest bunch|"
+    r"glitch africa|detty december|very dark man|vdm|peller|carter efe|shanks|bobrisky|"
+    r"speed darlington|tunde ednut)\b)",
+    re.IGNORECASE,
+)
+_GENERIC_DATING_BANTER_RE = re.compile(
+    r"\b(?:tell\s+if\s+a\s+girl\s+is\s+a\s+virgin|is\s+she\s+a\s+virgin|body\s+count|"
+    r"dating\s+advice|red\s+flags\s+in\s+(?:men|women)|why\s+men\s+cheat|why\s+women\s+cheat|"
+    r"entitlement\s+from\s+girls|girl\s*culture|why\s+men\s+avoid\s+commitment|no\s+marriage\??!|"
+    r"respecting\s+boundaries|modern\s+subscriptions|chose\s+a\s+phone\s+over\s+a\s+camera|"
+    r"where'?s\s+the\s+proof.{0,12}cheating|content\s+creator\s+relationship\s+debate|"
+    r"slay\s+queen\s+culture|unboxing\s+the\s+ultimate)\b",
+    re.IGNORECASE,
+)
+
+
+def _load_watchlist() -> dict[str, dict[str, Any]]:
+    import yaml
+
+    path = APP_ROOT / "config/watchlist.yaml"
+    if not path.is_file():
+        return {k: dict(v) for k, v in FALLBACK_WATCHLIST.items()}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {k: dict(v) for k, v in FALLBACK_WATCHLIST.items()}
+    rows = data.get("youtube") if isinstance(data, dict) else None
+    if not isinstance(rows, dict) or not rows:
+        return {k: dict(v) for k, v in FALLBACK_WATCHLIST.items()}
+
+    watchlist: dict[str, dict[str, Any]] = {}
+    for name, row in rows.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(row, dict):
+            continue
+        cid = str(row.get("channel_id") or "").strip()
+        if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
+            continue
+        entry = dict(row)
+        entry["channel_id"] = cid
+        if cid in BLOCKED_CHANNEL_IDS or name.strip().casefold() in BLOCKED_PUBLISHERS or is_clipper_hub_source(name, "", cid):
+            continue
+        watchlist[name.strip()] = entry
+    return watchlist or {k: dict(v) for k, v in FALLBACK_WATCHLIST.items()}
+
+
+def _is_off_niche_title(title: str, *, require_sa_for_international: bool = False) -> bool:
+    clean = str(title or "").strip()
+    if not clean:
+        return False
+    if _PARODY_PROMO_RE.search(clean) or _POLITICS_HARD_NEWS_RE.search(clean):
+        return True
+    has_sa = bool(_SA_CONTEXT_RE.search(clean))
+    if _GENERIC_DATING_BANTER_RE.search(clean) and not has_sa:
+        return True
+    if _OFF_NICHE_GLOBAL_RE.search(clean) and not has_sa:
+        return True
+    if _INTERNATIONAL_NON_SA_RE.search(clean) and not has_sa:
+        return True
+    if require_sa_for_international and not has_sa:
+        return True
+    return False
+
+
+def _file_sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class _CloudStorage:
+    """Linux container drop-in matching klippingsa_story_paths.Storage contracts on local NVMe."""
+
+    def __init__(self, root: Path | str = APP_ROOT, data_root: Path | str | None = None):
+        self.root = APP_ROOT.resolve()
+        self.data_root = (WORK_ROOT if data_root is None else Path(data_root)).resolve()
+        self.is_dev = True
+
+    def input(self, value: Any, *, allow_code_refs: bool = False) -> Path:
+        cand = Path(str(value))
+        if not cand.is_absolute():
+            code = self.root / cand
+            cand = code if allow_code_refs and code.exists() else self.data_root / cand
+        cand = cand.resolve()
+        if cand.is_relative_to(self.data_root) or (allow_code_refs and cand.is_relative_to(self.root)):
+            return cand
+        raise ValueError(f"Path escapes cloud storage: {cand}")
+
+    def output(self, value: Any) -> Path:
+        return self.input(value, allow_code_refs=False)
+
+    @property
+    def temp_dir(self) -> Path:
+        return self.output("temp")
+
+    def ensure(self) -> "_CloudStorage":
+        for name in ("downloads", "audio", "cache", "temp", "renders", "assets", "research", "reports", "state", "runs"):
+            self.output(name).mkdir(parents=True, exist_ok=True)
+        return self
+
+    def configure_environment(self) -> "_CloudStorage":
+        self.ensure()
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            os.environ[name] = str(self.temp_dir)
+        font_cache = self.output("cache/fontconfig")
+        font_cache.mkdir(parents=True, exist_ok=True)
+        font_conf = self.output("cache/fonts.conf")
+        if os.name == "nt":
+            from xml.sax.saxutils import escape
+
+            font_conf.write_text(
+                '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig>'
+                '<dir>C:/Windows/Fonts</dir><cachedir>'
+                + escape(str(font_cache).replace("\\", "/"))
+                + "</cachedir></fontconfig>",
+                encoding="utf-8",
+            )
+            os.environ["FONTCONFIG_FILE"] = str(font_conf)
+            os.environ["FONTCONFIG_PATH"] = str(font_conf.parent)
+        else:
+            font_conf.write_text(
+                '<?xml version="1.0"?>\n'
+                '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n'
+                '<fontconfig>\n'
+                '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\n'
+                '  <dir>/usr/share/fonts</dir>\n'
+                f'  <cachedir>{font_cache}</cachedir>\n'
+                '  <selectfont>\n'
+                '    <rejectfont>\n'
+                '      <pattern><patelt name="scalable"><bool>false</bool></patelt></pattern>\n'
+                '    </rejectfont>\n'
+                '  </selectfont>\n'
+                '  <alias>\n'
+                '    <family>Arial</family>\n'
+                '    <prefer><family>Liberation Sans</family><family>DejaVu Sans</family></prefer>\n'
+                '  </alias>\n'
+                '</fontconfig>\n',
+                encoding="utf-8",
+            )
+            os.environ["FONTCONFIG_FILE"] = str(font_conf)
+            os.environ.pop("FONTCONFIG_PATH", None)
+        os.environ["FC_CACHEDIR"] = str(font_cache)
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        return self
+
+
+def _ensure_kaggle_queue_synced(persist: Path) -> None:
+    import zipfile
+
+    dataset_id = str(os.environ.get("KLIPPINGSA_KAGGLE_QUEUE_DATASET") or "").strip()
+    if not dataset_id:
+        return
+    q_dir = persist / "queue"
+    lq_dir = persist / "long_queue"
+    sb_dir = persist / "story_bundles"
+    yunet_file = persist / "models/face_detection_yunet_2023mar.onnx"
+    if (
+        q_dir.is_dir()
+        and any(q_dir.glob("*/meta.json"))
+        and (not lq_dir.exists() or lq_dir.is_dir())
+        and (not (persist / "story_bundles.zip").is_file())
+        and (not sb_dir.exists() or sb_dir.is_dir())
+        and yunet_file.is_file()
+    ):
+        return
+    print(f"[cloud] syncing Kaggle queue dataset={dataset_id}", flush=True)
+    persist.mkdir(parents=True, exist_ok=True)
+    kaggle_bin = shutil.which("kaggle") or "kaggle"
+    proc = None
+    for attempt_k in range(1, 7):
+        proc = subprocess.run(
+            [kaggle_bin, "datasets", "download", "-d", dataset_id, "-p", str(persist), "--unzip"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if proc.returncode == 0:
+            break
+        err_k = (proc.stderr or proc.stdout or "").strip()[-400:]
+        if attempt_k < 6 and "404" in err_k:
+            print(f"[cloud] kaggle sync retry {attempt_k}/5 after 404 (dataset building?)", flush=True)
+            time.sleep(25)
+            continue
+        break
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[-400:] if proc is not None else "no_proc"
+        raise RuntimeError(f"Kaggle dataset sync failed (rc={proc.returncode if proc is not None else -1}): {err}")
+    for sub in ("queue", "long_queue", "story_bundles", "models", "reports"):
+        nested_zip = persist / f"{sub}.zip"
+        if nested_zip.is_file():
+            target_dir = persist / sub
+            target_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(nested_zip, "r") as zf:
+                zf.extractall(target_dir)
+            nested_zip.unlink(missing_ok=True)
+    q_cnt = len(list((persist / "queue").glob("*/meta.json"))) if (persist / "queue").is_dir() else 0
+    lq_cnt = len(list((persist / "long_queue").glob("*/meta.json"))) if (persist / "long_queue").is_dir() else 0
+    sb_cnt = len(list((persist / "story_bundles").glob("*/bundle.json"))) if (persist / "story_bundles").is_dir() else 0
+    print(f"[cloud] kaggle sync ready queue_items={q_cnt} long_queue_items={lq_cnt} story_bundles={sb_cnt}", flush=True)
+
+
+def _patch_cloud_runtime() -> _CloudStorage:
+    if str(APP_ROOT) not in sys.path:
+        sys.path.insert(0, str(APP_ROOT))
+    os.chdir(APP_ROOT)
+
+    cloud_env = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "SA_BOT_KLIPPINGSA_MODAL_RENDER": "0",
+        "SA_BOT_KLIPPINGSA_KAGGLE_RENDER": "0",
+        "SA_BOT_KLIPPINGSA_DAILY_POLICY": "0",
+        "SA_BOT_KLIPPINGSA_SOURCE_DIALOGUE": "1",
+        "SA_BOT_KLIPPINGSA_GROQ_ASR": "1",
+        "SA_BOT_KLIPPINGSA_SOURCE_LED": "1",
+        "SA_BOT_KLIPPINGSA_SOURCE_LED_FREE_LLM_AUTHORIZED": "1",
+        "SA_BOT_KLIPPINGSA_MULTIMODAL_SELECT": "1",
+        "SA_BOT_KLIPPINGSA_SELECT_MODEL": "gemini-3.8-flash",
+        "SA_BOT_KLIPPINGSA_GEMINI_ASR_AUDIT": "1",
+        "SA_BOT_KLIPPINGSA_ASR_AUDIT_MODEL": "gemini-3.8-flash",
+        "SA_BOT_KLIPPINGSA_PAID_GEMINI": "1",
+        "SA_BOT_KLIPPINGSA_SPEAKER_FRAMING": "1",
+        "SA_BOT_KLIPPINGSA_ACTIVE_SPEAKER_FRAMING": "1",
+        "SA_BOT_KLIPPINGSA_NATIVE_PORTRAIT_PASSTHROUGH": "1",
+        "SA_BOT_KLIPPINGSA_DESK_FREE_PORTRAIT": "1",
+        "SA_BOT_KLIPPINGSA_FRAMING_BATCH_DECODE": "1",
+        "SA_BOT_KLIPPINGSA_SMART_CAPTIONS": "1",
+        "SA_BOT_KLIPPINGSA_VIRAL_CAPTION_STYLE": "1",
+        "SA_BOT_KLIPPINGSA_CLEAN_HOOK_STARTS": "1",
+        "SA_BOT_KLIPPINGSA_AUDIO_DIPS": "1",
+        "SA_BOT_KLIPPINGSA_VIRAL_INSERTS": "1",
+        "SA_BOT_KLIPPINGSA_VIRAL_AUDIO_BED": "0",
+        "SA_BOT_KLIPPINGSA_JUMP_CUT_SILENCES": "0",
+        "SA_BOT_KLIPPINGSA_FREE_AV_REVIEW": "1",
+        "SA_BOT_KLIPPINGSA_HARSH_AV_GATE": "1",
+        "SA_BOT_KLIPPINGSA_HARSH_AV_MIN_SCORE": "70",
+        "SA_BOT_KLIPPINGSA_AV_REVIEW_MODEL": "gemini-3.8-flash",
+    }
+    os.environ.update(cloud_env)
+
+    for lock_key in (
+        "SA_BOT_NO_UPLOAD",
+        "SA_BOT_NO_PUBLISH",
+        "SA_VIRAL_BOT_DISABLE_UPLOADS",
+        "SA_VIRAL_BOT_NO_UPLOAD",
+        "SA_VIRAL_BOT_NO_PUBLISH",
+    ):
+        os.environ.pop(lock_key, None)
+
+    real_app = APP_ROOT.resolve()
+    real_work = WORK_ROOT.resolve()
+    real_work.mkdir(parents=True, exist_ok=True)
+    PERSIST_ROOT.mkdir(parents=True, exist_ok=True)
+    _ensure_kaggle_queue_synced(PERSIST_ROOT)
+
+    storage = _CloudStorage(real_app, real_work).configure_environment()
+    try:
+        lib_match = subprocess.run(["fc-match", "Liberation Sans:bold"], capture_output=True, text=True, timeout=10)
+        arial_match = subprocess.run(["fc-match", "Arial:bold"], capture_output=True, text=True, timeout=10)
+        print(
+            f"[cloud] font_check lib={lib_match.stdout.strip()!r} arial={arial_match.stdout.strip()!r}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[cloud] font_check err={type(exc).__name__}", flush=True)
+
+    yunet_dst = storage.output("cache/models/yunet/face_detection_yunet_2023mar.onnx")
+    if not yunet_dst.is_file():
+        for cand in (
+            PERSIST_ROOT / "models/face_detection_yunet_2023mar.onnx",
+            PERSIST_ROOT / "cache/models/yunet/face_detection_yunet_2023mar.onnx",
+        ):
+            if cand.is_file():
+                yunet_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cand, yunet_dst)
+                break
+
+    readiness_path = storage.output("reports/provider_readiness.json")
+    if not readiness_path.is_file():
+        readiness_path.parent.mkdir(parents=True, exist_ok=True)
+        readiness_src = PERSIST_ROOT / "reports/provider_readiness.json"
+        if readiness_src.is_file():
+            shutil.copy2(readiness_src, readiness_path)
+        else:
+            readiness_path.write_text(
+                json.dumps(
+                    {
+                        "model_metadata_status": "SUCCESS",
+                        "flash_models_ge3": ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+    import klippingsa_story_paths
+
+    klippingsa_story_paths.DEV_ROOT = real_app
+    klippingsa_story_paths.DATA_ROOT = real_work
+    klippingsa_story_paths.PROD_ROOT = Path("/__cloud_no_prod__")
+    klippingsa_story_paths.Storage = _CloudStorage
+    klippingsa_story_paths.resolve_allowed = (
+        lambda root, value, *, allow_code_refs=True: _CloudStorage(real_app, real_work).input(
+            value, allow_code_refs=allow_code_refs
+        )
+    )
+
+    import flow_check
+    import klippingsa_av_reviewer
+    import klippingsa_quality_loop
+    import klippingsa_short_release
+    import klippingsa_story_first
+    import klippingsa_story_visuals
+    import klippingsa_viral_inserts
+    from sources import klippingsa_asr_polish, klippingsa_face_detection, klippingsa_source_led, klippingsa_trace_short
+    from tools import klippingsa_kaggle_render, klippingsa_modal_render
+
+    klippingsa_story_first.DEV_ROOT = real_app
+    klippingsa_story_first.Storage = _CloudStorage
+    klippingsa_story_visuals.Storage = _CloudStorage
+    flow_check.Storage = _CloudStorage
+    klippingsa_quality_loop.Storage = _CloudStorage
+    klippingsa_short_release.Storage = _CloudStorage
+    klippingsa_trace_short.Storage = _CloudStorage
+    klippingsa_face_detection.DATA_ROOT = real_work
+    klippingsa_modal_render.DEV_ROOT = real_app
+    klippingsa_modal_render.DATA_ROOT = real_work
+    klippingsa_kaggle_render.DEV_ROOT = real_app
+    klippingsa_kaggle_render.DATA_ROOT = real_work
+
+    if not getattr(_patch_cloud_runtime, "_traced", False):
+        def _wrap_stage(mod, attr, label):
+            orig = getattr(mod, attr, None)
+            if not callable(orig):
+                return
+            def _wrapped(*args, **kwargs):
+                st = time.monotonic()
+                print(f"[cloud] >> {label}", flush=True)
+                try:
+                    return orig(*args, **kwargs)
+                finally:
+                    print(f"[cloud] << {label} elapsed={time.monotonic()-st:.1f}s", flush=True)
+            setattr(mod, attr, _wrapped)
+
+        _wrap_stage(klippingsa_asr_polish, "polish_asr_with_audio", "asr_polish")
+        _wrap_stage(klippingsa_source_led, "source_pause_evidence", "pause_evidence")
+        _wrap_stage(klippingsa_source_led, "select", "source_led_select")
+        _wrap_stage(klippingsa_viral_inserts, "prepare_viral_inserts", "viral_inserts")
+        _wrap_stage(klippingsa_story_first, "_render", "ffmpeg_render")
+        _wrap_stage(klippingsa_quality_loop, "review_render", "review_render")
+        _patch_cloud_runtime._traced = True
+
+    return storage
+
+
+def _youtube_client(persist: Path):
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    vol_token = persist / "state/token.klippingsa.json"
+    raw_token = vol_token.read_text("utf-8") if vol_token.is_file() else os.environ.get("KLIPPINGSA_YT_TOKEN_JSON", "")
+    if not raw_token.strip():
+        raise RuntimeError("KLIPPINGSA_YT_TOKEN_JSON missing from secrets/state")
+    info = json.loads(raw_token)
+    creds = Credentials.from_authorized_user_info(info)
+    if not creds.valid and creds.refresh_token:
+        creds.refresh(Request())
+        vol_token.parent.mkdir(parents=True, exist_ok=True)
+        vol_token.write_text(creds.to_json(), encoding="utf-8")
+
+    yt = build("youtube", "v3", credentials=creds, cache_discovery=False)
+    ch_items = yt.channels().list(part="id,snippet,contentDetails", mine=True).execute().get("items") or []
+    if len(ch_items) != 1 or ch_items[0].get("id") != CHANNEL_ID:
+        raise RuntimeError(f"Channel identity mismatch: expected {CHANNEL_ID}, got {[c.get('id') for c in ch_items]}")
+    return yt, creds, vol_token, ch_items[0]
+
+
+def _already_published_sources(yt, ch_item: dict[str, Any], persist: Path) -> tuple[set[str], set[str]]:
+    seen_titles: set[str] = set()
+    seen_urls: set[str] = set()
+    try:
+        uploads_id = ch_item["contentDetails"]["relatedPlaylists"]["uploads"]
+        page_token: str | None = None
+        for _ in range(4):
+            kwargs: dict[str, Any] = {"part": "snippet", "playlistId": uploads_id, "maxResults": 50}
+            if page_token:
+                kwargs["pageToken"] = page_token
+            pl = yt.playlistItems().list(**kwargs).execute()
+            for item in pl.get("items", []):
+                snip = item.get("snippet") or {}
+                title = str(snip.get("title") or "").strip().casefold()
+                if title:
+                    seen_titles.add(title)
+                desc = str(snip.get("description") or "")
+                for m in re.finditer(r"(?:watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})", desc):
+                    seen_urls.add(f"https://www.youtube.com/watch?v={m.group(1)}")
+            page_token = pl.get("nextPageToken")
+            if not page_token:
+                break
+    except Exception:
+        pass
+
+    db_path = persist / "state/published_history.sqlite3"
+    if db_path.is_file():
+        with sqlite3.connect(db_path) as con:
+            try:
+                for (src_id,) in con.execute("SELECT DISTINCT source_id FROM published_history"):
+                    s_val = str(src_id or "").strip()
+                    if s_val:
+                        seen_urls.add(s_val)
+                        if re.fullmatch(r"[A-Za-z0-9_-]{11}", s_val):
+                            seen_urls.add(f"https://www.youtube.com/watch?v={s_val}")
+            except sqlite3.Error:
+                pass
+    return seen_urls, seen_titles
+
+
+def _parse_iso_duration_seconds(raw: Any) -> float:
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?", str(raw or "").strip())
+    if not m:
+        return 0.0
+    hours, mins, secs = (float(g) if g is not None else 0.0 for g in m.groups())
+    return hours * 3600.0 + mins * 60.0 + secs
+
+
+def _hours_since_last_public_upload(yt, ch_item: dict[str, Any]) -> float | None:
+    try:
+        uploads_id = ch_item["contentDetails"]["relatedPlaylists"]["uploads"]
+        pl = yt.playlistItems().list(part="contentDetails,snippet,status", playlistId=uploads_id, maxResults=10).execute()
+        pub_items = [
+            it for it in (pl.get("items") or [])
+            if (it.get("status") or {}).get("privacyStatus") == "public"
+            and (it.get("contentDetails") or {}).get("videoId")
+        ]
+        if not pub_items:
+            return None
+        vids = [it["contentDetails"]["videoId"] for it in pub_items]
+        vrows = yt.videos().list(part="contentDetails", id=",".join(vids)).execute().get("items") or []
+        durs = {
+            vr["id"]: _parse_iso_duration_seconds((vr.get("contentDetails") or {}).get("duration"))
+            for vr in vrows
+        }
+        for item in pub_items:
+            vid = item["contentDetails"]["videoId"]
+            if durs.get(vid, 0.0) > 180.0:
+                continue
+            pub_raw = str((item.get("snippet") or {}).get("publishedAt") or "").strip()
+            if not pub_raw:
+                continue
+            pub_dt = dt.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+            return (dt.datetime.now(dt.timezone.utc) - pub_dt).total_seconds() / 3600.0
+    except Exception:
+        return None
+    return None
+
+
+def _discover_queued_candidates(
+    persist: Path,
+    *,
+    seen_urls: set[str],
+    seen_titles: set[str],
+    seed_video_id: str | None = None,
+) -> list[dict[str, Any]]:
+    queue_root = persist / "queue"
+    if not queue_root.is_dir():
+        return []
+    queued: list[dict[str, Any]] = []
+    seen_vids: set[str] = set(CONTROL_IDS)
+    for meta_path in sorted(queue_root.glob("*/meta.json")):
+        try:
+            meta = json.loads(meta_path.read_text("utf-8"))
+        except Exception:
+            continue
+        vid = str(meta.get("source_id") or meta_path.parent.name).strip()
+        mp4_path = meta_path.parent / f"{vid}.mp4"
+        url = str(meta.get("url") or f"https://www.youtube.com/watch?v={vid}").strip()
+        title = str(meta.get("public_title") or "").strip()
+        pub_cid = str(meta.get("channel_id") or meta.get("publisher_id") or "").strip()
+        pub_name = str(meta.get("publisher") or "").strip()
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
+            or not mp4_path.is_file()
+            or vid in seen_vids
+            or url in seen_urls
+            or pub_cid in BLOCKED_CHANNEL_IDS
+            or pub_name.casefold() in BLOCKED_PUBLISHERS
+            or is_corporate_copyright_source(pub_name, title, pub_cid)
+            or is_clipper_hub_source(pub_name, title, pub_cid)
+            or (title and is_ypp_unsafe_topic(title))
+            or (title and _is_off_niche_title(title))
+            or (title and _NON_CLIP_TRENDING_RE.search(title))
+            or (title and title.casefold() in seen_titles)
+        ):
+            continue
+        pub_at_q = str(meta.get("published_at") or "").strip()
+        if pub_at_q:
+            try:
+                q_age_days = (dt.datetime.now(dt.timezone.utc).timestamp() - dt.datetime.fromisoformat(pub_at_q.replace("Z", "+00:00")).timestamp()) / 86400.0
+                if q_age_days > 10.0:
+                    continue
+            except Exception:
+                pass
+        seen_vids.add(vid)
+        queued.append({
+            "vid": vid,
+            "search_anchor": str(meta.get("search_anchor") or title or vid),
+            "publisher_hint": str(meta.get("publisher") or "MacG"),
+            "channel_id": pub_cid,
+            "title": title,
+            "drama_score": int(meta.get("drama_score") or 60),
+            "viral_heat": float(meta.get("viral_heat") or meta.get("views_per_hour") or 0.0),
+            "allow_discovered_sa": bool(meta.get("allow_discovered_sa")),
+            "source": "queue",
+        })
+    queued.sort(key=lambda c: (-int(c.get("drama_score", 60)), -float(c.get("viral_heat") or 0.0)))
+    if seed_video_id:
+        queued.sort(key=lambda c: 0 if c["vid"] == seed_video_id else 1)
+    return queued
+
+
+def _discover_sa_trending_shorts(
+    yt,
+    *,
+    seen_urls: set[str],
+    seen_titles: set[str],
+    seen_vids: set[str],
+    fire_topics: dict[str, Any] | None = None,
+    max_results: int = 12,
+) -> list[dict[str, Any]]:
+    """Surface trending South African entertainment, YouTuber, celebrity, streamer, influencer & podcast Shorts."""
+    import isodate
+
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    cand_items: list[dict[str, Any]] = []
+    seen_local: set[str] = set(seen_vids)
+
+    # Search live fire-topic SA entertainment / creator / streamer / celeb / podcast Shorts (last 7 days)
+    search_fn = getattr(yt, "search", None)
+    if callable(search_fn):
+        raw_qs = [str(q).strip() for q in ((fire_topics or {}).get("search_queries") or []) if str(q).strip()]
+        queries: list[str] = list(raw_qs[:4])
+        for fb in (
+            "South Africa celebrity influencer drama",
+            "Mzansi YouTuber streamer beef responds",
+            "South Africa entertainment drama speaks out",
+        ):
+            if len(queries) >= 4:
+                break
+            if fb not in queries:
+                queries.append(fb)
+        cutoff_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        search_vids: list[str] = []
+        for q in queries[:4]:
+            for vd_mode, max_r in (("short", 6), ("medium", 4)):
+                try:
+                    s_resp = search_fn().list(
+                        part="id",
+                        q=q,
+                        type="video",
+                        regionCode="ZA",
+                        relevanceLanguage="en",
+                        order="viewCount",
+                        videoDuration=vd_mode,
+                        publishedAfter=cutoff_iso,
+                        maxResults=max_r,
+                    ).execute()
+                    for it in s_resp.get("items") or []:
+                        v_id = str((it.get("id") or {}).get("videoId") or "").strip()
+                        if re.fullmatch(r"[A-Za-z0-9_-]{11}", v_id) and v_id not in seen_local:
+                            seen_local.add(v_id)
+                            search_vids.append(v_id)
+                except Exception:
+                    continue
+        if search_vids:
+            try:
+                vid_resp = yt.videos().list(
+                    part="contentDetails,snippet,statistics",
+                    id=",".join(search_vids[:28]),
+                ).execute()
+                cand_items.extend(vid_resp.get("items") or [])
+            except Exception:
+                pass
+
+    ch_countries: dict[str, str] = {}
+    cand_cids = sorted({
+        str((vr.get("snippet") or {}).get("channelId") or "").strip()
+        for vr in cand_items
+        if str((vr.get("snippet") or {}).get("channelId") or "").strip()
+    })
+    if cand_cids and callable(getattr(yt, "channels", None)):
+        try:
+            ch_resp = yt.channels().list(part="snippet", id=",".join(cand_cids[:50])).execute()
+            for ch_it in ch_resp.get("items") or []:
+                ch_id = str(ch_it.get("id") or "").strip()
+                if ch_id:
+                    ch_countries[ch_id] = str((ch_it.get("snippet") or {}).get("country") or "").strip().upper()
+        except Exception:
+            pass
+
+    out: list[dict[str, Any]] = []
+    for vr in cand_items:
+        vid = str(vr.get("id") or "").strip()
+        snip = vr.get("snippet") or {}
+        stats = vr.get("statistics") or {}
+        cid = str(snip.get("channelId") or "").strip()
+        pub_title = str(snip.get("channelTitle") or "").strip()
+        cat_id = str(snip.get("categoryId") or "").strip()
+        ch_country = ch_countries.get(cid, "")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
+            or not cid
+            or cid in BLOCKED_CHANNEL_IDS
+            or (bool(ch_country) and ch_country != "ZA")
+            or pub_title.casefold() in BLOCKED_PUBLISHERS
+            or is_corporate_copyright_source(pub_title, str(snip.get("title") or ""), cid)
+            or is_clipper_hub_source(pub_title, str(snip.get("title") or ""), cid)
+            or cat_id in {"10", "17", "20", "25"}
+            or str(snip.get("liveBroadcastContent") or "none") != "none"
+        ):
+            continue
+        try:
+            dur_iso = str((vr.get("contentDetails") or {}).get("duration") or "")
+            dur = float(isodate.parse_duration(dur_iso).total_seconds())
+        except Exception:
+            continue
+        title = str(snip.get("title") or "").strip()
+        url = f"https://www.youtube.com/watch?v={vid}"
+        has_sa_ctx = (ch_country == "ZA") or bool(_SA_CONTEXT_RE.search(f"{title} {pub_title}"))
+        if (
+            not (28.0 <= dur <= 240.0)
+            or url in seen_urls
+            or not title
+            or title.casefold() in seen_titles
+            or is_ypp_unsafe_topic(title)
+            or _is_off_niche_title(title, require_sa_for_international=False)
+            or not has_sa_ctx
+            or bool(_NON_CLIP_TRENDING_RE.search(title))
+            or bool(_NON_CLIP_TRENDING_RE.search(pub_title))
+        ):
+            continue
+        view_cnt = int(stats.get("viewCount") or 0)
+        comment_cnt = int(stats.get("commentCount") or 0)
+        pub_at = str(snip.get("publishedAt") or "").strip()
+        try:
+            age_h = max(2.0, (now_ts - dt.datetime.fromisoformat(pub_at.replace("Z", "+00:00")).timestamp()) / 3600.0) if pub_at else 72.0
+        except Exception:
+            age_h = 72.0
+        if pub_at and age_h > MAX_SHORT_AGE_DAYS * 24.0:
+            continue
+        vph = view_cnt / age_h
+        if view_cnt < 5000 and vph < 250.0:
+            continue
+        viral_heat = vph * (1.0 + min(2.0, ((comment_cnt * 1000.0) / max(1000.0, view_cnt)) / 5.0))
+        seen_vids.add(vid)
+        out.append({
+            "vid": vid,
+            "search_anchor": title,
+            "publisher_hint": pub_title or "SA Trending",
+            "channel_id": cid,
+            "title": title,
+            "published_at": pub_at,
+            "primary": True,
+            "view_count": view_cnt,
+            "views_per_hour": round(vph, 2),
+            "viral_heat": round(viral_heat, 2),
+            "age_hours": round(age_h, 1),
+            "ch_country": ch_country,
+            "allow_discovered_sa": True,
+            "source": "sa_trending_short",
+        })
+    out.sort(key=lambda r: float(r.get("viral_heat") or 0.0), reverse=True)
+    return out[:max_results]
+
+
+def _discover_fresh_candidates(
+    yt,
+    *,
+    seen_urls: set[str],
+    seen_titles: set[str],
+    seed_video_id: str | None = None,
+    max_candidates: int = 18,
+    fire_topics: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    import isodate
+
+    watchlist = _load_watchlist()
+    candidates: list[dict[str, Any]] = []
+    seen_vids: set[str] = set(CONTROL_IDS)
+
+    if seed_video_id and seed_video_id not in seen_vids:
+        seen_vids.add(seed_video_id)
+        candidates.append({
+            "vid": seed_video_id,
+            "search_anchor": seed_video_id,
+            "publisher_hint": "MacG",
+            "channel_id": watchlist.get("MacG", {}).get("channel_id", "UC7BXdXFxVgMPKmBeDgx2QrQ"),
+            "title": "",
+            "published_at": "",
+            "primary": True,
+            "source": "seed",
+        })
+
+    ordered_watchlist = sorted(
+        watchlist.items(),
+        key=lambda kv: (0 if kv[1].get("primary") else 1, kv[0]),
+    )
+    primary_by_channel: list[list[dict[str, Any]]] = []
+    secondary_by_channel: list[list[dict[str, Any]]] = []
+
+    for publisher_name, cfg in ordered_watchlist:
+        cid = str(cfg.get("channel_id") or "").strip()
+        if not cid.startswith("UC") or len(cid) != 24 or cid in BLOCKED_CHANNEL_IDS:
+            continue
+        is_primary = bool(cfg.get("primary"))
+        req_sa_intl = bool(cfg.get("require_sa_for_international_titles"))
+        uploads_pl = "UU" + cid[2:]
+        try:
+            pl_resp = yt.playlistItems().list(
+                part="contentDetails",
+                playlistId=uploads_pl,
+                maxResults=25,
+            ).execute()
+            pl_vids = [
+                str(it.get("contentDetails", {}).get("videoId") or "").strip()
+                for it in (pl_resp.get("items") or [])
+                if it.get("contentDetails", {}).get("videoId")
+            ]
+            if not pl_vids:
+                continue
+            vid_resp = yt.videos().list(
+                part="contentDetails,snippet,statistics",
+                id=",".join(pl_vids[:25]),
+            ).execute()
+        except Exception as exc:
+            print(f"[cloud] watchlist_skip publisher={publisher_name} err={type(exc).__name__}", flush=True)
+            continue
+
+        channel_picks: list[dict[str, Any]] = []
+        for vr in vid_resp.get("items") or []:
+            vid = str(vr.get("id") or "").strip()
+            snip = vr.get("snippet") or {}
+            if str(snip.get("channelId") or "").strip() != cid:
+                continue
+            if str(snip.get("liveBroadcastContent") or "none") != "none":
+                continue
+            try:
+                dur_iso = str((vr.get("contentDetails") or {}).get("duration") or "")
+                dur = float(isodate.parse_duration(dur_iso).total_seconds())
+            except Exception:
+                continue
+            title = str(snip.get("title") or "").strip()
+            url = f"https://www.youtube.com/watch?v={vid}"
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
+                or vid in seen_vids
+                or url in seen_urls
+                or not (28.0 <= dur <= 210.0)
+                or not title
+                or title.casefold() in seen_titles
+                or is_clipper_hub_source(publisher_name, title, cid)
+                or is_ypp_unsafe_topic(title)
+                or _is_off_niche_title(title, require_sa_for_international=req_sa_intl)
+            ):
+                continue
+            stats = vr.get("statistics") or {}
+            pub_at = str(snip.get("publishedAt") or "").strip()
+            try:
+                age_h = max(2.0, (dt.datetime.now(dt.timezone.utc).timestamp() - dt.datetime.fromisoformat(pub_at.replace("Z", "+00:00")).timestamp()) / 3600.0) if pub_at else 72.0
+            except Exception:
+                age_h = 72.0
+            if pub_at and age_h > MAX_SHORT_AGE_DAYS * 24.0:
+                continue
+            seen_vids.add(vid)
+            view_cnt = int(stats.get("viewCount") or 0)
+            comment_cnt = int(stats.get("commentCount") or 0)
+            vph = view_cnt / age_h
+            viral_heat = vph * (1.0 + min(2.0, ((comment_cnt * 1000.0) / max(1000.0, view_cnt)) / 5.0))
+            channel_picks.append({
+                "vid": vid,
+                "search_anchor": title,
+                "publisher_hint": publisher_name,
+                "channel_id": cid,
+                "title": title,
+                "published_at": pub_at,
+                "primary": is_primary,
+                "view_count": view_cnt,
+                "views_per_hour": round(vph, 2),
+                "viral_heat": round(viral_heat, 2),
+                "age_hours": round(age_h, 1),
+                "source": "watchlist_live",
+            })
+
+        channel_picks.sort(
+            key=lambda r: (
+                1 if float(r.get("age_hours") or 72.0) <= 14.0 * 24.0 else 0,
+                float(r.get("viral_heat") or 0.0),
+                r.get("published_at") or "",
+            ),
+            reverse=True,
+        )
+        per_channel_cap = 4 if is_primary else 2
+        trimmed = channel_picks[:per_channel_cap]
+        if trimmed:
+            (primary_by_channel if is_primary else secondary_by_channel).append(trimmed)
+
+    def _round_robin(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        idx = 0
+        while True:
+            added = False
+            for grp in groups:
+                if idx < len(grp):
+                    out.append(grp[idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
+        return out
+
+    primary_by_channel.sort(key=lambda grp: grp[0].get("published_at") or "", reverse=True)
+    secondary_by_channel.sort(key=lambda grp: grp[0].get("published_at") or "", reverse=True)
+    watchlist_pool = [*_round_robin(primary_by_channel), *_round_robin(secondary_by_channel)]
+    trending_shorts = _discover_sa_trending_shorts(
+        yt,
+        seen_urls=seen_urls,
+        seen_titles=seen_titles,
+        seen_vids=seen_vids,
+        fire_topics=fire_topics,
+        max_results=12,
+    )
+    if trending_shorts:
+        combined = sorted(
+            [*trending_shorts, *watchlist_pool],
+            key=lambda r: (float(r.get("viral_heat") or 0.0), r.get("published_at") or ""),
+            reverse=True,
+        )
+        ch_counts: dict[str, int] = {}
+        capped: list[dict[str, Any]] = []
+        for item in combined:
+            ckey = str(item.get("channel_id") or item.get("publisher_hint") or item["vid"])
+            if ch_counts.get(ckey, 0) >= 2:
+                continue
+            ch_counts[ckey] = ch_counts.get(ckey, 0) + 1
+            capped.append(item)
+        candidates.extend(capped)
+    else:
+        candidates.extend(watchlist_pool)
+    return candidates[:max_candidates]
+
+
+_WHISPER_CACHE: dict[str, Any] = {}
+
+_SHORT_KNOWN_ENTITIES: tuple[tuple[str, str], ...] = (
+    ("open chats", "Open Chats"),
+    ("macg", "MacG"),
+    ("podcast and chill", "Podcast & Chill"),
+    ("l-tido", "L-Tido"),
+    ("cyan boujee", "Cyan Boujee"),
+    ("naqueeda", "Naqueeda"),
+    ("ghost hlubi", "Ghost Hlubi"),
+    ("seemah", "Seemah"),
+    ("spreading humours", "Spreading Humours"),
+    ("read the room", "Read The Room"),
+    ("new gen podcast", "New Gen Podcast"),
+    ("new gen", "New Gen"),
+    ("shebeshxt", "Shebeshxt"),
+    ("nota", "Nota Baloyi"),
+    ("lasizwe", "Lasizwe"),
+    ("penuel", "The Penuel Show"),
+    ("dj maphorisa", "DJ Maphorisa"),
+    ("kabza", "Kabza De Small"),
+    ("black coffee", "Black Coffee"),
+    ("minnie dlamini", "Minnie Dlamini"),
+    ("mawhoo", "MaWhoo"),
+    ("king oumar", "King Oumar"),
+    ("phiwe", "Phiwe"),
+    ("upclose za", "UpClose ZA"),
+    ("ngizwe", "Ngizwe Mchunu"),
+    ("baddies", "Baddies"),
+    ("amahle", "AmaHle"),
+)
+
+
+def _detect_whisper_runtime() -> tuple[str, str, int]:
+    """Select CUDA float16 when available (or explicitly requested), otherwise CPU int8."""
+    forced = str(os.environ.get("KLIPPINGSA_WHISPER_DEVICE") or "").strip().lower()
+    if forced == "cuda":
+        return ("cuda", "float16", 0)
+    if forced == "cpu":
+        return ("cpu", "int8", 4)
+    try:
+        import ctranslate2
+
+        if int(ctranslate2.get_cuda_device_count() or 0) > 0:
+            return ("cuda", "float16", 0)
+    except Exception:
+        pass
+    return ("cpu", "int8", 4)
+
+
+def _enrich_short_title(
+    headline: str,
+    *,
+    publisher: str = "",
+    source_title: str = "",
+) -> str:
+    """Ensure Shorts titles carry a recognizable SA show/entity anchor, strip clipper suffixes, and end with #Shorts."""
+    base = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or "")), flags=re.I).strip()
+    base = re.sub(
+        r"\s*\|\s*(?:Rewind\s+Streams(?:\s+RSA)?|Sip\s*&\s*Relax|Eish\s*Trends(?:\s*TV)?|"
+        r"Daily\s*Scoop|SA\s*Streams|SA['’]?s\s*Top\s*Ghost|SA\s*Clips|Mzansi\s*Clips)\b.*$",
+        "",
+        base,
+        flags=re.I,
+    ).strip()
+    base = base.rstrip(" |—–-:,")
+    if not base:
+        base = f"{publisher or 'Mzansi'} Highlight"
+
+    low_base = base.casefold()
+    has_entity = any(tok in low_base for tok, _ in _SHORT_KNOWN_ENTITIES)
+    show_prefix = ""
+    if not has_entity or re.match(r"^(?:why\s+(?:i|my)|(?:i|my)\s+)", low_base):
+        hay = f"{publisher} {source_title}".casefold()
+        for tok, canon in _SHORT_KNOWN_ENTITIES:
+            if tok in hay:
+                show_prefix = canon
+                break
+        if not show_prefix and publisher:
+            pub_clean = re.sub(r"\s+", " ", str(publisher)).strip()
+            if pub_clean and not is_clipper_hub_source(pub_clean):
+                show_prefix = pub_clean
+
+    if show_prefix and show_prefix.casefold() not in low_base:
+        candidate = f"{show_prefix}: {base}"
+    else:
+        candidate = base
+
+    if len(candidate) > 90:
+        clipped = candidate[:90]
+        if " " in clipped:
+            clipped = clipped.rsplit(" ", 1)[0]
+        candidate = clipped.strip().rstrip(" |—–-:,")
+    if "#shorts" not in candidate.casefold():
+        candidate = f"{candidate} #Shorts"[:100]
+    return candidate
+
+
+_SHORT_COMMERCIAL_MUSIC_RE = re.compile(
+    r"\b(?:official\s+(?:music\s+video|audio|lyric\s*video)|amapiano\s+mix|"
+    r"dj\s+(?:mix|set)|live\s+performance|cover\s+song|karaoke)\b",
+    re.IGNORECASE,
+)
+_SHORT_MUSIC_CUE_RE = re.compile(r"(?:\[\s*(?:music|singing|song|instrumental)\s*\]|\(\s*(?:music|singing)\s*\)|♪)", re.IGNORECASE)
+
+
+def _extract_short_subject_and_focus(clean_head: str, source_title: str, publisher: str) -> tuple[str, str]:
+    base_txt = clean_head or re.split(r"\s*[|—–]\s*", str(source_title or ""), 1)[0].strip() or str(publisher or "Mzansi")
+    base_txt = re.split(r"\s*[|—–]\s*", base_txt, 1)[0].strip()
+    entities = re.findall(r"\b[A-Z][A-Za-z0-9'’-]{1,18}(?:\s+[A-Z][A-Za-z0-9'’-]{1,18})?", base_txt)
+    stop_ent = {"the", "this", "that", "why", "who", "what", "how", "when", "watch", "live", "shorts", "mzansi", "south", "africa"}
+    picked_ent = ""
+    for ent in entities:
+        low = ent.casefold().strip()
+        if low in stop_ent or low.split()[0] in stop_ent:
+            continue
+        picked_ent = ent.strip()
+        break
+    if not picked_ent:
+        picked_ent = re.sub(r"\s+", " ", str(publisher or "Mzansi")).strip() or "Mzansi"
+
+    tokens = [
+        t for t in re.findall(r"[A-Za-z0-9'’-]+", base_txt)
+        if t.casefold() not in {"the", "a", "an", "to", "for", "of", "on", "in", "over", "about", "and", "with", "shorts"}
+    ]
+    ent_lows = {p.casefold() for p in picked_ent.split()}
+    focus_toks = [t for t in tokens if t.casefold() not in ent_lows][:3]
+    if not focus_toks:
+        src_toks = [
+            t for t in re.findall(r"[A-Za-z0-9'’-]+", str(source_title or ""))
+            if t.casefold() not in ent_lows and len(t) >= 3
+        ]
+        focus_toks = src_toks[:3]
+    return picked_ent[:20].strip(), " ".join(focus_toks)[:24].strip()
+
+
+def _trim_phrase_cap(text: str, max_len: int) -> str:
+    txt = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(txt) <= max_len:
+        return txt
+    cut = txt[:max_len].rsplit(" ", 1)[0].strip()
+    return cut if cut else txt[:max_len].strip()
+
+
+def _build_short_editorial_framing(
+    headline: str,
+    *,
+    publisher: str = "",
+    source_title: str = "",
+) -> dict[str, str]:
+    """Generate topic- & entity-specific editorial thesis + closing debate prompt for Shorts."""
+    clean_head = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or "")), flags=re.I).strip()
+    subject, focus = _extract_short_subject_and_focus(clean_head, source_title, publisher)
+    subj_up = subject.upper()
+    focus_up = focus.upper()
+    hay = f"{clean_head} {source_title}".casefold()
+
+    if any(k in hay for k in ("expose", "exposed", "receipt", "lied", "lie", "proof", "scam", "fake")):
+        lens = "RECEIPT CHECK"
+        debate_raw = f"DOES {subj_up} HAVE RECEIPTS? YES OR NO"
+    elif any(k in hay for k in ("clap back", "responds", "response", "react", "defends", "apolog")):
+        lens = "CLAPBACK CHECK"
+        debate_raw = f"WAS {subj_up}'S RESPONSE FAIR? COMMENT"
+    elif any(k in hay for k in ("arrest", "court", "jail", "lawsuit", "sue", "case", "police")):
+        lens = "CASE CHECK"
+        debate_raw = f"FAIR ON {subj_up} OR TOO FAR? COMMENT"
+    elif any(k in hay for k in ("beef", "feud", "clash", "attack", "fight", "shade", "callout", "calls out")):
+        lens = "FEUD BREAKDOWN"
+        debate_raw = f"DID {subj_up} CROSS THE LINE? COMMENT"
+    else:
+        lens = "CLAIM CHECK"
+        debate_raw = f"AGREE WITH {subj_up} ON {focus_up or 'THIS'}? COMMENT"
+
+    if focus_up:
+        thesis_cand = f"{subj_up}: {focus_up} • {lens}"
+        if len(thesis_cand) > 46:
+            thesis_cand = f"{subj_up} • {focus_up}"
+        if len(thesis_cand) > 46:
+            thesis_cand = f"{subj_up} • {lens}"
+    else:
+        thesis_cand = f"{subj_up} • {lens}"
+
+    return {
+        "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 46),
+        "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
+    }
+
+
+def _build_short_debate_cta(title: str, publisher: str) -> str:
+    clean_t = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(title or "")), flags=re.I).strip()
+    lead = clean_t.split("|", 1)[0].strip() if clean_t else (publisher or "this moment")
+    if len(lead) > 48:
+        lead = lead[:48].rsplit(" ", 1)[0].strip()
+    return (
+        f"Who's right in {lead}? Drop your verdict in the comments!\n"
+        "Subscribe to @klippingsa for daily South African pop-culture & creator breakdowns."
+    )
+
+
+def _validate_short_transformative_edl(
+    proj: dict[str, Any],
+    *,
+    title: str = "",
+    source_title: str = "",
+    max_music_tag_s: float = 4.0,
+) -> tuple[bool, str | None]:
+    """Ensure Shorts have genuine visual inserts, unique framing, and zero music/minor/ad-suitability violations."""
+    if not isinstance(proj, dict):
+        return False, "SHORT_MISSING_PROJECT"
+    inserts = [ins for ins in (proj.get("viral_inserts") or []) if isinstance(ins, dict)]
+    has_framing = bool(proj.get("short_editorial_thesis") and proj.get("short_debate_prompt"))
+    if not inserts:
+        return False, "SHORT_NO_TRANSFORMATIVE_VISUAL_EDIT"
+    if not has_framing:
+        return False, "SHORT_MISSING_EDITORIAL_FRAMING"
+
+    segs = [s for s in (proj.get("segments") or []) if isinstance(s, dict)]
+    text_parts = [str(title or ""), str(source_title or ""), str(proj.get("clip_headline") or "")]
+    music_tag_dur = 0.0
+    for seg in segs:
+        seg_txt = " ".join(
+            str(seg.get(k) or "")
+            for k in ("text", "evidence_quote", "narration_text")
+        )
+        text_parts.append(seg_txt)
+        words = seg.get("cut_words") or []
+        if isinstance(words, list) and words:
+            for w in words:
+                if not isinstance(w, dict):
+                    continue
+                wtok = str(w.get("text") or w.get("word") or "")
+                if _SHORT_MUSIC_CUE_RE.search(wtok):
+                    try:
+                        music_tag_dur += max(0.3, float(w.get("end", 0.0)) - float(w.get("start", 0.0)))
+                    except (TypeError, ValueError):
+                        music_tag_dur += 1.0
+        elif _SHORT_MUSIC_CUE_RE.search(seg_txt):
+            try:
+                seg_dur = max(0.0, float(seg.get("source_end", 0.0)) - float(seg.get("source_start", 0.0)))
+            except (TypeError, ValueError):
+                seg_dur = 0.0
+            music_tag_dur += seg_dur or 5.0
+
+    combined_blob = " ".join(p for p in text_parts if p).strip()
+    if is_ypp_unsafe_topic(combined_blob):
+        return False, "SHORT_YPP_AD_SUITABILITY_RISK"
+    if (
+        proj.get("has_copyrighted_music") is True
+        or _SHORT_COMMERCIAL_MUSIC_RE.search(f"{title} {source_title}")
+        or music_tag_dur > max_music_tag_s
+    ):
+        return False, "SHORT_COMMERCIAL_MUSIC_RISK"
+    return True, None
+
+
+def _extract_yt_vid_and_offset(
+    mp4_path: Path,
+    *,
+    vid: str = "",
+    time_offset_s: float = 0.0,
+) -> tuple[str, float]:
+    """Resolve an 11-char YouTube ID and slice offset from explicit args, parent meta.json, or path names."""
+    cand_vid = str(vid or "").strip()
+    eff_offset = float(time_offset_s or 0.0)
+    meta_path = mp4_path.parent / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{11}", cand_vid):
+                    for mk in ("source_id", "vid", "id", "video_id"):
+                        mval = str(meta_obj.get(mk) or "").strip()
+                        if re.fullmatch(r"[A-Za-z0-9_-]{11}", mval):
+                            cand_vid = mval
+                            break
+                if eff_offset == 0.0:
+                    eff_offset = float(meta_obj.get("source_time_offset") or meta_obj.get("start_s") or 0.0)
+        except Exception:
+            pass
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", cand_vid):
+        for raw_name in (mp4_path.stem, mp4_path.parent.name):
+            m_id = re.match(r"^(?:cloud_)?([A-Za-z0-9_-]{11})(?:$|[_.\-])", str(raw_name or "").strip())
+            if m_id:
+                cand_vid = m_id.group(1)
+                break
+    return (cand_vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand_vid) else ""), max(0.0, eff_offset)
+
+
+def _faster_whisper_transcribe(
+    mp4_path: Path,
+    media_sha: str,
+    storage: _CloudStorage,
+    *,
+    vid: str = "",
+    time_offset_s: float = 0.0,
+    max_duration_s: float | None = None,
+) -> dict[str, Any]:
+    from sources import klippingsa_groq_asr
+
+    fail_path = storage.output(
+        f"cache/asr/failures/{klippingsa_groq_asr.MODEL}/{klippingsa_groq_asr.POLICY}/{media_sha}.json"
+    )
+    if fail_path.is_file():
+        try:
+            fdata = json.loads(fail_path.read_text("utf-8"))
+            detail_s = str(fdata.get("http_detail") or "").strip()
+            detail_part = f" detail={detail_s!r}" if detail_s else ""
+            print(
+                f"[cloud] groq_fallback sha={media_sha[:12]} reason={fdata.get('failure_code')} http={fdata.get('http_status')}{detail_part}",
+                flush=True,
+            )
+        except Exception:
+            pass
+
+    cand_vid, eff_offset = _extract_yt_vid_and_offset(mp4_path, vid=vid, time_offset_s=time_offset_s)
+    if cand_vid:
+        try:
+            from tools.klippingsa_zero_budget_runner import fetch_youtube_json3_transcript
+
+            cookies_txt = os.environ.get("KLIPPINGSA_YT_COOKIES_TXT", "").strip()
+            j3_tr = fetch_youtube_json3_transcript(
+                cand_vid,
+                out_dir=storage.temp_dir / "json3_subs",
+                source_sha256=media_sha,
+                time_offset_s=eff_offset,
+                max_duration_s=max_duration_s,
+                cookies_txt=cookies_txt,
+            )
+            if isinstance(j3_tr, dict) and j3_tr.get("segments"):
+                print(
+                    f"[cloud] json3_asr_ok vid={cand_vid} words={len(j3_tr.get('words') or [])} "
+                    f"segs={len(j3_tr.get('segments') or [])} offset={eff_offset:.1f}s",
+                    flush=True,
+                )
+                return j3_tr
+        except Exception as j3_exc:
+            print(
+                f"[cloud] json3_asr_fallback vid={cand_vid} err={type(j3_exc).__name__}: {str(j3_exc)[:120]}",
+                flush=True,
+            )
+
+    from faster_whisper import WhisperModel
+
+    audio_cache = storage.output(f"temp/audio/cache/{media_sha}.flac")
+    src = audio_cache if audio_cache.is_file() else mp4_path
+    initial_prompt = (
+        "South African entertainment conversation: Cyan Boujee, MacG, Sol Phenduka, L-Tido, K.O, "
+        "Nota Baloyi, Sbusiso, Sfiso, Scorpio Siya, Skorpioen, Don Design, Somizi, AKA, Read The Room, "
+        "New Gen Podcast, Ghost Hlubi, Seemah, Lasizwe, Patrice Motsepe, NSFAS, "
+        "Naqueeda, Spreading Humours, King Oumar, Thato, chillers, MaWhoo, "
+        "Minnie Dlamini, Quinton Jones, Bazozwa, Black Coffee, UpClose ZA, Open Chats Podcast, "
+        "moer, moer him, broer, yokuthi, Gudzumela, popayi, res mommy, umkhaba, angithi, gava, grootman, segue."
+    )
+
+    def _run_whisper(cand_model: str) -> tuple[list[dict[str, Any]], int, str]:
+        w_dev, w_ctype, w_threads = _detect_whisper_runtime()
+        if cand_model in _WHISPER_CACHE:
+            model = _WHISPER_CACHE[cand_model]
+        else:
+            print(f"[cloud] whisper_init model={cand_model} device={w_dev} compute_type={w_ctype}", flush=True)
+            if w_dev == "cuda":
+                model = WhisperModel(cand_model, device="cuda", compute_type=w_ctype)
+            else:
+                model = WhisperModel(cand_model, device="cpu", compute_type=w_ctype, cpu_threads=w_threads)
+            _WHISPER_CACHE[cand_model] = model
+        segments_iter, info = model.transcribe(
+            str(src),
+            word_timestamps=True,
+            beam_size=2,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 450},
+            condition_on_previous_text=False,
+            initial_prompt=initial_prompt,
+        )
+        segs_out: list[dict[str, Any]] = []
+        word_cnt = 0
+        last_end = 0.0
+        for seg in segments_iter:
+            s0 = max(last_end, float(seg.start))
+            e0 = max(s0 + 0.02, float(seg.end))
+            words: list[dict[str, Any]] = []
+            for w in (seg.words or []):
+                tok = str(getattr(w, "word", "") or "")
+                if not tok.strip() or not re.search(r"[A-Za-z0-9]", tok):
+                    continue
+                ws = max(last_end, float(w.start))
+                we = max(ws + 0.01, float(w.end))
+                words.append({
+                    "word": tok,
+                    "text": tok,
+                    "start": round(ws, 3),
+                    "end": round(we, 3),
+                    "probability": round(float(getattr(w, "probability", 1.0) or 1.0), 4),
+                })
+                last_end = we
+            if words:
+                e0 = max(e0, words[-1]["end"])
+                segs_out.append({
+                    "start": round(s0, 3),
+                    "end": round(e0, 3),
+                    "text": str(seg.text or "").strip(),
+                    "words": words,
+                })
+                word_cnt += len(words)
+            last_end = max(last_end, e0)
+        return segs_out, word_cnt, str(getattr(info, "language", "en") or "en")
+
+    prefer_fast_base = os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1"
+    chosen_model_name = "base.en" if prefer_fast_base else "small.en"
+    segments: list[dict[str, Any]] = []
+    total_words = 0
+    detected_lang = "en"
+    try:
+        segments, total_words, detected_lang = _run_whisper(chosen_model_name)
+        if not prefer_fast_base and (total_words < 150 or len(segments) < 30):
+            print(
+                f"[cloud] whisper_low_coverage_fallback from=small.en to=base.en "
+                f"segments={len(segments)} words={total_words}",
+                flush=True,
+            )
+            chosen_model_name = "base.en"
+            segments, total_words, detected_lang = _run_whisper("base.en")
+    except Exception as m_exc:
+        print(f"[cloud] whisper_load_skip model={chosen_model_name} err={type(m_exc).__name__}", flush=True)
+        chosen_model_name = "base.en"
+        segments, total_words, detected_lang = _run_whisper("base.en")
+
+    class _LangInfo:
+        def __init__(self, lang: str) -> None:
+            self.language = lang
+
+    info = _LangInfo(detected_lang)
+    print(
+        f"[cloud] faster_whisper_done model={chosen_model_name} sha={media_sha[:12]} "
+        f"segments={len(segments)} words={total_words}",
+        flush=True,
+    )
+    return {
+        "source_sha256": media_sha,
+        "provider": "faster_whisper",
+        "model": chosen_model_name,
+        "language": getattr(info, "language", None) or "en",
+        "segments": segments,
+    }
+
+
+def _prepare_source_evidence(
+    vid: str,
+    *,
+    search_anchor: str,
+    publisher_hint: str,
+    storage: _CloudStorage,
+    persist: Path,
+    allowed_channel_ids: set[str] | None = None,
+    intl_restricted_channel_ids: set[str] | None = None,
+    allow_unlisted_seed: bool = False,
+    allow_discovered_sa: bool = False,
+) -> tuple[Path | None, str | None]:
+    from klippingsa_drama_research import require_hd_video
+    from sources import klippingsa_asr_polish, klippingsa_groq_asr
+
+    ev_dir = storage.output(f"research/creator_evidence/cloud_{vid}")
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    url = f"https://www.youtube.com/watch?v={vid}"
+    mp4_path = ev_dir / f"{vid}.mp4"
+    q_dir = persist / "queue" / vid
+    q_mp4 = q_dir / f"{vid}.mp4"
+    q_meta_path = q_dir / "meta.json"
+    q_polished = q_dir / f"{vid}.polished.json"
+
+    if q_mp4.is_file() and q_meta_path.is_file():
+        meta = json.loads(q_meta_path.read_text("utf-8"))
+        q_cid = str(meta.get("channel_id") or meta.get("publisher_id") or "").strip()
+        q_pub = str(meta.get("publisher") or meta.get("channel") or "").strip()
+        q_ttl = str(meta.get("public_title") or meta.get("title") or "").strip()
+        if is_corporate_copyright_source(q_pub, q_ttl, q_cid):
+            return None, f"blocked_copyright_network:{q_cid}:{q_pub}"
+        if is_clipper_hub_source(q_pub, q_ttl, q_cid):
+            return None, f"blocked_clipper_hub:{q_cid}:{q_pub}"
+        if is_ypp_unsafe_topic(q_ttl):
+            return None, f"blocked_ypp_unsafe_topic:{q_ttl[:80]}"
+        if not mp4_path.is_file():
+            shutil.copy2(q_mp4, mp4_path)
+    else:
+        cookies_txt = os.environ.get("KLIPPINGSA_YT_COOKIES_TXT", "").strip()
+        if not cookies_txt:
+            return None, "NEEDS_STAGED_QUEUE_OR_YT_COOKIES"
+        cookie_file = storage.temp_dir / f"yt_cookies_{os.getpid()}.txt"
+        cookie_file.write_text(cookies_txt + "\n", encoding="utf-8")
+        try:
+            os.chmod(cookie_file, 0o600)
+            common = [
+                "yt-dlp",
+                "--ignore-config",
+                "--no-cache-dir",
+                "--no-playlist",
+                "--force-ipv4",
+                "--socket-timeout",
+                "15",
+                "--retries",
+                "3",
+                "--js-runtimes",
+                "node",
+                "--remote-components",
+                "ejs:github",
+                "--cookies",
+                str(cookie_file),
+            ]
+            meta_proc = subprocess.run(
+                [*common, "--skip-download", "--dump-single-json", url],
+                capture_output=True,
+                text=True,
+                timeout=40,
+            )
+            if meta_proc.returncode != 0 or not meta_proc.stdout.strip():
+                err = (meta_proc.stderr or meta_proc.stdout or f"rc={meta_proc.returncode}").strip()[-220:]
+                return None, f"meta_failed:{err}"
+            meta = json.loads(meta_proc.stdout)
+            meta_cid = str(meta.get("channel_id") or "").strip()
+            meta_pub = str(meta.get("channel") or meta.get("uploader") or "").strip()
+            meta_ttl = str(meta.get("title") or "").strip()
+            if meta_cid in BLOCKED_CHANNEL_IDS or meta_pub.casefold() in BLOCKED_PUBLISHERS or is_corporate_copyright_source(meta_pub, meta_ttl, meta_cid):
+                ch_label = meta_pub or "unknown"
+                return None, f"blocked_foreign_channel:{meta_cid}:{ch_label}"
+            if is_clipper_hub_source(meta_pub, meta_ttl, meta_cid):
+                ch_label = meta_pub or "unknown"
+                return None, f"blocked_clipper_hub:{meta_cid}:{ch_label}"
+            if not allow_unlisted_seed and is_ypp_unsafe_topic(meta_ttl):
+                return None, f"blocked_ypp_unsafe_topic:{meta_ttl[:80]}"
+            allow_sa = bool(allow_unlisted_seed or allow_discovered_sa)
+            if allowed_channel_ids and not allow_sa and meta_cid not in allowed_channel_ids:
+                ch_label = meta_pub or "unknown"
+                return None, f"off_niche_channel:{meta_cid}:{ch_label}"
+            req_sa_intl = bool(intl_restricted_channel_ids and meta_cid in intl_restricted_channel_ids)
+            if not allow_unlisted_seed and (
+                _is_off_niche_title(str(meta.get("title") or ""), require_sa_for_international=req_sa_intl)
+                or _NON_CLIP_TRENDING_RE.search(str(meta.get("title") or ""))
+            ):
+                return None, f"off_niche_title:{meta.get('title')}"
+            dur = float(meta.get("duration") or 0)
+            if not (25.0 <= dur <= 210.0):
+                return None, f"duration_out_of_range:{dur}"
+            if not mp4_path.is_file():
+                dl_proc = subprocess.run(
+                    [
+                        *common,
+                        "-f",
+                        "bv*[height<=1920]+ba/b[ext=mp4]/b",
+                        "--merge-output-format",
+                        "mp4",
+                        "-o",
+                        str(mp4_path),
+                        url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=150,
+                )
+                if dl_proc.returncode != 0 or not mp4_path.is_file():
+                    err = (dl_proc.stderr or dl_proc.stdout or f"rc={dl_proc.returncode}").strip()[-220:]
+                    return None, f"download_failed:{err}"
+        finally:
+            try:
+                cookie_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    try:
+        require_hd_video(mp4_path)
+    except Exception as exc:
+        return None, f"hd_check_failed:{exc}"
+
+    media_sha = _file_sha(mp4_path)
+    polished_path = ev_dir / f"{media_sha[:16]}.polished.json"
+    if not polished_path.is_file() and q_polished.is_file():
+        try:
+            q_data = json.loads(q_polished.read_text("utf-8"))
+            if isinstance(q_data, dict) and q_data.get("segments"):
+                if not q_data.get("source_sha256"):
+                    q_data["source_sha256"] = media_sha
+                if q_data.get("source_sha256") == media_sha:
+                    polished_path.write_text(json.dumps(q_data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+    if not polished_path.is_file():
+        transcript = klippingsa_groq_asr.transcribe_with_fallback(
+            mp4_path,
+            storage,
+            local_fallback=lambda: _faster_whisper_transcribe(mp4_path, media_sha, storage, vid=vid),
+        )
+        if isinstance(transcript, dict) and not transcript.get("source_sha256"):
+            transcript["source_sha256"] = media_sha
+        polished_path.write_text(json.dumps(transcript, ensure_ascii=False), encoding="utf-8")
+
+    tr_sha = _file_sha(polished_path)
+    upload_date = str(meta.get("upload_date") or dt.date.today().strftime("%Y%m%d"))
+    pub_iso = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:8]}" if len(upload_date) == 8 and upload_date.isdigit() else dt.date.today().isoformat()
+    pub_at = str(meta.get("published_at") or f"{pub_iso}T00:00:00+00:00")
+    if isinstance(meta.get("timestamp"), (int, float)):
+        pub_at = dt.datetime.fromtimestamp(float(meta["timestamp"]), dt.timezone.utc).isoformat()
+
+    publisher = str(meta.get("publisher") or meta.get("channel") or meta.get("uploader") or publisher_hint or "MacG")
+    source_entry = {
+        "source_id": vid,
+        "url": url,
+        "publisher": publisher,
+        "publisher_id": meta.get("channel_id") or meta.get("publisher_id"),
+        "public_title": str(meta.get("public_title") or meta.get("title") or search_anchor),
+        "published": str(meta.get("published") or pub_iso),
+        "published_at": pub_at,
+        "source_time_offset": 0.0,
+        "path": str(mp4_path),
+        "media_sha256": media_sha,
+        "transcript_path": str(polished_path),
+        "transcript_sha256": tr_sha,
+    }
+    ev_path = ev_dir / "evidence.json"
+    ev_path.write_text(json.dumps({"sources": [source_entry], "attributed_sources": []}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return ev_path, None
+
+
+def _upload_and_publish_short(
+    *,
+    yt,
+    media_path: Path,
+    headline: str,
+    source_url: str,
+    publisher: str,
+    media_sha: str,
+    source_start: float,
+    source_end: float,
+    persist: Path,
+    source_title: str = "",
+) -> dict[str, Any]:
+    from googleapiclient.http import MediaFileUpload
+    from klippingsa_published_history import PublishedHistory
+
+    title = _enrich_short_title(headline, publisher=publisher, source_title=source_title)
+    short_cta = _build_short_debate_cta(title, publisher)
+    description = (
+        f"{short_cta}\n\n"
+        f"Clip Source & Commentary Subject: {publisher}\n"
+        f"{source_url}\n\n"
+        "#Shorts #KlippingSA #MzansiDrama #SouthAfrica #Mzansi"
+    )
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description,
+            "tags": ["Shorts", "KlippingSA", "SouthAfrica", "Mzansi", "SACelebs", "SAStreamers", publisher],
+            "categoryId": "24",
+        },
+        "status": {
+            "privacyStatus": "private",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(str(media_path), chunksize=-1, resumable=True, mimetype="video/mp4")
+    req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+    video_id = resp["id"]
+
+    status_obj = {}
+    for _ in range(36):
+        rows = yt.videos().list(part="snippet,status", id=video_id).execute().get("items") or []
+        if len(rows) != 1 or rows[0].get("snippet", {}).get("channelId") != CHANNEL_ID:
+            raise RuntimeError(f"Uploaded video destination mismatch: {video_id}")
+        status_obj = rows[0]["status"]
+        up_state = status_obj.get("uploadStatus")
+        if up_state == "processed":
+            break
+        if up_state in {"failed", "rejected", "deleted"}:
+            raise RuntimeError(f"YouTube processing failed: {up_state}")
+        time.sleep(5)
+    else:
+        raise RuntimeError("Timed out waiting for YouTube video processing")
+
+    clean_status = {
+        k: v
+        for k, v in status_obj.items()
+        if k in {"license", "embeddable", "publicStatsViewable", "selfDeclaredMadeForKids", "containsSyntheticMedia"}
+    }
+    yt.videos().update(
+        part="status",
+        body={"id": video_id, "status": {**clean_status, "privacyStatus": "public"}},
+    ).execute()
+
+    verify_rows: list[dict[str, Any]] = []
+    for _ in range(6):
+        verify_rows = yt.videos().list(part="snippet,status", id=video_id).execute().get("items") or []
+        if len(verify_rows) == 1 and verify_rows[0]["status"].get("privacyStatus") == "public":
+            break
+        time.sleep(3)
+    if len(verify_rows) != 1 or verify_rows[0]["status"].get("privacyStatus") != "public":
+        raise RuntimeError(f"Public promotion readback failed for {video_id}")
+
+    public_at = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).isoformat()
+    receipt = {
+        "status": "VERIFIED_PUBLIC",
+        "video_id": video_id,
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "shorts_url": f"https://www.youtube.com/shorts/{video_id}",
+        "channel_id": CHANNEL_ID,
+        "title": title,
+        "media_sha256": media_sha,
+        "source_url": source_url,
+        "source_window": [source_start, source_end],
+        "public_at": public_at,
+    }
+    persist_state = persist / "state"
+    persist_state.mkdir(parents=True, exist_ok=True)
+    history = PublishedHistory(persist_state / "published_history.sqlite3")
+    history.record_public(receipt, source_id=source_url, start=source_start, end=source_end)
+    return receipt
+
+
+RECENT_HOLD_TTL_SECONDS = 72 * 3600
+
+
+def _load_recent_holds(persist: Path, *, now_ts: float | None = None) -> dict[str, dict[str, Any]]:
+    now = time.time() if now_ts is None else float(now_ts)
+    holds_path = persist / "state/recent_holds.json"
+    holds: dict[str, dict[str, Any]] = {}
+    if holds_path.is_file():
+        try:
+            raw = json.loads(holds_path.read_text("utf-8"))
+            if isinstance(raw, dict):
+                for vid, row in raw.items():
+                    if isinstance(row, dict) and (now - float(row.get("ts") or 0)) <= RECENT_HOLD_TTL_SECONDS:
+                        holds[str(vid)] = row
+        except Exception:
+            pass
+    else:
+        latest_path = persist / "state/latest_run.json"
+        if latest_path.is_file():
+            try:
+                latest = json.loads(latest_path.read_text("utf-8"))
+                stamp_str = str(latest.get("timestamp_utc") or "").strip()
+                base_ts = now
+                if stamp_str:
+                    base_ts = dt.datetime.strptime(stamp_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+                if (now - base_ts) <= RECENT_HOLD_TTL_SECONDS:
+                    for att in latest.get("attempts") or []:
+                        if isinstance(att, dict) and att.get("status") == "HOLD" and att.get("vid"):
+                            holds[str(att["vid"])] = {
+                                "ts": base_ts,
+                                "reason": att.get("reason") or att.get("stage"),
+                                "av_score": att.get("av_score"),
+                            }
+            except Exception:
+                pass
+    return holds
+
+
+def _record_recent_hold(
+    persist: Path,
+    holds: dict[str, dict[str, Any]],
+    *,
+    vid: str,
+    reason: Any,
+    av_score: Any = None,
+    now_ts: float | None = None,
+) -> None:
+    now = time.time() if now_ts is None else float(now_ts)
+    holds[vid] = {
+        "ts": now,
+        "reason": str(reason or "HOLD"),
+        "av_score": av_score,
+    }
+    holds_path = persist / "state/recent_holds.json"
+    holds_path.parent.mkdir(parents=True, exist_ok=True)
+    holds_path.write_text(json.dumps(holds, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _is_yt_bot_check_error(reason: Any) -> bool:
+    low = str(reason or "").casefold()
+    return any(
+        needle in low
+        for needle in (
+            "exporting-youtube-cookies",
+            "sign in to confirm",
+            "not a bot",
+            "needs_yt_cookies",
+            "needs_staged_queue_or_yt_cookies",
+        )
+    )
+
+
+def _flush_run_report(
+    *,
+    persist: Path,
+    stamp: str,
+    dry_run: bool,
+    published_receipt: dict[str, Any] | None,
+    attempts: list[dict[str, Any]],
+    creds=None,
+    vol_token: Path | None = None,
+    neural_summary: dict[str, Any] | None = None,
+    final: bool = False,
+) -> dict[str, Any]:
+    bot_alert = (
+        final
+        and published_receipt is None
+        and any(_is_yt_bot_check_error((a or {}).get("reason")) for a in (attempts or []))
+    )
+    run_report = {
+        "timestamp_utc": stamp,
+        "channel_id": CHANNEL_ID,
+        "dry_run": dry_run,
+        "published": published_receipt,
+        "attempts": attempts,
+        **({"alert_code": "YT_BOT_CHECK_OR_QUEUE_EMPTY"} if bot_alert else {}),
+        **({"neural_director": neural_summary} if neural_summary else {}),
+    }
+    if bot_alert:
+        print(
+            "::error title=KlippingSA Shorts Queue Empty / YouTube Bot Check::"
+            "All live candidates hit YouTube bot check and Kaggle queue had no publishable Short. "
+            "Check local PC feeder (KlippingSA_External_Feeder).",
+            flush=True,
+        )
+    report_dir = persist / "runs" / stamp
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / "live_receipt.json").write_text(json.dumps(run_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    latest_path = persist / "state/latest_run.json"
+    latest_path.parent.mkdir(parents=True, exist_ok=True)
+    latest_path.write_text(json.dumps(run_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if creds and vol_token is not None and creds.to_json():
+        vol_token.parent.mkdir(parents=True, exist_ok=True)
+        vol_token.write_text(creds.to_json(), encoding="utf-8")
+    return run_report
+
+
+def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+    storage = _patch_cloud_runtime()
+    persist = PERSIST_ROOT
+    state_dir = persist / "state"
+    import klippingsa_neural_director as nd
+    import klippingsa_story_first as story_first
+    from sources.klippingsa_trace_short import review_short
+
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    t0 = time.monotonic()
+    print(f"[cloud] cycle_start stamp={stamp} work_root={storage.data_root} persist_root={persist}", flush=True)
+
+    yt, creds, vol_token, ch_item = _youtube_client(persist)
+    gem_key_boot = str(os.environ.get("KLIPPINGSA_PAID_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    clipped_dna = nd.study_clipped_sa_channel(yt, state_dir, api_key=gem_key_boot)
+    yt_sync_res = nd.sync_youtube_performance_rewards(yt, CHANNEL_ID, state_dir, dna=clipped_dna)
+    director = nd.KlippingSANeuralDirector(state_dir, dna=clipped_dna)
+    neural_summary: dict[str, Any] = {
+        "clipped_sa_dna_samples": int(clipped_dna.get("sample_count") or 0),
+        "yt_rewards_synced": yt_sync_res,
+        "director_episodes": director.editorial_mlp.episodes,
+    }
+    if not dry_run and not seed_video_id:
+        hours_since = _hours_since_last_public_upload(yt, ch_item)
+        if hours_since is not None and hours_since < 3.0:
+            print(f"[cloud] cooldown_skip hours_since_last_public={hours_since:.2f} (< 3.0h)", flush=True)
+            return _flush_run_report(
+                persist=persist,
+                stamp=stamp,
+                dry_run=dry_run,
+                published_receipt={
+                    "status": "SKIPPED_COOLDOWN",
+                    "hours_since_last_public": round(hours_since, 2),
+                },
+                attempts=[],
+                creds=creds,
+                vol_token=vol_token,
+            )
+    seen_urls, seen_titles = _already_published_sources(yt, ch_item, persist)
+    recent_holds = _load_recent_holds(persist)
+    has_cookies = bool(os.environ.get("KLIPPINGSA_YT_COOKIES_TXT", "").strip())
+    watchlist = _load_watchlist()
+    allowed_channel_ids = {cfg["channel_id"] for cfg in watchlist.values()}
+    intl_restricted_channel_ids = {
+        cfg["channel_id"]
+        for cfg in watchlist.values()
+        if cfg.get("require_sa_for_international_titles")
+    }
+    queued = _discover_queued_candidates(
+        persist,
+        seen_urls=seen_urls,
+        seen_titles=seen_titles,
+        seed_video_id=seed_video_id,
+    )
+    live = (
+        _discover_fresh_candidates(
+            yt,
+            seen_urls=seen_urls,
+            seen_titles=seen_titles,
+            seed_video_id=seed_video_id,
+            max_candidates=18,
+        )
+        if has_cookies or not queued
+        else []
+    )
+    primary, backup = (live, queued) if has_cookies else (queued, live)
+    candidates: list[dict[str, Any]] = []
+    picked_vids: set[str] = set()
+    for c in (*primary, *backup):
+        if c["vid"] not in picked_vids:
+            picked_vids.add(c["vid"])
+            candidates.append(c)
+
+    if seed_video_id:
+        seeded = [c for c in candidates if c["vid"] == seed_video_id]
+        candidates = seeded[:1] if seeded else candidates[:4]
+    elif recent_holds:
+        candidates.sort(key=lambda c: 1 if c["vid"] in recent_holds else 0)
+
+    mode_label = "live_first" if has_cookies else "queue_first"
+    pool_summary = [
+        f"{c['vid']}({c.get('publisher_hint')}:{(c.get('title') or c.get('search_anchor') or '')[:32]})"
+        for c in candidates
+    ]
+    print(
+        f"[cloud] mode={mode_label} live_candidates={len(live)} queue_backup={len(queued)} "
+        f"recent_holds={len(recent_holds)} pool={pool_summary} elapsed={time.monotonic()-t0:.1f}s",
+        flush=True,
+    )
+
+    attempts: list[dict[str, Any]] = []
+    published_receipt: dict[str, Any] | None = None
+    render_attempts = 0
+    selection_attempts = 0
+    acquire_attempts = 0
+
+    for cand in candidates:
+        if (
+            render_attempts >= 5
+            or selection_attempts >= 8
+            or acquire_attempts >= 14
+            or (time.monotonic() - t0) >= 1200.0
+        ):
+            break
+        vid = cand["vid"]
+        c_t0 = time.monotonic()
+        print(f"[cloud] acquire_start vid={vid}", flush=True)
+        try:
+            acquire_attempts += 1
+            ev_path, acq_reason = _prepare_source_evidence(
+                vid,
+                search_anchor=cand["search_anchor"],
+                publisher_hint=cand["publisher_hint"],
+                storage=storage,
+                persist=persist,
+                allowed_channel_ids=allowed_channel_ids,
+                intl_restricted_channel_ids=intl_restricted_channel_ids,
+                allow_unlisted_seed=bool(seed_video_id and vid == seed_video_id),
+                allow_discovered_sa=bool(cand.get("allow_discovered_sa")),
+            )
+            print(f"[cloud] acquire_done vid={vid} ok={ev_path is not None} reason={acq_reason} elapsed={time.monotonic()-c_t0:.1f}s", flush=True)
+            if ev_path is None:
+                attempts.append({"vid": vid, "stage": "acquire", "status": "SKIP", "reason": acq_reason})
+                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
+                continue
+
+            ev_data = json.loads(ev_path.read_text("utf-8"))
+            src0 = ev_data["sources"][0]
+            pub_date = str(src0.get("published") or dt.date.today().isoformat())
+            trace = {
+                "topic": cand["search_anchor"],
+                "search_anchor": cand["search_anchor"],
+                "short_context_label": f"Credit: {src0['publisher']} | {pub_date}",
+                "queries": [{"match_terms": []}],
+                "source_checks": [{"report_path": str(ev_path)}],
+            }
+
+            def _in_container_editor(root, *, manifest, config):
+                if isinstance(manifest, dict):
+                    for p in manifest.get("projects") or []:
+                        if isinstance(p, dict) and p.get("kind") == "short":
+                            framing = _build_short_editorial_framing(
+                                str(p.get("clip_headline") or cand["search_anchor"] or ""),
+                                publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),
+                                source_title=str(src0.get("public_title") or ""),
+                            )
+                            p.setdefault("short_editorial_thesis", framing["short_editorial_thesis"])
+                            p.setdefault("short_debate_prompt", framing["short_debate_prompt"])
+                return story_first.run(
+                    root,
+                    manifest=manifest,
+                    config={**config, "output_root": "renders", "render": {**(config.get("render") or {}), "encoder_threads": 4}},
+                )
+
+            selection_attempts += 1
+            print(f"[cloud] review_short_start vid={vid}", flush=True)
+            res = review_short(APP_ROOT, trace, editor=_in_container_editor)
+            rendered = res.get("rendered") or []
+            if rendered:
+                render_attempts += 1
+            qr = res.get("quality_review") or {}
+            qr_media0 = (qr.get("media") or [{}])[0] if isinstance(qr.get("media"), list) and qr.get("media") else {}
+            mm = qr_media0.get("multimodal_review") or {}
+            av_score = mm.get("total")
+            qr_findings = qr.get("findings") or []
+            hold_reason = (
+                res.get("reason")
+                or res.get("source_led_issue")
+                or mm.get("reason")
+                or (", ".join(str(f.get("code") or f.get("message") or "") for f in qr_findings if isinstance(f, dict)) or None)
+            )
+            print(
+                f"[cloud] review_short_done vid={vid} status={res.get('status')} ready={res.get('production_ready')} "
+                f"av_score={av_score} mm_status={mm.get('status')} reason={hold_reason} elapsed={time.monotonic()-c_t0:.1f}s",
+                flush=True,
+            )
+            if not rendered or res.get("production_ready") is not True:
+                attempts.append({
+                    "vid": vid,
+                    "stage": "render_or_av",
+                    "status": res.get("status"),
+                    "reason": hold_reason,
+                    "av_score": av_score,
+                    "mm_attempts": mm.get("attempts"),
+                })
+                _record_recent_hold(persist, recent_holds, vid=vid, reason=hold_reason, av_score=av_score)
+                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
+                continue
+
+            run_dir = Path(res["run_dir"])
+            edl = json.loads((run_dir / "edl.json").read_text("utf-8"))
+            proj = edl["projects"][0]
+            seg0 = proj["segments"][0]
+            trans_ok, trans_reason = _validate_short_transformative_edl(
+                proj,
+                title=str(proj.get("clip_headline") or cand.get("search_anchor") or ""),
+                source_title=str(src0.get("public_title") or ""),
+            )
+            if not trans_ok:
+                attempts.append({"vid": vid, "stage": "transformative_short_gate", "status": "HOLD", "reason": trans_reason})
+                _record_recent_hold(persist, recent_holds, vid=vid, reason=trans_reason, av_score=av_score)
+                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
+                continue
+            min_av_score = float(os.environ.get("SA_BOT_KLIPPINGSA_HARSH_AV_MIN_SCORE") or 70)
+            if float(av_score or 0) < min_av_score:
+                fail_tag = f"harsh_av_below_{int(min_av_score)}"
+                attempts.append({"vid": vid, "stage": "harsh_av_score", "status": "HOLD", "av_score": av_score})
+                _record_recent_hold(persist, recent_holds, vid=vid, reason=fail_tag, av_score=av_score)
+                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
+                continue
+
+            media_path = Path(rendered[0]["path"])
+            media_sha = str(rendered[0]["sha256"])
+            import klippingsa_external_watchdog as _short_wd
+
+            short_wd_res = _short_wd.audit_rendered_short_video(
+                media_path,
+                title=str(proj.get("clip_headline") or src0.get("public_title") or ""),
+                publisher=str(src0.get("publisher") or ""),
+                source_title=str(src0.get("public_title") or ""),
+                temp_dir=storage.temp_dir,
+            )
+            if (
+                not short_wd_res.get("passed")
+                and short_wd_res.get("failure_codes") != ["WATCHDOG_AUDIT_UNAVAILABLE"]
+            ):
+                wd_reason = "SHORT_WATCHDOG_REJECT:" + ",".join(short_wd_res.get("failure_codes") or ["REJECTED"])
+                attempts.append({
+                    "vid": vid,
+                    "stage": "short_external_watchdog",
+                    "status": "HOLD",
+                    "reason": wd_reason,
+                    "av_score": av_score,
+                    "watchdog_score": short_wd_res.get("watchability_score"),
+                })
+                _record_recent_hold(persist, recent_holds, vid=vid, reason=wd_reason, av_score=av_score)
+                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
+                continue
+            try:
+                preview_path = persist / "state/latest_short_preview.jpg"
+                preview_path.parent.mkdir(parents=True, exist_ok=True)
+                dur_s = max(5.0, float(rendered[0].get("duration_seconds") or float(seg0["source_end"]) - float(seg0["source_start"]) or 30.0))
+                t1 = min(1.5, dur_s * 0.2)
+                t2 = min(max(t1 + 1.0, dur_s * 0.5), max(1.0, dur_s - 0.5))
+                ins_list = proj.get("viral_inserts") or []
+                ins_t = (
+                    float(ins_list[0].get("start", 0.0)) + 0.8
+                    if ins_list and isinstance(ins_list[0], dict) and ins_list[0].get("start") is not None
+                    else dur_s * 0.7
+                )
+                t3 = min(max(0.5, ins_t), max(1.0, dur_s - 0.4))
+                tile_tmp = storage.temp_dir / f"preview_frames_{vid}_{stamp}"
+                tile_tmp.mkdir(parents=True, exist_ok=True)
+                panels: list[Path] = []
+                for p_idx, ts_val in enumerate((t1, t2, t3)):
+                    panel = tile_tmp / f"p{p_idx}.png"
+                    p_proc = subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-ss", f"{ts_val:.2f}", "-i", str(media_path), "-frames:v", "1", "-vf", "scale=540:-2", str(panel)],
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    if p_proc.returncode == 0 and panel.is_file():
+                        panels.append(panel)
+                if len(panels) == 3:
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-i", str(panels[0]), "-i", str(panels[1]), "-i", str(panels[2]),
+                            "-filter_complex", "[0:v][1:v][2:v]hstack=inputs=3[out]",
+                            "-map", "[out]", "-q:v", "3", str(preview_path),
+                        ],
+                        capture_output=True,
+                        timeout=30,
+                    )
+            except Exception:
+                pass
+            if dry_run:
+                published_receipt = {
+                    "status": "DRY_RUN_READY",
+                    "vid": vid,
+                    "av_score": av_score,
+                    "headline": proj.get("clip_headline"),
+                    "publisher": src0.get("publisher"),
+                    "channel_id": src0.get("publisher_id"),
+                    "source_title": src0.get("public_title"),
+                    "media_path": str(media_path),
+                }
+                director.record_render_feedback(source_vid=vid, av_score=av_score, production_ready=True)
+                break
+
+            print(f"[cloud] upload_start vid={vid} av_score={av_score} headline={proj.get('clip_headline')}", flush=True)
+            published_receipt = _upload_and_publish_short(
+                yt=yt,
+                media_path=media_path,
+                headline=str(proj.get("clip_headline") or src0.get("public_title") or ""),
+                source_url=src0["url"],
+                publisher=src0["publisher"],
+                media_sha=media_sha,
+                source_start=float(seg0["source_start"]),
+                source_end=float(seg0["source_end"]),
+                persist=persist,
+                source_title=str(src0.get("public_title") or ""),
+            )
+            published_receipt["av_score"] = av_score
+            published_receipt["source_vid"] = vid
+            published_receipt["publisher"] = src0.get("publisher")
+            published_receipt["channel_id"] = src0.get("publisher_id")
+            published_receipt["source_title"] = src0.get("public_title")
+            published_receipt["headline"] = proj.get("clip_headline")
+            director.record_render_feedback(
+                source_vid=vid,
+                published_video_id=published_receipt.get("video_id"),
+                av_score=av_score,
+                production_ready=True,
+            )
+            print(f"[cloud] upload_done vid={vid} shorts_url={published_receipt.get('shorts_url')} elapsed={time.monotonic()-c_t0:.1f}s", flush=True)
+            break
+        except Exception as exc:
+            print(f"[cloud] exception vid={vid} err={type(exc).__name__}: {str(exc)[:220]}", flush=True)
+            attempts.append({"vid": vid, "stage": "exception", "error": f"{type(exc).__name__}: {str(exc)[:220]}"})
+            _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token, neural_summary=neural_summary)
+            continue
+
+    return _flush_run_report(
+        persist=persist,
+        stamp=stamp,
+        dry_run=dry_run,
+        published_receipt=published_receipt,
+        attempts=attempts,
+        creds=creds,
+        vol_token=vol_token,
+        neural_summary=neural_summary,
+        final=True,
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run one KlippingSA cloud cycle in GitHub Actions / Linux.")
+    parser.add_argument("--seed-video-id", default="", help="Optional specific source video ID to prioritize")
+    parser.add_argument("--dry-run", action="store_true", help="Render and AV-review without uploading to YouTube")
+    args = parser.parse_args()
+    seed = args.seed_video_id.strip() or None
+    report = execute_cloud_cycle(seed_video_id=seed, dry_run=args.dry_run)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report.get("alert_code") == "YT_BOT_CHECK_OR_QUEUE_EMPTY":
+        raise SystemExit(2)

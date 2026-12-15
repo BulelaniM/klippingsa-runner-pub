@@ -1,0 +1,181 @@
+{
+  "title": "KlippingSA Phase 3 motion continuity A/B render validation",
+  "scope": "One synthetic panorama source, encoded once and rendered with the real short_reframe.motion_expression helper. Flag off uses raw observations + linear interpolation. Flag on uses stabilize_keyframes + smoothstep interpolation. Same source and duration, actual FFmpeg rendered, full decoded both outputs.",
+  "environment": {
+    "python": "3.13.5",
+    "ffmpeg": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers"
+  },
+  "source": {
+    "duration_s": 4.0,
+    "width": 960,
+    "height": 540,
+    "fps": "30/1",
+    "codec": "h264",
+    "file": "synthetic_panorama_source.mp4",
+    "sha256": "b25fc99be93152d6b3fff4de51d40f90163256aaa996ebecf49078028645d9c9"
+  },
+  "flag_off": {
+    "file": "motion_off_linear.mp4",
+    "duration_s": 4.0,
+    "width": 360,
+    "height": 640,
+    "fps": "30/1",
+    "codec": "h264",
+    "full_decode_pass": true,
+    "metrics": {
+      "frames_decoded": 120,
+      "adjacent_frame_x_shift_px_mean_abs": 13.299507068949353,
+      "adjacent_frame_x_shift_px_p95_abs": 35.642209416452545,
+      "adjacent_frame_x_shift_px_max_abs": 79.02932412612643,
+      "x_shift_change_px_mean_abs": 3.8445589084223513,
+      "x_shift_change_px_p95_abs": 25.971356443252304,
+      "x_shift_acceleration_proxy_mean_abs": 5.6789251192582215,
+      "x_shift_acceleration_proxy_p95_abs": 42.97937279340296,
+      "phase_correlation_response_mean": 0.7866789097179956,
+      "phase_correlation_response_p05": 0.5575928392757973
+    },
+    "motion_expression": "if(lt(t\\,0.5500)\\,(0.24000+(0.45000)*(t-0.0000)/0.5500)\\,if(lt(t\\,0.6300)\\,(0.69000+(-0.49000)*(t-0.5500)/0.0800)\\,if(lt(t\\,1.1500)\\,(0.20000+(0.61000)*(t-0.6300)/0.5200)\\,if(lt(t\\,1.9000)\\,(0.81000+(-0.44000)*(t-1.1500)/0.7500)\\,if(lt(t\\,2.0500)\\,(0.37000+(0.49000)*(t-1.9000)/0.1500)\\,if(lt(t\\,2.8000)\\,(0.86000+(-0.58000)*(t-2.0500)/0.7500)\\,if(lt(t\\,3.0500)\\,(0.28000+(0.62000)*(t-2.8000)/0.2500)\\,if(lt(t\\,3.6500)\\,(0.90000+(-0.46000)*(t-3.0500)/0.6000)\\,if(lt(t\\,4.0000)\\,(0.44000+(0.06000)*(t-3.6500)/0.3500)\\,0.50000)))))))))",
+    "keyframes": [
+      {
+        "t": 0.0,
+        "x": 0.24,
+        "y": 0.5
+      },
+      {
+        "t": 0.55,
+        "x": 0.69,
+        "y": 0.48
+      },
+      {
+        "t": 0.63,
+        "x": 0.2,
+        "y": 0.52
+      },
+      {
+        "t": 1.15,
+        "x": 0.81,
+        "y": 0.5
+      },
+      {
+        "t": 1.9,
+        "x": 0.37,
+        "y": 0.53
+      },
+      {
+        "t": 2.05,
+        "x": 0.86,
+        "y": 0.49
+      },
+      {
+        "t": 2.8,
+        "x": 0.28,
+        "y": 0.51
+      },
+      {
+        "t": 3.05,
+        "x": 0.9,
+        "y": 0.5
+      },
+      {
+        "t": 3.65,
+        "x": 0.44,
+        "y": 0.48
+      },
+      {
+        "t": 4.0,
+        "x": 0.5,
+        "y": 0.5
+      }
+    ]
+  },
+  "flag_on": {
+    "file": "motion_on_stabilized_smoothstep.mp4",
+    "duration_s": 4.0,
+    "width": 360,
+    "height": 640,
+    "fps": "30/1",
+    "codec": "h264",
+    "full_decode_pass": true,
+    "metrics": {
+      "frames_decoded": 120,
+      "adjacent_frame_x_shift_px_mean_abs": 1.9851759137363623,
+      "adjacent_frame_x_shift_px_p95_abs": 4.990323100791483,
+      "adjacent_frame_x_shift_px_max_abs": 5.007248987703662,
+      "x_shift_change_px_mean_abs": 0.6731282693430933,
+      "x_shift_change_px_p95_abs": 1.980522290680273,
+      "x_shift_acceleration_proxy_mean_abs": 1.0809787822748107,
+      "x_shift_acceleration_proxy_p95_abs": 2.884509347037493,
+      "phase_correlation_response_mean": 0.954669454482012,
+      "phase_correlation_response_p05": 0.8647518421146605
+    },
+    "motion_expression": "if(lt(t\\,0.5500)\\,(0.24000+(0.13750)*((((t-0.0000)/0.5500))*(((t-0.0000)/0.5500))*(3-2*(((t-0.0000)/0.5500)))))\\,if(lt(t\\,1.1500)\\,(0.37750+(0.15000)*((((t-0.5500)/0.6000))*(((t-0.5500)/0.6000))*(3-2*(((t-0.5500)/0.6000)))))\\,if(lt(t\\,1.9000)\\,(0.52750+(-0.07613)*((((t-1.1500)/0.7500))*(((t-1.1500)/0.7500))*(3-2*(((t-1.1500)/0.7500)))))\\,if(lt(t\\,2.0500)\\,(0.45137+(0.03750)*((((t-1.9000)/0.1500))*(((t-1.9000)/0.1500))*(3-2*(((t-1.9000)/0.1500)))))\\,if(lt(t\\,2.8000)\\,(0.48887+(-0.10387)*((((t-2.0500)/0.7500))*(((t-2.0500)/0.7500))*(3-2*(((t-2.0500)/0.7500)))))\\,if(lt(t\\,3.0500)\\,(0.38500+(0.06250)*((((t-2.8000)/0.2500))*(((t-2.8000)/0.2500))*(3-2*(((t-2.8000)/0.2500)))))\\,if(lt(t\\,3.6500)\\,(0.44750+(0.03800)*((((t-3.0500)/0.6000))*(((t-3.0500)/0.6000))*(3-2*(((t-3.0500)/0.6000)))))\\,if(lt(t\\,4.0000)\\,(0.48550+(0.01450)*((((t-3.6500)/0.3500))*(((t-3.6500)/0.3500))*(3-2*(((t-3.6500)/0.3500)))))\\,0.50000))))))))",
+    "stabilized_keyframes": [
+      {
+        "t": 0.0,
+        "x": 0.24,
+        "y": 0.5
+      },
+      {
+        "t": 0.55,
+        "x": 0.3775,
+        "y": 0.5
+      },
+      {
+        "t": 1.15,
+        "x": 0.5275,
+        "y": 0.50262
+      },
+      {
+        "t": 1.9,
+        "x": 0.45137,
+        "y": 0.52387
+      },
+      {
+        "t": 2.05,
+        "x": 0.48887,
+        "y": 0.49525
+      },
+      {
+        "t": 2.8,
+        "x": 0.385,
+        "y": 0.50738
+      },
+      {
+        "t": 3.05,
+        "x": 0.4475,
+        "y": 0.49913
+      },
+      {
+        "t": 3.65,
+        "x": 0.4855,
+        "y": 0.4835
+      },
+      {
+        "t": 4.0,
+        "x": 0.5,
+        "y": 0.5
+      }
+    ]
+  },
+  "comparison_pct_change_on_vs_off": {
+    "mean_abs_x_shift": -85.07,
+    "p95_abs_x_shift": -86.0,
+    "max_abs_x_shift": -93.66,
+    "mean_abs_change_in_x_shift": -82.49,
+    "mean_abs_acceleration_proxy": -80.97
+  },
+  "acceptance": {
+    "same_source": true,
+    "both_duration_s": 4.0,
+    "both_canvas": "360x640",
+    "both_30fps": true,
+    "full_decode_pass_both": true,
+    "motion_changes_with_flag": true
+  },
+  "limitations": [
+    "Synthetic panorama pattern only; not a real person or production story.",
+    "Phase correlation is a movement proxy and can be affected by repeated patterns; the source includes multiple labeled landmarks to reduce ambiguity.",
+    "The stabilized motion is substantially slower; this tradeoff requires editorial review on real content.",
+    "Still requires Windows 11/Python 3.11 A/B render using the same real saved plan before production acceptance."
+  ]
+}

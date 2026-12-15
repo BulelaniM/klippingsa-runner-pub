@@ -1,0 +1,524 @@
+--- a/bot_editorial_pro.py
++++ b/bot_editorial_pro.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-sa_viral_bot v3: private-first, evidence-led South African video production pipeline.
++sa_viral_bot v4: private-first, evidence-led South African video production pipeline.
+ 
+     python bot.py doctor   # checks everything is installed and working
+     python bot.py auth     # one-time YouTube login
+@@ -16,18 +16,23 @@
+     import edge_tts
+ except ImportError:  # optional: other TTS engines can still work without edge-tts
+     edge_tts = None
+-import csv, errno
++import csv, errno, hashlib
+ import datetime, json, os, re, shutil, subprocess, sys, textwrap, time, traceback, urllib.request
+ from difflib import SequenceMatcher
+ from pathlib import Path
+ 
+ try:
++    import editorial_vision
++except Exception:  # visual intelligence remains optional on minimal deployments
++    editorial_vision = None
++
++try:
+     from pydantic import BaseModel
+ except ImportError:  # only for offline self-test; real runs have pydantic via google-genai
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "3.0"
++PIPELINE_VERSION = "4.0"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+@@ -35,6 +40,11 @@
+     "caption_langs": "en.*", "cookies_browser": "",
+     "long_target_seconds": 540, "make_long": True, "make_short": True,
+     "burn_captions": True, "thumbnail": True,
++    "visual_analysis": True, "visual_scan_mode": "keyframes", "visual_sample_interval_seconds": 0.75, "make_contact_sheets": True,
++    "contact_sheet_max_frames": 48, "face_aware_punch_ins": True,
++    "avoid_duplicate_source_captions": True, "subtitle_detection_samples": 5,
++    "master_audio_normalization": True, "master_loudness_lufs": -14.0,
++    "master_true_peak_db": -1.5, "master_loudness_range": 11.0,
+     "upload": True, "privacy": "private", "max_uploads_per_day": 6,
+     "notify_url": "", "run_every_hours": 8,
+     "discovery_queries": 8, "discovery_results": 5, "remote_components": "ejs:github", "ytdlp_channel": "nightly",
+@@ -1364,17 +1374,9 @@
+     fo = max(0.0, dur - 0.15)
+     ass = f"work/subs/s{idx}.ass"
+     lines = captions(vid) or []
+-    has_subs = CFG["burn_captions"] and make_ass(lines, s0, e0, s, kind, ROOT / ass)
+     wins = punch_windows(lines, s0, e0, s) if CFG.get("punch_ins", True) else []
+-    if wins:
+-        en = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in wins)
+-        fg = (f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease,split[f1][f2];"
+-              "[f2]scale=trunc(iw*1.12/2)*2:trunc(ih*1.12/2)*2,crop=trunc(iw/1.12/2)*2:trunc(ih/1.12/2)*2[fz];"
+-              f"[f1][fz]overlay=(W-w)/2:(H-h)/2:enable='{en}'[fg];")
+-    else:
+-        fg = f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+-    base = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=25:5[bg];"
+-            + fg + "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30")
++    has_subs = False
++    en = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in wins) if wins else ""
+     audio = (f"[0:a:0]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,"
+              f"afade=t=in:st=0:d=0.03,afade=t=out:st={max(0, dur - 0.04):.2f}:d=0.04[a]")
+     try:
+@@ -1382,6 +1384,40 @@
+     except Exception as e:
+         log(f"source {vid} could not be downloaded, skipping its clips: {str(e)[-200:]}")
+         return 0.0
++    existing_subs = {"likely_existing_subtitles": False, "presence_pct": 0.0, "note": "visual detector unavailable"}
++    if CFG.get("avoid_duplicate_source_captions", True) and editorial_vision is not None:
++        try:
++            existing_subs = editorial_vision.detect_existing_subtitles(
++                src, s, min(e0, s + dur), samples=int(CFG.get("subtitle_detection_samples", 5)), kind=kind)
++            if existing_subs.get("likely_existing_subtitles"):
++                log(f"{vid} {s0:.1f}-{e0:.1f}s: embedded subtitle-like text detected in "
++                    f"{existing_subs.get('presence_pct', 0)}% of samples; suppressing duplicate burned captions")
++        except Exception as e:
++            log("embedded-subtitle detection failed; keeping normal caption behavior:", str(e)[:180])
++    has_subs = bool(CFG["burn_captions"] and not existing_subs.get("likely_existing_subtitles")
++                    and make_ass(lines, s0, e0, s, kind, ROOT / ass))
++    focus = {"crop_x_fraction": 0.5, "crop_y_fraction": 0.5, "detected": False}
++    if wins and CFG.get("face_aware_punch_ins", True) and editorial_vision is not None:
++        try:
++            focus = editorial_vision.face_focus_for_interval(src, s0, e0, W, H)
++            if focus.get("detected"):
++                log(f"face-aware punch-in for {vid}: crop x={focus.get('crop_x_fraction')} y={focus.get('crop_y_fraction')}")
++        except Exception as e:
++            log("face-aware punch-in failed; using centered crop:", str(e)[:180])
++    if wins:
++        fg = (f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease,split[f1][f2];"
++              f"[f2]scale=trunc(iw*1.12/2)*2:trunc(ih*1.12/2)*2,"
++              f"crop=trunc(iw/1.12/2)*2:trunc(ih/1.12/2)*2:x='(iw-ow)*{float(focus.get('crop_x_fraction', 0.5)):.3f}':"
++              f"y='(ih-oh)*{float(focus.get('crop_y_fraction', 0.5)):.3f}'[fz];"
++              f"[f1][fz]overlay=(W-w)/2:(H-h)/2:enable='{en}'[fg];")
++    else:
++        fg = f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
++    # Blurred filler is deliberately rendered at quarter resolution before enlargement.
++    # Blur destroys fine detail anyway, so a full-resolution blur wastes CPU with no visible benefit.
++    bw, bh = max(160, (W // 4) // 2 * 2), max(160, (H // 4) // 2 * 2)
++    base = (f"[0:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
++            f"crop={bw}:{bh},boxblur=8:2,scale={W}:{H}[bg];"
++            + fg + "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30")
+     for with_subs in ([True, False] if has_subs else [False]):
+         v = base + (f",subtitles={ass}" if with_subs else "") + "[v]"
+         r = run([exe("ffmpeg"), "-y", "-ss", f"{s:.2f}", "-i", src, "-t", f"{dur:.2f}",
+@@ -1637,6 +1673,58 @@
+         audio.unlink(missing_ok=True)
+     return secs
+ 
++def sha256_file(path, chunk_size=1024 * 1024):
++    """Compute a streaming SHA-256 fingerprint for safe render-cache reuse."""
++    digest = hashlib.sha256()
++    with open(path, "rb") as fh:
++        while True:
++            chunk = fh.read(chunk_size)
++            if not chunk:
++                break
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def master_audio_track(media_path):
++    """Apply a final loudness/true-peak pass to all concatenated audio while stream-copying video."""
++    media_path = Path(media_path)
++    if not CFG.get("master_audio_normalization", True):
++        return {"status": "disabled"}
++    target_i = float(CFG.get("master_loudness_lufs", -14.0))
++    target_tp = float(CFG.get("master_true_peak_db", -1.5))
++    target_lra = float(CFG.get("master_loudness_range", 11.0))
++    mastered = media_path.with_name(media_path.stem + ".mastered.mp4")
++    mastered.unlink(missing_ok=True)
++    af = f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=summary"
++    r = run([exe("ffmpeg"), "-y", "-hide_banner", "-i", str(media_path), "-map", "0:v:0", "-map", "0:a:0",
++             "-c:v", "copy", "-af", af, "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
++             "-movflags", "+faststart", str(mastered)], check=False, full=True)
++    if r.returncode != 0 or not mastered.exists():
++        mastered.unlink(missing_ok=True)
++        raise RuntimeError("final audio loudness mastering failed: " + ((r.stderr or "unknown FFmpeg failure")[-700:]))
++    before = probe_media(media_path)
++    after = probe_media(mastered)
++    before_t = float((before.get("format") or {}).get("duration") or 0)
++    after_t = float((after.get("format") or {}).get("duration") or 0)
++    streams = after.get("streams") or []
++    if not any(x.get("codec_type") == "video" for x in streams) or not any(x.get("codec_type") == "audio" for x in streams):
++        mastered.unlink(missing_ok=True)
++        raise RuntimeError("mastered output is missing an essential audio/video stream")
++    if after_t <= 0 or abs(after_t - before_t) > max(0.5, before_t * 0.003):
++        mastered.unlink(missing_ok=True)
++        raise RuntimeError(f"audio mastering altered duration too much ({before_t:.2f}s to {after_t:.2f}s)")
++    decoded = run([exe("ffmpeg"), "-hide_banner", "-v", "error", "-i", str(mastered), "-f", "null", "-"],
++                  check=False, full=True)
++    if decoded.returncode != 0:
++        mastered.unlink(missing_ok=True)
++        raise RuntimeError("mastered output failed the full decode check: " + (decoded.stderr or "")[-500:])
++    os.replace(mastered, media_path)
++    result = {"status": "pass", "target_lufs": target_i, "target_true_peak_dbfs": target_tp,
++              "target_lra_lu": target_lra, "duration_seconds": round(after_t, 2)}
++    log(f"master audio complete: target {target_i} LUFS, true peak <= {target_tp} dBFS; duration {after_t:.2f}s")
++    return result
++
++
+ def render(items, kind, name):
+     """Render from the EDL, validate cache reuse, and fall back to re-encoding if concat-copy fails."""
+     final = OUT / f"{name}.mp4"
+@@ -1650,10 +1738,17 @@
+             a = next((x for x in probed.get("streams", []) if x.get("codec_type") == "audio"), None)
+             expected = float(d.get("t", 0))
+             tolerance = max(3.0, expected * 0.03)
+-            if v and a and actual > 0 and expected > 0 and abs(actual - expected) <= tolerance:
+-                log(f"{final.name} already rendered and verified; reusing it")
++            manifest_version_ok = d.get("version") == PIPELINE_VERSION
++            expected_hash = str(d.get("sha256") or "")
++            hash_ok = bool(expected_hash) and sha256_file(final) == expected_hash
++            master = d.get("audio_master") or {}
++            master_ok = (not CFG.get("master_audio_normalization", True) and master.get("status") == "disabled") or master.get("status") == "pass"
++            if (manifest_version_ok and hash_ok and master_ok and v and a and actual > 0 and expected > 0
++                    and abs(actual - expected) <= tolerance):
++                log(f"{final.name} hash/streams/duration/audio-master manifest verified; reusing it")
+                 return expected, [tuple(x) for x in d.get("marks", [])]
+-            log(f"cached render failed verification ({actual:.2f}s vs planned {expected:.2f}s); rebuilding")
++            log(f"cached render failed verification (version={manifest_version_ok}, hash={hash_ok}, "
++                f"audio_master={master_ok}, actual={actual:.2f}s, planned={expected:.2f}s); rebuilding")
+         except Exception as exc:
+             log(f"cached render is invalid; rebuilding {final.name}:", str(exc)[:240])
+         final.unlink(missing_ok=True)
+@@ -1701,7 +1796,7 @@
+             actual_t = float((data.get("format") or {}).get("duration") or 0)
+             good = has_v and has_a and actual_t > 0 and abs(actual_t - planned_t) <= max(3.0, planned_t * 0.03)
+             if good:
+-                decoded = run([exe("ffmpeg"), "-hide_banner", "-v", "error", "-i", temp_final, "-f", "null", "-"],
++                decoded = run([exe("ffmpeg"), "-hide_banner", "-xerror", "-v", "error", "-i", temp_final, "-f", "null", "-"],
+                               check=False, full=True)
+                 if decoded.returncode != 0 or re.search(r"(error while decoding|corrupt input packet|moov atom not found)", decoded.stderr or "", re.I):
+                     good = False
+@@ -1726,25 +1821,46 @@
+         if actual_t <= 0 or abs(actual_t - planned_t) > max(3.0, planned_t * 0.03):
+             temp_final.unlink(missing_ok=True)
+             raise RuntimeError(f"normalized concat duration mismatch: actual {actual_t:.2f}s, expected {planned_t:.2f}s")
+-        decoded = run([exe("ffmpeg"), "-hide_banner", "-v", "error", "-i", temp_final, "-f", "null", "-"],
++        decoded = run([exe("ffmpeg"), "-hide_banner", "-xerror", "-v", "error", "-i", temp_final, "-f", "null", "-"],
+                       check=False, full=True)
+         if decoded.returncode != 0 or re.search(r"(error while decoding|corrupt input packet|moov atom not found)", decoded.stderr or "", re.I):
+             temp_final.unlink(missing_ok=True)
+             raise RuntimeError("normalized concat output failed full decode verification: " + (decoded.stderr or "unknown decode error")[-600:])
++    master_info = master_audio_track(temp_final)
++    # Re-probe after mastering: this is the media that will actually be published privately.
++    mastered_probe = probe_media(temp_final)
++    actual_t = float((mastered_probe.get("format") or {}).get("duration") or 0)
+     os.replace(temp_final, final)
+     log(f"rendered {final.name} (planned {planned_t:.1f}s, actual {actual_t:.1f}s, {len(parts)} parts)")
+     atomic_write_text(side, json.dumps({"version": PIPELINE_VERSION, "t": planned_t, "actual_t": actual_t,
+-                                        "marks": marks, "parts": len(parts)}, indent=2, ensure_ascii=False))
++                                        "marks": marks, "parts": len(parts), "audio_master": master_info,
++                                        "sha256": sha256_file(final)}, indent=2, ensure_ascii=False))
+     return planned_t, marks
+ 
+ 
+ def thumbnail(vid, t, text, out):
+     (ROOT / "work" / "thumb.txt").write_text(
+         textwrap.fill(re.sub(r"[^A-Za-z0-9 ?!'.,-]", "", text).upper(), 14), "utf-8")
+-    vf = ("scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,"
++    src = download(vid)
++    fx = fy = 0.5
++    if CFG.get("face_aware_punch_ins", True) and editorial_vision is not None:
++        try:
++            face = editorial_vision.face_center_at(src, t)
++            if face.get("detected") and face.get("width") and face.get("height"):
++                input_ar = float(face["width"]) / float(face["height"])
++                output_ar = 1280 / 720
++                visible_x = min(1.0, output_ar / input_ar)
++                visible_y = min(1.0, input_ar / output_ar)
++                cx, cy = float(face["center_x"]), float(face["center_y"])
++                fx = min(1.0, max(0.0, (cx - visible_x / 2) / max(1e-6, 1 - visible_x))) if visible_x < 0.999 else 0.5
++                fy = min(1.0, max(0.0, (cy - visible_y / 2) / max(1e-6, 1 - visible_y))) if visible_y < 0.999 else 0.5
++                log(f"face-aware thumbnail crop for {vid}: x={fx:.2f}, y={fy:.2f}")
++        except Exception as exc:
++            log("face-aware thumbnail crop unavailable; using center crop:", str(exc)[:160])
++    vf = (f"scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720:x='(iw-ow)*{fx:.3f}':y='(ih-oh)*{fy:.3f}',"
+           f"drawtext={fontarg()}textfile='work/thumb.txt':fontsize=110:fontcolor=yellow:borderw=8:bordercolor=black:"
+           "line_spacing=10:x=(w-text_w)/2:y=h-text_h-50")
+-    run([exe("ffmpeg"), "-y", "-ss", f"{t:.2f}", "-i", download(vid), "-frames:v", "1", "-vf", vf, "-q:v", "3", out])
++    run([exe("ffmpeg"), "-y", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1", "-vf", vf, "-q:v", "3", out])
+ 
+ 
+ def chapters(marks):
+@@ -1766,7 +1882,7 @@
+     if kind == "long" and chapters(marks):
+         body += "\n\n" + chapters(marks)
+     body += ("\n\nSource credits are provided for traceability and do not imply permission to reuse material. "
+-             "Check applicable rights, licences and platform requirements before public release. Sources:\n{credits}")
++             "Check applicable rights, licences and platform requirements before public release. Sources:\n" + credits)
+     if kind == "short":
+         body += "\n\n#Shorts"
+     tags, total = [], 0
+@@ -1818,35 +1934,57 @@
+     try:
+         csv_f = LOGS / "quality.csv"
+         fields = ["when", "file", "kind", "seconds", "size_mb", "width", "height", "fps", "audio_codec",
+-                  "video_codec", "lufs", "silent_pct", "black_segments", "scene_changes", "avg_shot_s",
+-                  "technical_score", "status", "warnings", "critical_failures"]
++                  "video_codec", "lufs", "true_peak_dbfs", "lra_lu", "silent_pct", "black_segments",
++                  "scene_changes", "avg_shot_s", "face_detection_rate_pct", "embedded_subtitles_pct",
++                  "duplicate_shot_pairs", "contact_sheets", "technical_score", "status", "warnings", "critical_failures"]
+         row = {"when": datetime.datetime.now().isoformat(timespec="seconds"), "file": str(path.name),
+                "kind": q.get("kind"), "seconds": q.get("seconds"), "size_mb": q.get("size_mb"),
+                "width": q.get("width"), "height": q.get("height"), "fps": q.get("fps"),
+                "audio_codec": q.get("audio_codec"), "video_codec": q.get("video_codec"), "lufs": q.get("lufs"),
++               "true_peak_dbfs": q.get("true_peak_dbfs"), "lra_lu": q.get("lra_lu"),
+                "silent_pct": q.get("silent_pct"), "black_segments": q.get("black_segments"),
+                "scene_changes": q.get("scene_changes"), "avg_shot_s": q.get("avg_shot_s"),
++               "face_detection_rate_pct": ((q.get("visual_analysis") or {}).get("face_detection") or {}).get("detection_rate_pct"),
++               "embedded_subtitles_pct": ((q.get("visual_analysis") or {}).get("embedded_subtitles") or {}).get("presence_pct"),
++               "duplicate_shot_pairs": len((q.get("visual_analysis") or {}).get("potential_duplicate_shots") or []),
++               "contact_sheets": " | ".join((q.get("visual_analysis") or {}).get("contact_sheets") or []),
+                "technical_score": q.get("technical_score"), "status": q.get("status"),
+                "warnings": " | ".join(q.get("flags", [])),
+                "critical_failures": " | ".join(q.get("critical_failures", []))}
+         new = not csv_f.exists()
++        if not new:
++            try:
++                with open(csv_f, "r", newline="", encoding="utf-8") as old_fh:
++                    existing_fields = next(csv.reader(old_fh), [])
++                if existing_fields != fields:
++                    legacy = csv_f.with_name(f"quality_legacy_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv")
++                    os.replace(csv_f, legacy)
++                    log(f"quality history schema changed; prior history preserved at {legacy.name}")
++                    new = True
++            except (OSError, csv.Error) as exc:
++                log("could not inspect quality.csv schema; appending may be skipped:", str(exc)[:160])
++                return
+         with open(csv_f, "a", newline="", encoding="utf-8") as fh:
+             writer = csv.DictWriter(fh, fieldnames=fields)
+             if new:
+                 writer.writeheader()
+             writer.writerow(row)
+-    except OSError:
+-        pass
++    except (OSError, csv.Error, ValueError) as exc:
++        log("could not write quality history row:", str(exc)[:160])
+ 
+ 
+-def qa_report(path, kind, expected_seconds=None):
+-    """Audit the actual rendered file. Editorial warnings are non-blocking; integrity failures are blocking."""
++def qa_report(path, kind, expected_seconds=None, full_decode=True, render_verified=False):
++    """Audit a rendered file. Integrity must be verified here or by the immediately preceding render/master step."""
+     path = Path(path)
+     q = {"file": path.name, "kind": kind, "size_mb": round(path.stat().st_size / (1024 * 1024), 2) if path.exists() else 0,
+          "seconds": None, "width": None, "height": None, "fps": None, "video_codec": None, "audio_codec": None,
+-         "lufs": None, "silent_pct": None, "black_segments": None, "scene_changes": None, "avg_shot_s": None,
++         "lufs": None, "true_peak_dbfs": None, "lra_lu": None, "audio_target_lufs": float(CFG.get("master_loudness_lufs", -14.0)),
++         "audio_target_true_peak_db": float(CFG.get("master_true_peak_db", -1.5)),
++         "silent_pct": None, "black_segments": None, "scene_changes": None, "avg_shot_s": None,
+          "expected_seconds": round(float(expected_seconds), 2) if expected_seconds is not None else None,
+-         "duration_delta_s": None, "flags": [], "critical_failures": [], "technical_score": 0, "status": "critical_failure"}
++         "duration_delta_s": None, "full_decode_checked": False,
++         "prior_render_full_decode_verified": bool(render_verified),
++         "flags": [], "critical_failures": [], "technical_score": 0, "status": "critical_failure"}
+     try:
+         data = probe_media(path)
+     except Exception as exc:
+@@ -1892,22 +2030,42 @@
+             q["critical_failures"].append(
+                 f"actual duration differs from the edit plan by {delta:.1f}s (tolerance {tolerance:.1f}s)")
+ 
+-    # Media probe validates streams. A full decode then catches truncated/corrupt frames and audio.
++    # Full decode is done for standalone QA/upload. Immediately after our own render, the
++    # master stage already performs a full decode, so avoid a redundant third video decode.
+     if video and audio:
+-        r = run([exe("ffmpeg"), "-hide_banner", "-nostats", "-i", str(path),
+-                 "-map", "0:v:0", "-map", "0:a:0", "-vf",
+-                 "blackdetect=d=0.10:pix_th=0.10,select='gt(scene,0.12)',showinfo",
+-                 "-af", "ebur128=peak=true,silencedetect=noise=-45dB:d=0.8", "-f", "null", "-"],
+-                check=False, full=True)
+-        err = r.stderr or ""
+-        if r.returncode != 0:
+-            q["critical_failures"].append("full media decode/analysis failed: " + (err[-500:].strip() or f"exit {r.returncode}"))
+-        elif re.search(r"(error while decoding|corrupt input packet|moov atom not found|invalid data found when processing input)", err, re.I):
+-            q["critical_failures"].append("decoder reported corrupt or invalid media data; inspect the FFmpeg report")
+-        summary = err[err.rfind("Summary:"):] if "Summary:" in err else err
++        if full_decode:
++            r = run([exe("ffmpeg"), "-hide_banner", "-nostats", "-i", str(path),
++                     "-map", "0:v:0", "-map", "0:a:0", "-vf",
++                     "blackdetect=d=0.10:pix_th=0.10,select='gt(scene,0.12)',showinfo",
++                     "-af", "ebur128=peak=true,silencedetect=noise=-45dB:d=0.8", "-f", "null", "-"],
++                    check=False, full=True)
++            err = r.stderr or ""
++            if r.returncode != 0:
++                q["critical_failures"].append("full media decode/analysis failed: " + (err[-500:].strip() or f"exit {r.returncode}"))
++            elif re.search(r"(error while decoding|corrupt input packet|moov atom not found|invalid data found when processing input)", err, re.I):
++                q["critical_failures"].append("decoder reported corrupt or invalid media data; inspect the FFmpeg report")
++            else:
++                q["full_decode_checked"] = True
++            summary = err[err.rfind("Summary:"):] if "Summary:" in err else err
++        else:
++            # Rendered outputs still receive a fresh full audio analysis; visual keyframe
++            # sampling is run separately below. Non-render-verified callers are upload-blocked.
++            r = run([exe("ffmpeg"), "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0",
++                     "-af", "ebur128=peak=true,silencedetect=noise=-45dB:d=0.8", "-f", "null", "-"],
++                    check=False, full=True)
++            err = r.stderr or ""
++            if r.returncode != 0:
++                q["critical_failures"].append("audio measurement failed: " + (err[-500:].strip() or f"exit {r.returncode}"))
++            summary = err[err.rfind("Summary:"):] if "Summary:" in err else err
+         lm = re.search(r"I:\s+(-?[\d.]+)\s+LUFS", summary)
+         if lm:
+             q["lufs"] = float(lm.group(1))
++        pm = re.search(r"Peak:\s+(-?[\d.]+)\s+dBFS", summary)
++        if pm:
++            q["true_peak_dbfs"] = float(pm.group(1))
++        lr = re.search(r"LRA:\s+([\d.]+)\s+LU", summary)
++        if lr:
++            q["lra_lu"] = float(lr.group(1))
+         silent = sum(float(x) for x in re.findall(r"silence_duration:\s*([\d.]+)", err))
+         q["silent_pct"] = round(min(100.0, 100 * silent / max(duration, 1)), 1)
+         q["black_segments"] = len(re.findall(r"black_start:\s*([\d.]+)", err))
+@@ -1915,9 +2073,42 @@
+         q["scene_changes"] = scenes
+         q["avg_shot_s"] = round(duration / max(scenes + 1, 1), 2)
+ 
++    # Optional visual intelligence: independent from technical media integrity, so uncertainty only warns.
++    if CFG.get("visual_analysis", True) and editorial_vision is not None and path.exists():
++        try:
++            visual = editorial_vision.analyze_video(
++                path, kind=kind, sample_interval=float(CFG.get("visual_sample_interval_seconds", 0.75)),
++                make_contact_sheet=bool(CFG.get("make_contact_sheets", True)),
++                max_contact_frames=int(CFG.get("contact_sheet_max_frames", 48)), ffmpeg_bin=exe("ffmpeg"),
++                scan_mode=str(CFG.get("visual_scan_mode", "keyframes")))
++            q["visual_analysis"] = visual
++            if visual.get("available"):
++                q["scene_changes"] = visual.get("scene_cut_count")
++                q["avg_shot_s"] = visual.get("average_shot_seconds")
++                dupes = visual.get("potential_duplicate_shots") or []
++                sub = visual.get("embedded_subtitles") or {}
++                if dupes:
++                    flags = q["flags"]
++                    flags.append(f"{len(dupes)} potential repeated-shot pair(s) detected; inspect contact sheets/timestamps")
++                if float(sub.get("multiple_text_bands_pct") or 0) >= 15:
++                    q["flags"].append("multiple lower-frame text bands detected; possible duplicated/overlapping subtitles or lower-thirds")
++                black_sample = visual.get("black_frame_sampling") or {}
++                if int(black_sample.get("sampled_black_frames") or 0) >= 2:
++                    q["black_segments"] = int(black_sample.get("sampled_black_frames"))
++                    q["flags"].append("near-black frames found in visual samples; inspect timestamps to distinguish intentional transitions")
++                faces = visual.get("face_detection") or {}
++                if float(faces.get("near_edge_pct_of_face_detections") or 0) >= 30 and int(faces.get("frames_with_face") or 0) >= 5:
++                    q["flags"].append("faces appear near frame edges in repeated samples; inspect framing and punch-ins")
++        except Exception as exc:
++            q["visual_analysis"] = {"available": False, "error": str(exc)[:240], "limitations": ["visual analyzer failed; technical QA continued"]}
++            q["flags"].append("visual analysis failed; inspect contact sheet manually")
++    elif CFG.get("visual_analysis", True):
++        q["visual_analysis"] = {"available": False, "limitations": ["editorial_vision module not available"]}
+     flags = q["flags"]
+-    if q["lufs"] is not None and not -17.5 <= q["lufs"] <= -12.0:
+-        flags.append("integrated loudness outside target band")
++    if q["lufs"] is not None and not -16.0 <= q["lufs"] <= -12.0:
++        flags.append("integrated loudness outside the preferred YouTube target band")
++    if q["true_peak_dbfs"] is not None and q["true_peak_dbfs"] > -1.0:
++        flags.append("true peak exceeds -1.0 dBFS safety ceiling")
+     if q["silent_pct"] is not None and q["silent_pct"] > 20:
+         flags.append("more than 20% of runtime detected as near-silence")
+     if q["black_segments"] is not None and q["black_segments"] > 2:
+@@ -1939,10 +2130,13 @@
+ 
+ 
+ def qa_blocks_upload(qa):
+-    """Only critical integrity failures block a PRIVATE upload; warnings remain in the report."""
+-    return (not isinstance(qa, dict) or "critical_failures" not in qa
+-            or not isinstance(qa.get("critical_failures"), list)
+-            or bool(qa.get("critical_failures")))
++    """Warnings are non-blocking; integrity must be checked in QA or by the render/master stage."""
++    if (not isinstance(qa, dict) or "critical_failures" not in qa
++            or not isinstance(qa.get("critical_failures"), list) or bool(qa.get("critical_failures"))):
++        return True
++    if not qa.get("full_decode_checked", False) and qa.get("prior_render_full_decode_verified") is not True:
++        return True
++    return False
+ 
+ 
+ def ensure_private_visibility(yt, video_id):
+@@ -2033,7 +2227,7 @@
+         try:
+             dur, marks = render(plan["long"], "long", f"{stamp}_long")
+             meta["long"] = metadata(plan, "long", marks)
+-            meta["long"]["qa"] = qa_report(OUT / f"{stamp}_long.mp4", "long", expected_seconds=dur)
++            meta["long"]["qa"] = qa_report(OUT / f"{stamp}_long.mp4", "long", expected_seconds=dur, full_decode=False, render_verified=True)
+             if CFG["thumbnail"]:
+                 try:
+                     thumbs = OUT / f"{stamp}_thumb.jpg"
+@@ -2043,7 +2237,7 @@
+                     thumbs = None
+         except Exception as e:
+             log("long render failed:", traceback.format_exc()[-900:])
+-            meta["long"]["qa"] = qa_report(OUT / f"{stamp}_long.mp4", "long")
++            meta["long"]["qa"] = qa_report(OUT / f"{stamp}_long.mp4", "long", full_decode=False, render_verified=False)
+             meta["long"]["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(e)[:240])
+             meta["long"]["qa"]["status"] = "critical_failure"
+             meta["long"]["qa"]["technical_score"] = 0
+@@ -2052,10 +2246,10 @@
+         meta["short"] = metadata(plan, "short", [])
+         try:
+             dur_short, _ = render(plan["short"], "short", f"{stamp}_short")
+-            meta["short"]["qa"] = qa_report(OUT / f"{stamp}_short.mp4", "short", expected_seconds=dur_short)
++            meta["short"]["qa"] = qa_report(OUT / f"{stamp}_short.mp4", "short", expected_seconds=dur_short, full_decode=False, render_verified=True)
+         except Exception as e:
+             log("short render failed:", traceback.format_exc()[-900:])
+-            meta["short"]["qa"] = qa_report(OUT / f"{stamp}_short.mp4", "short")
++            meta["short"]["qa"] = qa_report(OUT / f"{stamp}_short.mp4", "short", full_decode=False, render_verified=False)
+             meta["short"]["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(e)[:240])
+             meta["short"]["qa"]["status"] = "critical_failure"
+             meta["short"]["qa"]["technical_score"] = 0
+@@ -2065,6 +2259,22 @@
+            "long": [dict(index=i + 1, **item) for i, item in enumerate(plan.get("long", []))],
+            "short": [dict(index=i + 1, **item) for i, item in enumerate(plan.get("short", []))]}
+     atomic_write_text(OUT / f"{stamp}_edit_decision_list.json", json.dumps(edl, indent=2, ensure_ascii=False))
++    # A separate compact source ledger makes source traceability usable without opening the full plan.
++    ledger_sources = []
++    for source in plan.get("sources", []):
++        if not isinstance(source, dict):
++            continue
++        ledger_sources.append({"video_id": source.get("id"), "title": source.get("title", ""),
++                               "channel": source.get("channel", ""), "published_date": source.get("date", ""),
++                               "source_url": f"https://www.youtube.com/watch?v={source.get('id', '')}",
++                               "selected_long_clips": sum(1 for item in plan.get("long", []) if item.get("k") == "clip" and item.get("vid") == source.get("id")),
++                               "selected_short_clips": sum(1 for item in plan.get("short", []) if item.get("k") == "clip" and item.get("vid") == source.get("id")),
++                               "transcript_excerpts": [item.get("transcript_excerpt", "")[:600] for item in edl["long"]
++                                                        if item.get("k") == "clip" and item.get("vid") == source.get("id")][:20]})
++    atomic_write_text(OUT / f"{stamp}_source_ledger.json", json.dumps({"stamp": stamp, "topic": plan.get("topic"),
++                       "sources": ledger_sources,
++                       "note": "Traceability aid only; it does not establish accuracy, licence or permission."},
++                       indent=2, ensure_ascii=False))
+     links = []
+     if CFG["upload"] and meta and all(qa_blocks_upload(m.get("qa")) for m in meta.values()):
+         summary = {k: m.get("qa", {}).get("critical_failures", []) for k, m in meta.items()}
+@@ -2323,6 +2533,10 @@
+     except ImportError:
+         print("WARN  faster-whisper not installed (pip install faster-whisper): no fallback when YouTube blocks captions")
+     check("YouTube download test", dltest)
++    if editorial_vision is not None and editorial_vision.available():
++        print("PASS  visual intelligence: OpenCV/NumPy active (scene sampling, face, subtitle and duplicate-shot checks)")
++    else:
++        print("WARN  visual intelligence disabled: run `pip install opencv-python numpy` for face/subtitle/contact-sheet analysis")
+     check("font for text cards", lambda: fontfile() or (_ for _ in ()).throw(RuntimeError("no font found")))
+     check("Gemini key", lambda: ask("Reply with exactly: OK", retries=2).strip())
+     check("Gemini models (auto-switch order)", lambda: " > ".join(gemini_models_report()))
+@@ -2343,14 +2557,14 @@
+ if __name__ == "__main__":
+     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+     if cmd in {"-h", "--help", "help"}:
+-        print("""SA video bot v3 commands:
++        print("""SA video bot v4 commands:
+   python bot.py doctor             Check dependencies, API access and download/TTS readiness
+   python bot.py auth               Authorize YouTube once
+   python bot.py run                Run one production cycle
+   python bot.py watch              Run repeated cycles using run_every_hours
+   python bot.py models             Show Gemini model fallback order
+   python bot.py voice              Prepare/check configured voice assets
+-  python bot.py qa FILE [long|short]  Inspect an existing rendered video without uploading it
++  python bot.py qa FILE [long|short]  Inspect media; write technical/visual reports and contact sheets
+   python bot.py upload STAMP       Upload a previous run's QA-passing outputs as PRIVATE
+ 
+ Uploads are forced to PRIVATE. This program never changes a video to public as part of publication.

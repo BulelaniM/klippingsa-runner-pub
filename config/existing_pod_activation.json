@@ -1,0 +1,14 @@
+{
+  "owner_approved": true,
+  "pod_id": "t4911tylb9g5cn",
+  "approved_at": "2026-10-27T16:09:58.853928+00:00",
+  "expires_at": "2026-11-26T16:09:58.853928+00:00",
+  "max_session_usd": 1,
+  "protected_floor_usd": 3,
+  "operations": [
+    "existing_pod_jobs"
+  ],
+  "storage_preservation_verified": true,
+  "ephemeral_runtime_restored_from_local_hash_pinned_assets": true,
+  "authorization": "Owner requests continuous autonomous Private production with approved voices; existing Pod only; $1 per session inside $27 lifetime and $3 reserve"
+}

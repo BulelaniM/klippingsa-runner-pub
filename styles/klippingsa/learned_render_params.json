@@ -1,0 +1,23 @@
+{
+  "shot_seconds": 6.8762,
+  "fg_brightness": 0.0849,
+  "fg_contrast": 1.1026,
+  "fg_saturation": 0.9618,
+  "bed_audio_gain": 0.0406,
+  "overlay_mix_bias": 0.3004,
+  "overlay_schedule": [
+    "speaker",
+    "chapter",
+    "speaker"
+  ],
+  "candidate_index": 0,
+  "policy_mode": "NEURAL_GREEDY_MEAN",
+  "unit_activations": [
+    0.9264,
+    0.9313,
+    0.5299,
+    0.5883,
+    0.0706,
+    0.3004
+  ]
+}

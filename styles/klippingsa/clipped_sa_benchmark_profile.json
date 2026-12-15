@@ -1,0 +1,31 @@
+{
+  "video_observed": true,
+  "audio_observed": true,
+  "episode_summary": "The hosts of Podcast and Chill with MacG react to a viral clip of comedian Mpho Popps seemingly throwing shade at their show. They break down the context of the clip, explaining how it was taken out of context by internet 'clippers' and discuss their actual relationship with Popps, highlighting the dangers of sensationalized short-form content.",
+  "cold_open_craft": "The video hooks the viewer immediately by playing the controversial clip of Mpho Popps first, establishing the central conflict and tension before cutting to the hosts' animated and defensive reactions.",
+  "pacing_and_visual_rhythm": "The editing maintains a high energy level with frequent cuts between the hosts, the original viral clip, and other relevant podcast footage. Zoom-ins and dynamic camera angles are used to emphasize reactions and comedic moments, keeping the visual rhythm engaging.",
+  "subtitle_and_overlay_craft": "The video utilizes a TikTok-style overlay for the initial viral clip to provide context. While it lacks continuous subtitles, it relies on the hosts' expressive delivery and the set's visual elements to convey the message.",
+  "audio_design": "The audio mix is standard for a professional podcast, with clear dialogue from multiple microphones. The natural laughter and overlapping banter add to the authentic, conversational feel of the show.",
+  "calibrated_rubric_anchor": {
+    "A": 18,
+    "B": 18,
+    "C": 13,
+    "D": 13,
+    "E": 10,
+    "F": 8,
+    "G": 4
+  },
+  "what_beats_clipped_sa": [
+    "Podcasts with multi-camera setups that utilize seamless, motivated switching.",
+    "Episodes with highly stylized, animated on-screen graphics and continuous, stylized subtitles.",
+    "Content with a meticulously crafted soundscape, including subtle sound effects and background music that enhances the narrative."
+  ],
+  "what_fails_below_clipped_sa": [
+    "Podcasts shot with a single, static camera angle for the entire duration.",
+    "Episodes with poor audio quality, such as echoing, unbalanced mic levels, or distracting background noise.",
+    "Content that lacks a clear narrative structure or fails to provide context for the topics being discussed."
+  ],
+  "benchmark_url": "https://www.youtube.com/watch?v=kOZtjpSYaJ0",
+  "model_used": "gemini-3.1-pro-preview",
+  "watched_at_utc": "2026-12-01T21:45:12.474332+00:00"
+}

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KlippingSA Plan V2 timeline EDL",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "story_id", "profile_id", "canvas_profile", "events"],
+  "properties": {
+    "schema_version": {"const": "2.0.0"},
+    "story_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "profile_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "canvas_profile": {"type": "string", "minLength": 1, "maxLength": 160},
+    "events": {"type": "array", "maxItems": 100000, "items": {"type": "object", "additionalProperties": false,
+      "required": ["event_id", "beat_id", "asset_id", "track", "timeline_start_s", "timeline_end_s", "timing_basis", "resolved_by_code", "validation_status", "validation_errors"],
+      "properties": {
+        "event_id": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[A-Za-z0-9_.:-]+$"},
+        "beat_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "asset_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "track": {"type": "string", "enum": ["video", "audio", "overlay", "caption", "sfx", "graphic", "music"]},
+        "timeline_start_s": {"type": "number", "minimum": 0},
+        "timeline_end_s": {"type": "number", "exclusiveMinimum": 0},
+        "source_in_s": {"type": "number", "minimum": 0},
+        "source_out_s": {"type": "number", "exclusiveMinimum": 0},
+        "timing_basis": {"type": "string", "enum": ["word_timestamps", "phrase_inventory", "source_time", "manual", "frame_time", "beat_order", "duration_fallback"]},
+        "resolved_by_code": {"type": "boolean"},
+        "transform_keyframes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["time_s"], "properties": {"time_s": {"type": "number", "minimum": 0}, "scale": {"type": "number", "minimum": 0.1, "maximum": 4}, "x": {"type": "number", "minimum": -2, "maximum": 2}, "y": {"type": "number", "minimum": -2, "maximum": 2}}}},
+        "crop_mode": {"type": "string", "enum": ["contain", "cover", "face_safe", "evidence_safe", "manual", "none"]},
+        "overlay_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "mask_id": {"type": ["string", "null"], "maxLength": 160},
+        "subtitle_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "audio_cue_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 160}},
+        "transition_in": {"type": "string", "maxLength": 160},
+        "transition_out": {"type": "string", "maxLength": 160},
+        "attribution_text": {"type": "string", "maxLength": 2000},
+        "source_id": {"type": "string", "maxLength": 160},
+        "validation_status": {"type": "string", "enum": ["proposed", "valid", "review_required", "rejected"]},
+        "validation_errors": {"type": "array", "items": {"type": "string", "maxLength": 1000}},
+        "metadata": {"type": "object"}
+      },
+      "allOf": [{"if": {"required": ["source_in_s"]}, "then": {"required": ["source_out_s"]}}, {"if": {"required": ["source_out_s"]}, "then": {"required": ["source_in_s"]}}]
+    }},
+    "metadata": {"type": "object", "properties": {"timeline_duration_s": {"type": "number", "exclusiveMinimum": 0}, "resolved_by": {"type": "string", "maxLength": 200}, "notes": {"type": "string", "maxLength": 4000}}, "additionalProperties": true}
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "enabled": false,
+  "source_dialogue_profile": false,
+  "channel": "klippingsa",
+  "publish_enabled": false,
+  "upload_enabled": false,
+  "paid_api_calls": false,
+  "research_manifest": "D:/SA_Viral_Bot/KlippingSA/story_first_refresh_20261117/profiles/owner_voice_v1/story_manifest.json",
+  "output_root": "D:/SA_Viral_Bot/KlippingSA/story_first_refresh_20261117/renders",
+  "voice": {
+    "long": "qwen3tts_owner_base",
+    "long_fallbacks": [],
+    "short": "kokoro",
+    "azure_region": "southafricanorth",
+    "cloned_voice_enabled": false,
+    "legacy_cached_voice_enabled": false,
+    "allow_network_tts": false
+  },
+  "models": {
+    "minimum_major_version": 3,
+    "class": "flash",
+    "free_tier_only": true,
+    "network_enabled": false
+  },
+  "shorts_per_topic": 1,
+  "minimum_verified_narration_segments": 2,
+  "render": {
+    "long_width": 1920,
+    "long_height": 1080,
+    "short_width": 1080,
+    "short_height": 1920,
+    "encoder_threads": 1,
+    "preset": "veryfast",
+    "subject_inset_enabled": false,
+    "short_colored_word_captions": true,
+    "short_flash_transitions": false,
+    "short_sfx": false
+  }
+}

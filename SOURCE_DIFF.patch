@@ -1,0 +1,97 @@
+--- a/bot.py
++++ b/bot.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-sa_viral_bot Editorial Pro v7.5.1: animated long-form end cards, audio-safe clip seeking, transition-aware editing and private-first multi-format production.
++sa_viral_bot Editorial Pro v7.6.0: animated long-form end cards, audio-safe clip seeking, transition-aware editing and private-first multi-format production.
+ 
+     python bot.py doctor   # checks everything is installed and working
+     python bot.py auth     # one-time YouTube login
+@@ -125,7 +125,7 @@
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "7.5.2"
++PIPELINE_VERSION = "7.6.0"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+@@ -5654,6 +5654,26 @@
+     # Build one shared editorial plan, then render its eligible outputs concurrently.
+     # Only rendering/QA is parallelized: research/planning is shared, and YouTube uploads stay
+     # serial afterward to enforce daily quotas, visibility verification and duplicate-upload state.
++    if CFG.get("plan_v2_render_gate_enabled", False):
++        from plan_v2_runtime_gate import validate_outputs as validate_plan_v2_outputs
++        gate_reports = validate_plan_v2_outputs(
++            plan=plan,
++            specs=specs,
++            stamp=stamp,
++            project_root=ROOT,
++            work_dir=ROOT / "work" / "plan_v2_runtime_gate",
++            config=CFG,
++        )
++        for gate_report in gate_reports:
++            if not gate_report.get("valid"):
++                result_label = "BLOCKED"
++            elif gate_report.get("mode") == "draft":
++                result_label = "DRAFT STRUCTURAL PASS (not publication approval)"
++            else:
++                result_label = "PUBLICATION PASS"
++            log(f"Plan V2 preflight {gate_report.get('output_id')}: {result_label}; "
++                f"mode={gate_report.get('mode')}; unmapped_features={gate_report.get('unmapped_feature_count', 0)}; "
++                f"report={gate_report.get('report_path')}")
+     meta = render_outputs_concurrently(specs, plan, stamp)
+     # Generate a separate thumbnail for each eligible long-form output. A shared thumbnail
+     # made all long videos look unrelated to their own content and repeated giant text.
+--- a/rerender_output.py
++++ b/rerender_output.py
+@@ -51,6 +51,26 @@
+     try:
+         bot.CFG["upload"] = False
+         bot.CFG["gemini_join_review_enabled"] = False
++        if bot.CFG.get("plan_v2_render_gate_enabled", False):
++            from plan_v2_runtime_gate import validate_outputs as validate_plan_v2_outputs
++            gate_reports = validate_plan_v2_outputs(
++                plan=plan,
++                specs=[spec],
++                stamp=stamp,
++                project_root=bot.ROOT,
++                work_dir=bot.ROOT / "work" / "plan_v2_runtime_gate",
++                config=bot.CFG,
++            )
++            for gate_report in gate_reports:
++                if not gate_report.get("valid"):
++                    result_label = "BLOCKED"
++                elif gate_report.get("mode") == "draft":
++                    result_label = "DRAFT STRUCTURAL PASS (not publication approval)"
++                else:
++                    result_label = "PUBLICATION PASS"
++                print(f"Plan V2 preflight {gate_report.get('output_id')}: {result_label}; "
++                      f"mode={gate_report.get('mode')}; unmapped_features={gate_report.get('unmapped_feature_count', 0)}; "
++                      f"report={gate_report.get('report_path')}")
+         bot.prepare_run_version(bot.RUN)
+         oid, result = bot._render_one_output(spec, plan, stamp)
+     finally:
+--- a/test_plan_v2_quality_policy.py
++++ b/test_plan_v2_quality_policy.py
+@@ -304,7 +304,7 @@
+ 
+     def test_teaser_tail_default_is_tight_and_release_version_is_bumped(self):
+         self.assertEqual(bot.DEFAULTS["teaser_sentence_tail_seconds"], 0.35)
+-        self.assertEqual(bot.PIPELINE_VERSION, "7.5.2")
++        self.assertEqual(bot.PIPELINE_VERSION, "7.6.0")
+ 
+     def test_outro_is_added_only_for_long_form_when_required(self):
+         old = bot.CFG.get("plan_v2_outro_required")
+--- a/test_bot_editorial_pro.py
++++ b/test_bot_editorial_pro.py
+@@ -991,7 +991,7 @@
+         self.assertIn("cos(PI*min(1,on/(30*", source)
+         self.assertNotIn("boxblur=8:2,scale={W}:{H}[bg]", source)
+         self.assertIn("flags=lanczos", source)
+-        self.assertIn("PIPELINE_VERSION = \"7.5.2\"", source)
++        self.assertIn("PIPELINE_VERSION = \"7.6.0\"", source)
+ 
+ 
+ 

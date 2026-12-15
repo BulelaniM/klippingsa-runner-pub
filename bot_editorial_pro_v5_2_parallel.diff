@@ -1,0 +1,408 @@
+--- v5.1/bot_editorial_pro.py
++++ v5.2/bot.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-sa_viral_bot v4: private-first, evidence-led South African video production pipeline.
++sa_viral_bot Editorial Pro v5.2: private-first, concurrent multi-format South African video production pipeline.
+ 
+     python bot.py doctor   # checks everything is installed and working
+     python bot.py auth     # one-time YouTube login
+@@ -20,6 +20,8 @@
+ import datetime, json, os, re, shutil, subprocess, sys, textwrap, time, traceback, urllib.request
+ from difflib import SequenceMatcher
+ from pathlib import Path
++from concurrent.futures import ThreadPoolExecutor, as_completed
++import threading
+ 
+ try:
+     import editorial_vision
+@@ -37,7 +39,7 @@
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "5.1"
++PIPELINE_VERSION = "5.2"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+@@ -45,6 +47,7 @@
+     "caption_langs": "en.*", "cookies_browser": "",
+     "long_target_seconds": 600, "make_long": True, "make_short": True,
+     "max_outputs_per_topic": 6, "max_hot_clips_per_topic": 2, "make_teaser": True,
++    "parallel_rendering": True, "max_parallel_renders": 2, "ffmpeg_threads_per_render": 2,
+     "make_compilation": True, "make_documentary": True, "documentary_min_sources": 4,
+     "documentary_min_moments": 16, "documentary_min_distinct_minutes": 8.0,
+     "documentary_target_seconds": 600, "hot_clip_max_seconds": 55, "teaser_max_seconds": 58,
+@@ -158,12 +161,30 @@
+     """This topic cannot become a good video; pick another one."""
+ 
+ 
++# ------------------------------------------------------------------ concurrency primitives
++# Output rendering is concurrent, but shared files/state and YouTube requests must remain safe.
++_LOG_LOCK = threading.RLock()
++_QUALITY_CSV_LOCK = threading.RLock()
++_TTS_LOCK = threading.RLock()
++_ASSET_LOCK = threading.RLock()
++_YTDLP_LOCK = threading.RLock()
++_SOURCE_LOCKS = {}
++_SOURCE_LOCKS_GUARD = threading.Lock()
++
++
++def _source_lock_for(vid):
++    key = str(vid)
++    with _SOURCE_LOCKS_GUARD:
++        return _SOURCE_LOCKS.setdefault(key, threading.RLock())
++
++
+ # ------------------------------------------------------------------ utils
+ def log(*a):
+     msg = f"{datetime.datetime.now():%H:%M:%S} " + " ".join(str(x) for x in a)
+-    print(msg, flush=True)
+-    with open(LOGS / "bot.log", "a", encoding="utf-8") as f:
+-        f.write(msg + "\n")
++    with _LOG_LOCK:
++        print(msg, flush=True)
++        with open(LOGS / "bot.log", "a", encoding="utf-8") as f:
++            f.write(msg + "\n")
+ 
+ 
+ def exe(name):
+@@ -756,7 +777,7 @@
+     return lines
+ 
+ 
+-def captions(vid):
++def _captions_impl(vid):
+     wc = CACHE / f"{vid}.whisper.json"
+     if wc.exists():
+         return json.loads(wc.read_text("utf-8"))
+@@ -803,6 +824,11 @@
+     for a, b in zip(lines, lines[1:]):  # no overlaps, so subtitles never stack
+         a[1] = min(a[1], b[0]) if b[0] > a[0] else a[1]
+     return lines
++
++
++def captions(vid):
++    with _source_lock_for(vid):
++        return _captions_impl(vid)
+ 
+ 
+ def gather_sources():
+@@ -1620,8 +1646,13 @@
+ 
+ # ------------------------------------------------------------------ 4. render
+ def enc():
++    # Bound encoder threads so two parallel renders do not each try to occupy every CPU core.
++    try:
++        threads = max(1, min(8, int(CFG.get("ffmpeg_threads_per_render", 2))))
++    except (TypeError, ValueError):
++        threads = 2
+     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+-            "-video_track_timescale", "30000", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k"]
++            "-threads", str(threads), "-video_track_timescale", "30000", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k"]
+ 
+ 
+ def fontfile():
+@@ -1641,16 +1672,17 @@
+ 
+ 
+ def download(vid):
+-    f = CACHE / f"{vid}.mp4"
+-    if vid in BAD_VIDEOS:
+-        raise RuntimeError(f"download already failed for {vid}")
+-    if not f.exists():
+-        try:
+-            _download(vid)
+-        except Exception:
+-            BAD_VIDEOS.add(vid)
+-            raise
+-    return f
++    with _source_lock_for(vid):
++        f = CACHE / f"{vid}.mp4"
++        if vid in BAD_VIDEOS:
++            raise RuntimeError(f"download already failed for {vid}")
++        if not f.exists():
++            try:
++                _download(vid)
++            except Exception:
++                BAD_VIDEOS.add(vid)
++                raise
++        return f
+ 
+ 
+ CLIENT_TRIES = [None, "youtube:player_client=tv", "youtube:player_client=android_vr",
+@@ -1658,7 +1690,7 @@
+ GOOD = {"client": None}
+ 
+ 
+-def ytdlp_download(url, out_tmpl, fmt, extra=()):
++def _ytdlp_download_impl(url, out_tmpl, fmt, extra=()):
+     """Try YouTube's player clients in turn: YouTube often withholds formats from one client but not another."""
+     tries = [GOOD["client"]] + [c for c in CLIENT_TRIES if c != GOOD["client"]]
+     last = ""
+@@ -1674,6 +1706,13 @@
+         if not any(k in last.lower() for k in ("format is not available", "403", "sign in", "only images")):
+             break  # unrelated error (cookies, network...): retrying other clients will not help
+     raise RuntimeError("yt-dlp failed: " + last[-600:])
++
++
++def ytdlp_download(url, out_tmpl, fmt, extra=()):
++    # Render workers may request different uncached sources at once. Keep external extraction
++    # serialized to avoid hammering YouTube or racing the shared preferred-client setting.
++    with _YTDLP_LOCK:
++        return _ytdlp_download_impl(url, out_tmpl, fmt, extra)
+ 
+ 
+ def _download(vid):
+@@ -1905,7 +1944,7 @@
+     return 0.0
+ 
+ 
+-def card_bg(kind):
++def _card_bg_impl(kind):
+     """The gradient background is rendered once and reused (much faster than computing it per card)."""
+     W, H = LAYOUT[kind][:2]
+     bg = ROOT / "work" / f"bg_{kind}.png"
+@@ -1914,6 +1953,11 @@
+              "geq=r='15+10*sin(X/100)':g='15+10*cos(Y/100)':b='20+15*sin((X+Y)/150)',vignette=PI/4",
+              "-frames:v", "1", str(bg)])
+     return str(bg)
++
++
++def card_bg(kind):
++    with _ASSET_LOCK:
++        return _card_bg_impl(kind)
+ 
+ 
+ EDGE = {"failed_at": 0.0}
+@@ -2067,7 +2111,7 @@
+     log(f"{eng} voice unavailable ({why.strip()[:100]}); skipping it for the next {tts_hours(eng)}h")
+ 
+ 
+-def speak(text, base, voice=None):
++def _speak_impl(text, base, voice=None):
+     """Narrate `text`: tries the engines in tts_order, remembering failures so a broken one costs one try, not one per card."""
+     for eng in CFG["tts_order"]:
+         if eng == "azure" and not CFG.get("azure_speech_key", "").strip():
+@@ -2099,7 +2143,14 @@
+     return None
+ 
+ 
+-def card_still(vid, t, kind):
++def speak(text, base, voice=None):
++    # Several formats can need narration at once. Serialize TTS because engines and state
++    # failure cooldowns are shared, while FFmpeg rendering of those outputs still runs parallel.
++    with _TTS_LOCK:
++        return _speak_impl(text, base, voice)
++
++
++def _card_still_impl(vid, t, kind):
+     """A darkened, blurred still from the source video to sit behind the card text."""
+     W, H = LAYOUT[kind][:2]
+     png = ROOT / "work" / f"still_{vid}_{int(t)}_{kind}.png"
+@@ -2111,6 +2162,13 @@
+     return str(png)
+ 
+ 
++def card_still(vid, t, kind):
++    # Multiple formats may use the same blurred still. Lock creation so FFmpeg never reads
++    # an image while another worker is still writing it.
++    with _ASSET_LOCK:
++        return _card_still_impl(vid, t, kind)
++
++
+ def card_bg_ref(items, i):
+     """Pick the nearest clip (next first, else previous) to borrow a background frame from."""
+     for j in list(range(i + 1, len(items))) + list(range(i - 1, -1, -1)):
+@@ -2123,9 +2181,12 @@
+ def card(text, kind, out, voice_name=None, bg=None):
+     """Narrated transition card: slowly zooming blurred frame + readable text; silent fallback if TTS fails."""
+     W, H, wrap, fs = LAYOUT[kind]
+-    (ROOT / "work" / "card.txt").write_text(textwrap.fill(text, wrap), "utf-8")
+-    
+-    audio = speak(text, OUT / f"temp_voice_{int(time.time() * 1000)}", voice_name)
++    out = Path(out)
++    text_path = out.with_name(f"{out.stem}.card.txt")
++    text_path.write_text(textwrap.fill(text, wrap), "utf-8")
++    audio_base = RUN / "voiceovers" / f"{out.parent.name}_{out.stem}_card_voice"
++    audio_base.parent.mkdir(parents=True, exist_ok=True)
++    audio = speak(text, audio_base, voice_name)
+     spoken = audio is not None
+     if not spoken:
+         log("no voice engine worked for this card; using a silent card")
+@@ -2140,7 +2201,7 @@
+     pre = ""
+     if still:  
+         pre = f"crop={W}:{H}:x='(iw-{W})*t/{secs}':y='(ih-{H})/2',"
+-    text_f = (f"drawtext={fontarg()}textfile='work/card.txt':fontcolor=white:fontsize={fs}:line_spacing=12:"
++    text_f = (f"drawtext={fontarg()}textfile='{ff_filter_path(text_path)}':fontcolor=white:fontsize={fs}:line_spacing=12:"
+               "borderw=3:bordercolor=black@0.7:box=1:boxcolor=black@0.38:boxborderw=26:x=(w-text_w)/2:y=(h-text_h)/2")
+     a_in = ["-i", str(audio)] if spoken else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+     af = ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo"] if spoken else []
+@@ -2548,7 +2609,7 @@
+         return 0.0
+ 
+ 
+-def _write_qa_artifacts(path, q):
++def _write_qa_artifacts_impl(path, q):
+     path = Path(path)
+     try:
+         report_path = path.with_name(path.stem + "_qa.json")
+@@ -2595,6 +2656,11 @@
+             writer.writerow(row)
+     except (OSError, csv.Error, ValueError) as exc:
+         log("could not write quality history row:", str(exc)[:160])
++
++
++def _write_qa_artifacts(path, q):
++    with _QUALITY_CSV_LOCK:
++        return _write_qa_artifacts_impl(path, q)
+ 
+ 
+ def qa_report(path, kind, expected_seconds=None, full_decode=True, render_verified=False):
+@@ -2823,6 +2889,75 @@
+     return sum(1 for u in s["uploads"] if time.time() - u.get("ts", 0) < 86400)
+ 
+ 
++def _render_one_output(spec, plan, stamp):
++    """Render and quality-check one output; safe to run in a bounded worker thread."""
++    oid = str(spec.get("id") or f"output_{time.time_ns()}")
++    profile = "short" if spec.get("profile") == "short" else "long"
++    key = f"{stamp}_{oid}"
++    dest = OUT / f"{key}.mp4"
++    result = metadata_for_output(plan, spec, [])
++    try:
++        dur, marks = render(spec["items"], profile, key)
++        result = metadata_for_output(plan, spec, marks)
++        result["qa"] = qa_report(dest, profile, expected_seconds=dur, full_decode=False, render_verified=True)
++        result["rendered_seconds"] = round(float(dur), 2)
++        result["item_count"] = len(spec.get("items", []))
++    except Exception as exc:
++        log(f"{oid} render/QA failed:", traceback.format_exc()[-900:])
++        try:
++            result["qa"] = qa_report(dest, profile, full_decode=False, render_verified=False)
++        except Exception as qa_exc:
++            result["qa"] = {"file": dest.name, "kind": profile, "flags": [],
++                             "critical_failures": [], "status": "critical_failure", "technical_score": 0,
++                             "qa_exception": str(qa_exc)[:240]}
++        result["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(exc)[:240])
++        result["qa"]["status"] = "critical_failure"
++        result["qa"]["technical_score"] = 0
++        _write_qa_artifacts(dest, result["qa"])
++    return oid, result
++
++
++def render_outputs_concurrently(specs, plan, stamp):
++    """Render all eligible tiers concurrently, bounded to protect CPU/RAM and shared resources."""
++    if not specs:
++        return {}
++    try:
++        requested = max(1, min(4, int(CFG.get("max_parallel_renders", 2))))
++    except (TypeError, ValueError):
++        requested = 2
++    workers = min(len(specs), requested) if CFG.get("parallel_rendering", True) else 1
++    try:
++        ff_threads = max(1, min(8, int(CFG.get("ffmpeg_threads_per_render", 2))))
++    except (TypeError, ValueError):
++        ff_threads = 2
++    log(f"render scheduler: {len(specs)} eligible output(s), {workers} concurrent render worker(s), "
++        f"{ff_threads} FFmpeg encoder thread(s) per render")
++    results = {}
++    if workers <= 1:
++        for spec in specs:
++            oid, result = _render_one_output(spec, plan, stamp)
++            results[oid] = result
++    else:
++        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="editorial-render") as pool:
++            future_to_spec = {pool.submit(_render_one_output, spec, plan, stamp): spec for spec in specs}
++            for future in as_completed(future_to_spec):
++                spec = future_to_spec[future]
++                fallback_id = str(spec.get("id") or "output")
++                try:
++                    oid, result = future.result()
++                except Exception as exc:
++                    log(f"unexpected worker failure for {fallback_id}:", traceback.format_exc()[-600:])
++                    result = metadata_for_output(plan, spec, [])
++                    result["qa"] = {"file": f"{stamp}_{fallback_id}.mp4", "kind": spec.get("profile", "long"),
++                                     "flags": [], "critical_failures": ["worker failed: " + str(exc)[:240]],
++                                     "status": "critical_failure", "technical_score": 0}
++                    oid = fallback_id
++                results[oid] = result
++                log(f"render worker complete: {oid} ({result.get('rendered_seconds', 'failed')}s)")
++    # Dict insertion order follows completion in the threaded branch. Rebuild in editorial priority order.
++    return {str(spec.get("id")): results[str(spec.get("id"))] for spec in specs if str(spec.get("id")) in results}
++
++
+ def run_once():
+     global RUN
+     if _CONFIG_PRIVACY_REQUESTED != "private":
+@@ -2850,35 +2985,25 @@
+     specs = list(plan.get("outputs") or [])
+     if CFG["upload"] and len(specs) > upload_slots:
+         log(f"daily upload quota: preserving all {len(specs)} eligible local renders; at most {upload_slots} can upload automatically today")
+-    meta, thumbs = {}, None
+-    # Output ordering is deliberate: full story first, then standalone clips, teaser, extra compilation, documentary.
++    # Build one shared editorial plan, then render its eligible outputs concurrently.
++    # Only rendering/QA is parallelized: research/planning is shared, and YouTube uploads stay
++    # serial afterward to enforce daily quotas, visibility verification and duplicate-upload state.
++    meta = render_outputs_concurrently(specs, plan, stamp)
++    thumbs = None
++    # Thumbnail generation is kept serial because the existing thumbnail helper uses a shared text file.
+     for spec in specs:
+-        oid = str(spec.get("id") or f"output_{len(meta)+1}")
+-        profile = "short" if spec.get("profile") == "short" else "long"
+-        key = f"{stamp}_{oid}"
+-        dest = OUT / f"{key}.mp4"
+-        meta[oid] = metadata_for_output(plan, spec, [])
++        oid = str(spec.get("id") or "output")
++        m = meta.get(oid)
++        if not m or not spec.get("thumbnail") or not CFG.get("thumbnail") or not m.get("rendered_seconds"):
++            continue
+         try:
+-            dur, marks = render(spec["items"], profile, key)
+-            meta[oid] = metadata_for_output(plan, spec, marks)
+-            meta[oid]["qa"] = qa_report(dest, profile, expected_seconds=dur, full_decode=False, render_verified=True)
+-            meta[oid]["rendered_seconds"] = round(float(dur), 2)
+-            meta[oid]["item_count"] = len(spec.get("items", []))
+-            if spec.get("thumbnail") and CFG.get("thumbnail"):
+-                try:
+-                    thumbs = OUT / f"{stamp}_thumb.jpg"
+-                    thumbnail(plan["top"], plan["top_t"], plan["script"].get("thumb_text", ""), thumbs)
+-                    meta[oid]["thumbnail_path"] = str(thumbs)
+-                except Exception as e:
+-                    log("thumbnail skipped:", e)
++            if thumbs is None:
++                thumbs = OUT / f"{stamp}_thumb.jpg"
++                thumbnail(plan["top"], plan["top_t"], plan["script"].get("thumb_text", ""), thumbs)
++            m["thumbnail_path"] = str(thumbs)
+         except Exception as e:
+-            log(f"{oid} render failed:", traceback.format_exc()[-900:])
+-            meta[oid]["qa"] = qa_report(dest, profile, full_decode=False, render_verified=False)
+-            meta[oid]["qa"].setdefault("critical_failures", []).append("render stage failed: " + str(e)[:240])
+-            meta[oid]["qa"]["status"] = "critical_failure"
+-            meta[oid]["qa"]["technical_score"] = 0
+-            _write_qa_artifacts(dest, meta[oid]["qa"])
+-        atomic_write_text(OUT / f"{stamp}_meta.json", json.dumps({"pipeline_version": PIPELINE_VERSION, "stamp": stamp, "plan": plan, "meta": meta}, indent=2, ensure_ascii=False))
++            log("thumbnail skipped:", e)
++    atomic_write_text(OUT / f"{stamp}_meta.json", json.dumps({"pipeline_version": PIPELINE_VERSION, "stamp": stamp, "plan": plan, "meta": meta}, indent=2, ensure_ascii=False))
+     edl = {"pipeline_version": PIPELINE_VERSION, "stamp": stamp, "topic": plan.get("topic"),
+            "outputs": [{"id": spec.get("id"), "tier": spec.get("tier"), "label": spec.get("label"),
+                         "profile": spec.get("profile"),
+@@ -3209,14 +3334,14 @@
+         print("""SA video bot v5 commands:
+   python bot.py doctor             Check dependencies, API access and download/TTS readiness
+   python bot.py auth               Authorize YouTube once
+-  python bot.py run                Run one production cycle
++  python bot.py run                Run one production cycle; eligible output tiers render concurrently
+   python bot.py watch              Run repeated cycles using run_every_hours
+   python bot.py models             Show Gemini model fallback order
+   python bot.py voice              Prepare/check configured voice assets
+   python bot.py qa FILE [long|short]  Inspect media; write technical/visual reports and contact sheets
+   python bot.py upload STAMP       Upload a previous run's QA-passing outputs as PRIVATE
+ 
+-Uploads are forced to PRIVATE. This program never changes a video to public as part of publication.
++Eligible output tiers render concurrently (default: 2 workers). Set max_parallel_renders=1 for sequential rendering.\nUploads are forced to PRIVATE. This program never changes a video to public as part of publication.
+ """)
+     elif cmd == "doctor":
+         doctor()

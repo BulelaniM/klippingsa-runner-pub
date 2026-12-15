@@ -1,0 +1,394 @@
+--- bot_v8_1.py
++++ bot_v8_2.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-sa_viral_bot Editorial Pro v8.0: private-first, concurrent multi-format South African video production pipeline.
++sa_viral_bot Editorial Pro v8.2: private-first, concurrent multi-format South African video production pipeline.
+ 
+     python bot.py doctor   # checks everything is installed and working
+     python bot.py auth     # one-time YouTube login
+@@ -64,7 +64,7 @@
+     BaseModel = object
+ 
+ ROOT = Path(os.environ.get("SA_BOT_ROOT") or Path(__file__).resolve().parent)
+-PIPELINE_VERSION = "8.2"
++PIPELINE_VERSION = "8.3"
+ DEFAULTS = {
+     "gemini_api_key": "", "model": "gemini-3.5-flash-lite", "model_fallbacks": [], "auto_models": True,
+     "niche": "South African online drama, celebrity beefs, Amapiano artist controversies, Mzansi podcast scandals, and viral Twitter SA news",
+@@ -98,8 +98,18 @@
+     "realesrgan_executable": "realesrgan-ncnn-vulkan.exe",
+     "realesrgan_model": "realesrgan-x4plus", "realesrgan_scale": 2,
+     "loading_sfx_enabled": True, "loading_sfx_volume": 0.08,
+-    "teaser_end_slate_seconds": 1.65, "caption_chunk_words_short": 4, "caption_chunk_words_long": 7,
++    "teaser_end_slate_seconds": 1.65,
++    # Consistent TikTok-inspired phrase captions on every content segment and narration beat.
++    "caption_theme": "tiktok", "caption_font_name": "Arial",
++    "caption_font_size_short": 78, "caption_font_size_long": 60,
++    "caption_chunk_words_short": 4, "caption_chunk_words_long": 4,
++    "caption_word_highlight": True, "caption_word_highlight_color": "yellow",
++    "caption_outline_px": 5, "caption_shadow_px": 2,
++    "caption_bottom_margin_short": 350, "caption_bottom_margin_long": 112,
+     "burn_captions": True, "thumbnail": True, "thumbnail_max_words": 4,
++    # Use the supplied KlippingSA ident only on horizontal long-form outputs; place after the opening hook.
++    "long_intro_enabled": True, "long_intro_path": "assets/intro/KlippingSA_Intro.mp4",
++    "long_intro_placement": "after_hook", "long_intro_max_seconds": 12.0,
+     "visual_analysis": True, "visual_scan_mode": "keyframes", "visual_sample_interval_seconds": 0.75, "make_contact_sheets": True,
+     "contact_sheet_max_frames": 48, "face_aware_punch_ins": True,
+     "avoid_duplicate_source_captions": True, "subtitle_detection_samples": 5,
+@@ -1928,41 +1938,111 @@
+     return chunks
+ 
+ 
+-def make_ass(lines, s, e, cut_start, kind, path, alternate_position=False):
+-    """Burn concise, timed generated captions; move them to the top safe zone when source subtitles are baked in."""
++def _caption_highlight_ass_color():
++    """Return an ASS BGR colour code for the current-word accent."""
++    colors = {
++        "yellow": "&H0000D7FF&",   # RGB gold/yellow, represented in ASS BGR order
++        "cyan": "&H00FFFF00&",
++        "green": "&H0000E060&",
++        "white": "&H00FFFFFF&",
++        "orange": "&H000080FF&",
++    }
++    return colors.get(str(CFG.get("caption_word_highlight_color", "yellow")).lower(), colors["yellow"])
++
++
++def _caption_header(kind, alternate_position=False):
++    """Consistent bold, high-contrast short-form caption style for every output tier."""
+     W, H = LAYOUT[kind][:2]
+     short = kind == "short"
+-    size = (58 if short else 42)
+-    words_per_line = max(2, min(7, int(CFG.get("caption_chunk_words_short" if short else "caption_chunk_words_long", 4 if short else 7))))
+-    alignment = 8 if alternate_position else 2  # ASS: top-center when source already carries lower subtitles
+-    mv = (255 if short else 95) if alternate_position else (315 if short else 75)
+-    margin = 58 if short else 65
+-    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\nWrapStyle: 0\n\n[V4+ Styles]\n"
+-            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+-            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+-            "MarginR, MarginV, Encoding\nStyle: Default,Arial,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,"
+-            "100,100,0,0,1,4,1,%d,%d,%d,%d,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
+-            "MarginV, Effect, Text\n") % (W, H, size, alignment, margin, margin, mv)
++    fontsize = int(CFG.get("caption_font_size_short", 78) if short else CFG.get("caption_font_size_long", 60))
++    fontsize = max(28, min(100 if short else 76, fontsize))
++    font = re.sub(r"[\r\n,]", "", str(CFG.get("caption_font_name", "Arial"))) or "Arial"
++    alignment = 8 if alternate_position else 2  # top-center if original source subtitles are already burned in
++    if alternate_position:
++        mv = 255 if short else 128
++    else:
++        mv = int(CFG.get("caption_bottom_margin_short", 350) if short else CFG.get("caption_bottom_margin_long", 112))
++    mv = max(60, min(H // 2, mv))
++    margin = 64 if short else 80
++    outline = max(2, min(8, int(CFG.get("caption_outline_px", 5))))
++    shadow = max(0, min(5, int(CFG.get("caption_shadow_px", 2))))
++    header = (
++        "[Script Info]\nScriptType: v4.00+\n"
++        f"PlayResX: {W}\nPlayResY: {H}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
++        "[V4+ Styles]\n"
++        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
++        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
++        "MarginR, MarginV, Encoding\n"
++        f"Style: Default,{font},{fontsize},&H00FFFFFF,{_caption_highlight_ass_color()},&H00000000,&H70000000,-1,0,0,0,"
++        f"100,100,0,0,1,{outline},{shadow},{alignment},{margin},{margin},{mv},1\n\n"
++        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
++    )
++    return header
++
++
++def _emit_tiktok_phrase_events(events, phrase, begin, finish):
++    """Emit a centered phrase with one word highlighted at a time, using approximate cue timing.
++
++    Source captions often lack true word-level alignment. The highlight is therefore distributed
++    by word length across the original caption cue, not claimed to be a forced alignment.
++    """
++    phrase_words = [re.sub(r"[{}\\]", "", str(w)).strip() for w in str(phrase or "").split()]
++    phrase_words = [w for w in phrase_words if w]
++    if not phrase_words or finish - begin < 0.12:
++        return
++    plain = " ".join(phrase_words)
++    base = f"Dialogue: 0,{ass_t(begin)},{ass_t(finish)},Default,,0,0,0,,"
++    highlight_on = bool(CFG.get("caption_word_highlight", True)) and str(CFG.get("caption_theme", "tiktok")).lower() == "tiktok"
++    # Short cues cannot support reliable individual-word beats; retain the clean TikTok styling.
++    if not highlight_on or len(phrase_words) < 2 or (finish - begin) < max(0.42, 0.13 * len(phrase_words)):
++        events.append(base + plain)
++        return
++    weights = [max(2, len(re.sub(r"[^\w]", "", w))) for w in phrase_words]
++    total_weight = sum(weights) or len(weights)
++    cursor = float(begin)
++    accent = _caption_highlight_ass_color()
++    for idx, (word, weight) in enumerate(zip(phrase_words, weights)):
++        nxt = float(finish) if idx == len(phrase_words) - 1 else cursor + (finish - begin) * weight / total_weight
++        # The phrase remains in place; only the currently spoken word changes to the accent colour.
++        decorated = []
++        for j, part in enumerate(phrase_words):
++            if j == idx:
++                decorated.append("{" + "\\c" + accent + "}" + part + "{\\c&H00FFFFFF&}")
++            else:
++                decorated.append(part)
++        if nxt - cursor >= 0.035:
++            events.append(f"Dialogue: 0,{ass_t(cursor)},{ass_t(nxt)},Default,,0,0,0,," + " ".join(decorated))
++        cursor = nxt
++
++
++def make_ass(lines, s, e, cut_start, kind, path, alternate_position=False):
++    """Burn TikTok-inspired captions into source clips: bold type, thick outline, phrase chunks, active-word accent."""
++    short = kind == "short"
++    words_per_line = max(2, min(5, int(CFG.get("caption_chunk_words_short" if short else "caption_chunk_words_long", 4))))
++    head = _caption_header(kind, alternate_position=alternate_position)
+     ev = []
+     for ls, le, text in lines:
+         if le <= s or ls >= e:
+             continue
+-        a, b = max(float(ls), float(s)) - cut_start, min(float(le), float(e) + 0.35) - cut_start
++        a = max(float(ls), float(s)) - cut_start
++        b = min(float(le), float(e) + 0.35) - cut_start
+         span = b - a
+         clean_text = re.sub(r"[{}\\]", "", str(text or "")).strip()
+-        if span < 0.22 or not clean_text:
++        if span < 0.12 or not clean_text:
+             continue
+         chunks = _split_caption_phrase(clean_text, words_per_line)
+-        if len(chunks) <= 1 or span < 0.85:
+-            ev.append(f"Dialogue: 0,{ass_t(a)},{ass_t(b)},Default,,0,0,0,,{clean_text}")
++        if not chunks:
++            continue
++        if len(chunks) == 1:
++            _emit_tiktok_phrase_events(ev, chunks[0], a, b)
+             continue
+         weights = [max(1, len(x.split())) for x in chunks]
+         total = sum(weights) or 1
+         cursor = a
+         for ix, (chunk, weight) in enumerate(zip(chunks, weights)):
+-            nxt = b if ix == len(chunks)-1 else cursor + span * weight / total
+-            if nxt - cursor >= 0.18:
+-                ev.append(f"Dialogue: 0,{ass_t(cursor)},{ass_t(nxt)},Default,,0,0,0,,{chunk}")
++            nxt = b if ix == len(chunks) - 1 else cursor + span * weight / total
++            if nxt - cursor >= 0.12:
++                _emit_tiktok_phrase_events(ev, chunk, cursor, nxt)
+             cursor = nxt
+     Path(path).parent.mkdir(parents=True, exist_ok=True)
+     Path(path).write_text(head + "\n".join(ev) + "\n", "utf-8")
+@@ -2658,14 +2738,12 @@
+ 
+ 
+ def make_voiceover_ass(text, duration, kind, path):
+-    """Create approximate burned captions for generated narration, positioned away from lower-thirds."""
+-    W, H = LAYOUT[kind][:2]
+-    fontsize = 54 if kind == "short" else 42
+-    margin_v = 300 if kind == "short" else 88
+-    char_width = 22 if kind == "short" else 34
++    """Create the same TikTok-inspired phrase captions for AI narration and documentary beats."""
++    short = kind == "short"
++    max_words = max(2, min(5, int(CFG.get("caption_chunk_words_short" if short else "caption_chunk_words_long", 4))))
++    char_width = 26 if short else 46
+     words = re.findall(r"\S+", str(text or ""))
+     chunks, current = [], []
+-    max_words = 5 if kind == "short" else 8
+     for word in words:
+         candidate = " ".join(current + [word])
+         if current and (len(candidate) > char_width or len(current) >= max_words):
+@@ -2676,19 +2754,13 @@
+         chunks.append(" ".join(current))
+     weights = [max(1, len(x.split())) for x in chunks]
+     total = sum(weights) or 1
+-    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\nWrapStyle: 0\n\n[V4+ Styles]\n"
+-            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+-            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+-            "MarginR, MarginV, Encoding\nStyle: Default,Arial,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,"
+-            "100,100,0,0,1,4,1,8,70,70,%d,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "
+-            "MarginV, Effect, Text\n") % (W, H, fontsize, margin_v)
++    head = _caption_header(kind, alternate_position=False)
+     events, cursor = [], 0.0
+-    for chunk, weight in zip(chunks, weights):
+-        span = duration * weight / total
+-        begin, finish = cursor, min(duration, cursor + span)
++    for idx, (chunk, weight) in enumerate(zip(chunks, weights)):
++        finish = float(duration) if idx == len(chunks) - 1 else min(float(duration), cursor + float(duration) * weight / total)
++        _emit_tiktok_phrase_events(events, chunk, cursor, finish)
+         cursor = finish
+-        clean = re.sub(r"[{}\\]", "", chunk)
+-        events.append(f"Dialogue: 0,{ass_t(begin)},{ass_t(finish)},Default,,0,0,0,,{clean}")
++    Path(path).parent.mkdir(parents=True, exist_ok=True)
+     Path(path).write_text(head + "\n".join(events) + "\n", "utf-8")
+     return bool(events)
+ 
+@@ -2796,6 +2868,116 @@
+     return get_audio_duration(out)
+ 
+ 
++def _resolve_project_asset(value):
++    path = Path(str(value or ""))
++    return path if path.is_absolute() else ROOT / path
++
++
++def add_long_intro_to_outputs(specs, root_dir=None):
++    """Insert the supplied channel bumper into long-form outputs only, after the opening hook by default."""
++    if not CFG.get("long_intro_enabled", True):
++        return 0
++    project_root = Path(root_dir) if root_dir is not None else ROOT
++    intro_cfg = Path(str(CFG.get("long_intro_path", "assets/intro/KlippingSA_Intro.mp4")))
++    intro_path = intro_cfg if intro_cfg.is_absolute() else project_root / intro_cfg
++    if not intro_path.is_file():
++        log(f"long-form intro enabled but file is missing: {intro_path}; rendering without the bumper")
++        return 0
++    count = 0
++    placement = str(CFG.get("long_intro_placement", "after_hook")).lower()
++    for spec in specs:
++        if str(spec.get("profile", "long")) != "long":
++            continue
++        items = spec.get("items")
++        if not isinstance(items, list) or not items or any(it.get("k") == "intro" for it in items if isinstance(it, dict)):
++            continue
++        insert_at = 0 if placement in {"start", "before_hook"} else min(1, len(items))
++        items.insert(insert_at, {"k": "intro", "path": str(intro_path.resolve()),
++                                 "brand": "KlippingSA", "placement": placement})
++        count += 1
++    if count:
++        log(f"KlippingSA intro queued for {count} long-form output(s), placement={placement}; Shorts/teasers unchanged")
++    return count
++
++
++def render_brand_intro(item, kind, out):
++    """Transcode the provided intro to the target long-form profile so it concatenates cleanly with rendered parts."""
++    source = _resolve_project_asset(item.get("path", CFG.get("long_intro_path", "assets/intro/KlippingSA_Intro.mp4")))
++    if not source.is_file():
++        log(f"brand intro unavailable at render time: {source}; skipping bumper")
++        return 0.0
++    probe = probe_media(source)
++    streams = probe.get("streams") or []
++    video_stream = next((x for x in streams if x.get("codec_type") == "video"), None)
++    audio_stream = next((x for x in streams if x.get("codec_type") == "audio"), None)
++    if not video_stream:
++        log(f"brand intro has no video stream: {source}; skipping bumper")
++        return 0.0
++    duration = float((probe.get("format") or {}).get("duration") or video_stream.get("duration") or 0)
++    duration = min(duration, max(1.0, float(CFG.get("long_intro_max_seconds", 12.0))))
++    if duration <= 0:
++        log(f"brand intro duration is invalid: {source}; skipping bumper")
++        return 0.0
++    w, h = LAYOUT["long"][:2]
++    bg = str(CFG.get("matte_background_color", "0x111318"))
++    vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,"
++          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={bg},fps=30,setsar=1,format=yuv420p")
++    cmd = [exe("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
++    if audio_stream:
++        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
++    else:
++        cmd += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
++                "-map", "0:v:0", "-map", "1:a:0"]
++    cmd += ["-t", f"{duration:.3f}", "-vf", vf,
++            "-af", "aresample=44100:async=1:first_pts=0,aformat=sample_rates=44100:channel_layouts=stereo",
++            *enc(), "-movflags", "+faststart", str(out)]
++    result = run(cmd, check=False, full=True)
++    if result.returncode != 0 or not Path(out).is_file() or Path(out).stat().st_size < 10000:
++        Path(out).unlink(missing_ok=True)
++        log("brand intro transcode failed; continuing without intro:", (result.stderr or "")[-300:])
++        return 0.0
++    made = probe_media(out)
++    made_streams = made.get("streams") or []
++    actual = float((made.get("format") or {}).get("duration") or 0)
++    if (not any(x.get("codec_type") == "video" for x in made_streams)
++            or not any(x.get("codec_type") == "audio" for x in made_streams)
++            or actual < duration - 0.5):
++        Path(out).unlink(missing_ok=True)
++        log("brand intro verification failed; continuing without intro")
++        return 0.0
++    log(f"brand intro rendered: {source.name}, {actual:.2f}s, {w}x{h}")
++    return actual
++
++
++def render_plan_signature(items, kind):
++    """Signature includes intro asset and caption settings, preventing stale render reuse after style changes."""
++    fields = ("k", "vid", "s", "e", "text", "narration", "reaction", "effect", "overlay_text",
++              "overlay_style", "overlay_seconds", "overlay_start_seconds", "chapter", "mid", "role")
++    normalized = []
++    for item in items:
++        row = {key: item.get(key) for key in fields if key in item}
++        path_value = item.get("path") if item.get("k") == "intro" else None
++        if path_value:
++            asset = Path(str(path_value))
++            if asset.is_file():
++                row["asset_sha256"] = sha256_file(asset)
++            row["asset_path"] = str(asset.resolve())
++        visuals = []
++        for visual in item.get("visuals", []) if isinstance(item.get("visuals"), list) else []:
++            visuals.append({key: visual.get(key) for key in ("asset_path", "vid", "s", "e", "media_type", "visual_role") if key in visual})
++        if visuals:
++            row["visuals"] = visuals
++        normalized.append(row)
++    caption_keys = ("caption_theme", "caption_font_name", "caption_font_size_short", "caption_font_size_long",
++                    "caption_chunk_words_short", "caption_chunk_words_long", "caption_word_highlight",
++                    "caption_word_highlight_color", "caption_outline_px", "caption_shadow_px",
++                    "caption_bottom_margin_short", "caption_bottom_margin_long", "burn_captions")
++    signature = {"pipeline": PIPELINE_VERSION, "kind": kind, "items": normalized,
++                 "captions": {key: CFG.get(key) for key in caption_keys}}
++    payload = json.dumps(signature, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
++    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
++
++
+ def render(items, kind, name):
+     """Render from the EDL, validate cache reuse, and fall back to re-encoding if concat-copy fails."""
+     final = OUT / f"{name}.mp4"
+@@ -2810,15 +2992,16 @@
+             expected = float(d.get("t", 0))
+             tolerance = max(3.0, expected * 0.03)
+             manifest_version_ok = d.get("version") == PIPELINE_VERSION
++            plan_signature_ok = d.get("plan_signature") == render_plan_signature(items, kind)
+             expected_hash = str(d.get("sha256") or "")
+             hash_ok = bool(expected_hash) and sha256_file(final) == expected_hash
+             master = d.get("audio_master") or {}
+             master_ok = (not CFG.get("master_audio_normalization", True) and master.get("status") == "disabled") or master.get("status") == "pass"
+-            if (manifest_version_ok and hash_ok and master_ok and v and a and actual > 0 and expected > 0
++            if (manifest_version_ok and plan_signature_ok and hash_ok and master_ok and v and a and actual > 0 and expected > 0
+                     and abs(actual - expected) <= tolerance):
+                 log(f"{final.name} hash/streams/duration/audio-master manifest verified; reusing it")
+                 return expected, [tuple(x) for x in d.get("marks", [])]
+-            log(f"cached render failed verification (version={manifest_version_ok}, hash={hash_ok}, "
++            log(f"cached render failed verification (version={manifest_version_ok}, plan={plan_signature_ok}, hash={hash_ok}, "
+                 f"audio_master={master_ok}, actual={actual:.2f}s, planned={expected:.2f}s); rebuilding")
+         except Exception as exc:
+             log(f"cached render is invalid; rebuilding {final.name}:", str(exc)[:240])
+@@ -2836,7 +3019,9 @@
+         out = pdir / f"{i:03d}.mp4"
+         if it.get("chapter"):
+             marks.append((planned_t, it["chapter"]))
+-        if it["k"] == "card":
++        if it["k"] == "intro":
++            d = render_brand_intro(it, kind, out) if kind == "long" else 0.0
++        elif it["k"] == "card":
+             d = card(it["text"], kind, out, bg=card_bg_ref(items, i))
+         elif it["k"] == "voiceover":
+             d = render_voiceover(it, kind, out, f"{name}_{i}")
+@@ -2852,7 +3037,7 @@
+             parts.append(out)
+             planned_t += d
+         else:
+-            log(f"{kind} EDL item {i + 1} did not render; it will not be concatenated")
++            log(f"{kind} EDL item {i + 1} ({it.get('k')}) did not render; it will not be concatenated")
+     min_parts = 1 if kind == "short" else 3
+     if len(parts) < min_parts:
+         raise RuntimeError(f"{kind}: only {len(parts)} usable parts rendered; need at least {min_parts}")
+@@ -2913,9 +3098,9 @@
+     actual_t = float((mastered_probe.get("format") or {}).get("duration") or 0)
+     os.replace(temp_final, final)
+     log(f"rendered {final.name} (planned {planned_t:.1f}s, actual {actual_t:.1f}s, {len(parts)} parts)")
+-    atomic_write_text(side, json.dumps({"version": PIPELINE_VERSION, "t": planned_t, "actual_t": actual_t,
+-                                        "marks": marks, "parts": len(parts), "audio_master": master_info,
+-                                        "sha256": sha256_file(final)}, indent=2, ensure_ascii=False))
++    atomic_write_text(side, json.dumps({"version": PIPELINE_VERSION, "plan_signature": render_plan_signature(items, kind),
++                                        "t": planned_t, "actual_t": actual_t, "marks": marks, "parts": len(parts),
++                                        "audio_master": master_info, "sha256": sha256_file(final)}, indent=2, ensure_ascii=False))
+     return planned_t, marks
+ 
+ 
+@@ -3519,6 +3704,9 @@
+         run([exe("yt-dlp"), "--update-to", CFG["ytdlp_channel"]], check=False)  # YouTube changes weekly
+     plan = build_plan()
+     specs = list(plan.get("outputs") or [])
++    intro_count = add_long_intro_to_outputs(specs)
++    if intro_count:
++        log(f"brand intro will be rendered in {intro_count} long-form output(s); Shorts/teasers remain unchanged")
+     if CFG["upload"] and len(specs) > upload_slots:
+         log(f"daily upload quota: preserving all {len(specs)} eligible local renders; at most {upload_slots} can upload automatically today")
+     # Build one shared editorial plan, then render its eligible outputs concurrently.

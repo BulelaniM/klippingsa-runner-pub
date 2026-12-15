@@ -1,0 +1,40 @@
+KlippingSA Editorial Pro v9.2.4 — Animated long-form end card and subscribe pill
+
+WHAT CHANGED
+- Replaces the static end slate with an animated 16:9 end card using existing FFmpeg only:
+  the main headline rises/fades in, an amber rule reveals across the frame, the brand line fades in,
+  and the subscribe button softly pulses.
+- The in-footage subscribe pill on the final long-form source clip slides in from the right and its
+  text has a restrained pulse.
+- End card remains long-form only. Shorts, research, source discovery, scriptwriting, EDL order,
+  narration selection and captions are otherwise unchanged.
+- Bumps PIPELINE_VERSION to 9.2.4 so cached rendered output is rebuilt.
+- Retains v9.2.3 input-seek/audio-preservation fix and the Gemini 503 cooldown/fallback fix.
+- No new package or external asset is required; FFmpeg draws the end card.
+
+INSTALL
+1. Stop the bot and back up the files listed in the bundle notes below.
+2. Extract this ZIP into C:\Users\Bulel\sa_viral_bot, allowing included files to overwrite.
+3. Do NOT replace config.json, state.json, .env, cookies, tokens, or OAuth files.
+4. The current saved config used end_card_seconds=4.0. Six seconds is recommended for the animation.
+   Merge this one value into the existing config.json (do not replace the config):
+       "end_card_seconds": 6.0
+   Existing end_card_enabled=true and subscribe_overlay_enabled=true settings activate the animation.
+5. Validate and test from PowerShell:
+       python -m json.tool .\config.json > $null
+       python -m py_compile bot.py bot_editorial_pro.py style_profile.py test_animated_end_card.py test_bot_editorial_pro.py
+       python -m unittest -v test_animated_end_card
+       python -m unittest -v test_cut_audio_regression test_rerender_output test_model_fallback_503
+
+TARGETED RERENDER (NO RESEARCH / NO UPLOAD)
+If out\20261012_1800_meta.json still contains the saved story plan, run:
+    python rerender_output.py 20261012_1800 story
+This command uses the saved plan, explicitly disables upload in that process and does not repeat research
+or scriptwriting. It rewrites out\20261012_1800_story.mp4 and reports audio QA. Review the output manually.
+If the saved metadata/plan is missing or invalid, stop; do not start a new production cycle just for this test.
+
+SAFETY / NOTES
+- Upload visibility remains PRIVATE; public release remains a separate manual decision.
+- The end card is generated without music, with a silent stereo audio bed for compatibility with the
+  existing renderer. It does not create actual clickable YouTube end-screen elements.
+- Keep the old files backed up until the rendered output passes visual/audio review.
