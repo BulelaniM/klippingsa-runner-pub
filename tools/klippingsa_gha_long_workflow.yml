@@ -136,6 +136,7 @@ jobs:
           KLIPPINGSA_YT_CLIENT_SECRET_JSON: ${{ secrets.KLIPPINGSA_YT_CLIENT_SECRET_JSON }}
           KLIPPINGSA_CHANNEL_ID: ${{ secrets.KLIPPINGSA_CHANNEL_ID }}
           KLIPPINGSA_YT_COOKIES_TXT: ${{ secrets.KLIPPINGSA_YT_COOKIES_TXT }}
+          KLIPPINGSA_ALLOW_SINGLE_CLIP_FALLBACK: "1"
         run: |
           ARGS=""
           if [ -n "${{ inputs.seed_video_id }}" ]; then
