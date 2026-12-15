@@ -516,7 +516,7 @@ def fetch_tiktok_ig_sa_drama(*, limit: int = 16) -> list[dict[str, str]]:
 
 
 def _compact_search_query(raw_text: str, *, append_sa: bool = True) -> str:
-    head = re.split(r"\s+[-|:]\s+|\s+/\s+", _clean_line(raw_text, 120), maxsplit=1)[0]
+    head = re.split(r":\s+|\s+[-|:]\s+|\s+/\s+", _clean_line(raw_text, 120), maxsplit=1)[0]
     head = re.sub(r"\bSA\b", "South Africa", head)
     head = _QUERY_FILLER_RE.sub(" ", head)
     head = re.sub(r"[\"'“”‘’#/@|()\[\]&]+", " ", head)

@@ -389,9 +389,10 @@ def _patch_cloud_runtime() -> _CloudStorage:
         "SA_BOT_KLIPPINGSA_SOURCE_LED": "1",
         "SA_BOT_KLIPPINGSA_SOURCE_LED_FREE_LLM_AUTHORIZED": "1",
         "SA_BOT_KLIPPINGSA_MULTIMODAL_SELECT": "1",
-        "SA_BOT_KLIPPINGSA_SELECT_MODEL": "gemini-3.8-flash",
+        "SA_BOT_KLIPPINGSA_SELECT_MODEL": "gemini-3-flash-preview",
         "SA_BOT_KLIPPINGSA_GEMINI_ASR_AUDIT": "1",
-        "SA_BOT_KLIPPINGSA_ASR_AUDIT_MODEL": "gemini-3.8-flash",
+        "SA_BOT_KLIPPINGSA_ASR_AUDIT_MODEL": "gemini-3-flash-preview",
+        "GEMINI_MODEL": "gemini-3-flash-preview",
         "SA_BOT_KLIPPINGSA_PAID_GEMINI": "1",
         "SA_BOT_KLIPPINGSA_SPEAKER_FRAMING": "1",
         "SA_BOT_KLIPPINGSA_ACTIVE_SPEAKER_FRAMING": "1",
@@ -408,7 +409,7 @@ def _patch_cloud_runtime() -> _CloudStorage:
         "SA_BOT_KLIPPINGSA_FREE_AV_REVIEW": "1",
         "SA_BOT_KLIPPINGSA_HARSH_AV_GATE": "1",
         "SA_BOT_KLIPPINGSA_HARSH_AV_MIN_SCORE": "70",
-        "SA_BOT_KLIPPINGSA_AV_REVIEW_MODEL": "gemini-3.8-flash",
+        "SA_BOT_KLIPPINGSA_AV_REVIEW_MODEL": "gemini-3-flash-preview",
     }
     os.environ.update(cloud_env)
 
@@ -1311,6 +1312,36 @@ def _extract_yt_vid_and_offset(
     return (cand_vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand_vid) else ""), max(0.0, eff_offset)
 
 
+def _load_prestaged_transcript(
+    cand_paths: list[Path],
+    media_sha: str,
+) -> dict[str, Any] | None:
+    """Load and validate a pre-staged transcript.json / polished.json before running live json3 or Whisper."""
+    seen: set[Path] = set()
+    for p in cand_paths:
+        if not p or p in seen or not p.is_file():
+            continue
+        seen.add(p)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        segs = data.get("segments")
+        if not isinstance(segs, list) or not segs:
+            continue
+        has_words = bool(data.get("words")) or any(isinstance(s, dict) and s.get("words") for s in segs)
+        if not has_words:
+            continue
+        src_sha = str(data.get("source_sha256") or "").strip()
+        if src_sha and media_sha and src_sha != media_sha and data.get("provider") != "youtube_json3":
+            continue
+        data["source_sha256"] = media_sha or src_sha
+        return data
+    return None
+
+
 def _faster_whisper_transcribe(
     mp4_path: Path,
     media_sha: str,
@@ -1319,6 +1350,7 @@ def _faster_whisper_transcribe(
     vid: str = "",
     time_offset_s: float = 0.0,
     max_duration_s: float | None = None,
+    queue_dir: Path | None = None,
 ) -> dict[str, Any]:
     from sources import klippingsa_groq_asr
 
@@ -1338,6 +1370,38 @@ def _faster_whisper_transcribe(
             pass
 
     cand_vid, eff_offset = _extract_yt_vid_and_offset(mp4_path, vid=vid, time_offset_s=time_offset_s)
+    prestaged_cands: list[Path] = [
+        mp4_path.parent / "transcript.json",
+        mp4_path.parent / f"{mp4_path.stem}.transcript.json",
+    ]
+    if cand_vid:
+        prestaged_cands.extend([
+            mp4_path.parent / f"{cand_vid}.transcript.json",
+            mp4_path.parent / f"{cand_vid}.polished.json",
+        ])
+    for base_q in (
+        queue_dir,
+        (PERSIST_ROOT / "queue" / cand_vid) if cand_vid else None,
+        (PERSIST_ROOT / "long_queue" / cand_vid) if cand_vid else None,
+    ):
+        if base_q is not None:
+            prestaged_cands.extend([
+                base_q / "transcript.json",
+                *(
+                    [base_q / f"{cand_vid}.transcript.json", base_q / f"{cand_vid}.polished.json"]
+                    if cand_vid
+                    else []
+                ),
+            ])
+    prestaged = _load_prestaged_transcript(prestaged_cands, media_sha)
+    if prestaged is not None:
+        print(
+            f"[cloud] prestaged_transcript_ok vid={cand_vid or mp4_path.stem} "
+            f"words={len(prestaged.get('words') or [])} segs={len(prestaged.get('segments') or [])}",
+            flush=True,
+        )
+        return prestaged
+
     if cand_vid:
         try:
             from tools.klippingsa_zero_budget_runner import fetch_youtube_json3_transcript
@@ -1597,21 +1661,25 @@ def _prepare_source_evidence(
 
     media_sha = _file_sha(mp4_path)
     polished_path = ev_dir / f"{media_sha[:16]}.polished.json"
-    if not polished_path.is_file() and q_polished.is_file():
-        try:
-            q_data = json.loads(q_polished.read_text("utf-8"))
-            if isinstance(q_data, dict) and q_data.get("segments"):
-                if not q_data.get("source_sha256"):
-                    q_data["source_sha256"] = media_sha
-                if q_data.get("source_sha256") == media_sha:
-                    polished_path.write_text(json.dumps(q_data, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+    if not polished_path.is_file():
+        q_pre = _load_prestaged_transcript(
+            [
+                q_dir / "transcript.json",
+                q_dir / f"{vid}.transcript.json",
+                q_polished,
+            ],
+            media_sha,
+        )
+        if q_pre is not None:
+            polished_path.write_text(json.dumps(q_pre, ensure_ascii=False), encoding="utf-8")
+            print(f"[cloud] short_prestaged_transcript_ok vid={vid} segs={len(q_pre.get('segments') or [])}", flush=True)
     if not polished_path.is_file():
         transcript = klippingsa_groq_asr.transcribe_with_fallback(
             mp4_path,
             storage,
-            local_fallback=lambda: _faster_whisper_transcribe(mp4_path, media_sha, storage, vid=vid),
+            local_fallback=lambda: _faster_whisper_transcribe(
+                mp4_path, media_sha, storage, vid=vid, queue_dir=q_dir,
+            ),
         )
         if isinstance(transcript, dict) and not transcript.get("source_sha256"):
             transcript["source_sha256"] = media_sha
@@ -2073,9 +2141,14 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
             media_sha = str(rendered[0]["sha256"])
             import klippingsa_external_watchdog as _short_wd
 
+            short_wd_title = _enrich_short_title(
+                str(proj.get("clip_headline") or cand.get("search_anchor") or src0.get("public_title") or ""),
+                publisher=str(src0.get("publisher") or ""),
+                source_title=str(src0.get("public_title") or ""),
+            )
             short_wd_res = _short_wd.audit_rendered_short_video(
                 media_path,
-                title=str(proj.get("clip_headline") or src0.get("public_title") or ""),
+                title=short_wd_title,
                 publisher=str(src0.get("publisher") or ""),
                 source_title=str(src0.get("public_title") or ""),
                 temp_dir=storage.temp_dir,

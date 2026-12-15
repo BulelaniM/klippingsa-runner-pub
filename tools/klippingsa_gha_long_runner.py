@@ -1794,6 +1794,19 @@ def _prepare_long_source_evidence(
     media_sha = base._file_sha(mp4_path)
     tr_path = ev_dir / f"{media_sha[:16]}.transcript.json"
     if not tr_path.is_file():
+        q_pre_cands = [ev_dir / "transcript.json", ev_dir / f"{vid}.transcript.json"]
+        if q_dir is not None:
+            q_pre_cands = [
+                q_dir / "transcript.json",
+                q_dir / f"{vid}.transcript.json",
+                q_dir / f"{vid}.polished.json",
+                *q_pre_cands,
+            ]
+        q_pre_long = base._load_prestaged_transcript(q_pre_cands, media_sha)
+        if q_pre_long is not None:
+            tr_path.write_text(json.dumps(q_pre_long, ensure_ascii=False), encoding="utf-8")
+            print(f"[cloud-long] prestaged_transcript_ok vid={vid} segs={len(q_pre_long.get('segments') or [])}", flush=True)
+    if not tr_path.is_file():
         win_cap = round(win_end - win_start, 3) if win_end > win_start else None
         transcript = klippingsa_groq_asr.transcribe_with_fallback(
             mp4_path,
@@ -1805,6 +1818,7 @@ def _prepare_long_source_evidence(
                 vid=vid,
                 time_offset_s=win_start,
                 max_duration_s=win_cap,
+                queue_dir=q_dir,
             ),
         )
         if isinstance(transcript, dict) and not transcript.get("source_sha256"):
@@ -4259,8 +4273,9 @@ def execute_long_cloud_cycle(
         os.environ["SA_BOT_KLIPPINGSA_LONG_REAL_CUTOUTS"] = "1"
         os.environ["SA_BOT_KLIPPINGSA_LONG_BASS_DROPS"] = "1"
     storage = base._patch_cloud_runtime()
-    os.environ["SA_BOT_KLIPPINGSA_AV_REVIEW_MODEL"] = "gemini-3.8-flash"
-    os.environ["SA_BOT_KLIPPINGSA_ASR_AUDIT_MODEL"] = "gemini-3.8-flash"
+    os.environ["SA_BOT_KLIPPINGSA_AV_REVIEW_MODEL"] = "gemini-3-flash-preview"
+    os.environ["SA_BOT_KLIPPINGSA_ASR_AUDIT_MODEL"] = "gemini-3-flash-preview"
+    os.environ["GEMINI_MODEL"] = "gemini-3-flash-preview"
     persist = base.PERSIST_ROOT
     state_dir = persist / "state"
     import klippingsa_neural_director as nd

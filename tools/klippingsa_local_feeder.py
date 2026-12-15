@@ -603,6 +603,75 @@ class _ZeroSearchQuotaYTProxy:
         return getattr(self._inner, name)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _prefetch_transcript_json(
+    vid: str,
+    mp4_path: Path,
+    *,
+    cache_dir: Path,
+    time_offset_s: float = 0.0,
+    max_duration_s: float | None = None,
+) -> Path | None:
+    """Pre-fetch $0 YouTube json3 transcript on residential PC and persist transcript.json beside media."""
+    if not mp4_path.is_file():
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tr_path = cache_dir / "transcript.json"
+    media_sha = _sha256_file(mp4_path)
+    if tr_path.is_file():
+        try:
+            existing = json.loads(tr_path.read_text("utf-8"))
+            if (
+                isinstance(existing, dict)
+                and existing.get("source_sha256") == media_sha
+                and isinstance(existing.get("words"), list)
+                and len(existing["words"]) > 0
+                and isinstance(existing.get("segments"), list)
+                and len(existing["segments"]) > 0
+            ):
+                return tr_path
+        except Exception:
+            pass
+
+    try:
+        from tools.klippingsa_zero_budget_runner import fetch_youtube_json3_transcript
+
+        payload = fetch_youtube_json3_transcript(
+            vid,
+            out_dir=cache_dir,
+            source_sha256=media_sha,
+            time_offset_s=float(time_offset_s or 0.0),
+            max_duration_s=max_duration_s,
+        )
+        if not payload.get("words") or not payload.get("segments"):
+            return None
+        tr_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"[feeder] transcript_prefetched vid={vid} words={len(payload['words'])} segs={len(payload['segments'])}",
+            flush=True,
+        )
+        return tr_path
+    except Exception as exc:
+        print(f"[feeder] transcript_prefetch_skip vid={vid} err={str(exc)[:120]}", flush=True)
+        return None
+
+
+def _is_bundle_clip_traction_ok(view_count: int, vph: float, *, is_watchlist: bool) -> bool:
+    """Allow corroborating multi-clip bundle commentary from fresh channels alongside high-velocity anchors."""
+    if is_watchlist:
+        return True
+    if view_count <= 0 and vph <= 0.0:
+        return True
+    return view_count >= 150 or vph >= 15.0
+
+
 def _merge_unique_candidates(primary: list[dict[str, Any]], secondary: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
     seen_vids: set[str] = set()
@@ -1083,7 +1152,7 @@ def run_feeder(
                             and rvid not in rejected_vids
                             and _is_fresh_pub(rpub_at, max_days=7.0, now_ts=now_ts)
                             and not _is_excluded_feeder_source(rpub, rtitle, rcid, sr=sr, lr=lr)
-                            and (not (rvc > 0 or rvph > 0.0) or lr.has_discovered_creator_traction(rvc, rvph, is_watchlist=(rcid in allowed_cids)))
+                            and _is_bundle_clip_traction_ok(rvc, rvph, is_watchlist=(rcid in allowed_cids))
                         ):
                             reusable.append(rcl)
                 if len(reusable) >= 2:
@@ -1150,7 +1219,7 @@ def run_feeder(
             bvph = float(cl.get("views_per_hour") or 0.0)
             if (
                 _is_excluded_feeder_source(mpub, mtitle, mcid, sr=sr, lr=lr)
-                or ((bvc > 0 or bvph > 0.0) and not lr.has_discovered_creator_traction(bvc, bvph, is_watchlist=(mcid in allowed_cids)))
+                or not _is_bundle_clip_traction_ok(bvc, bvph, is_watchlist=(mcid in allowed_cids))
                 or sr._is_off_niche_title(mtitle, require_sa_for_international=(mcid in intl_cids))
                 or sr._NON_CLIP_TRENDING_RE.search(mtitle)
                 or sr._NON_CLIP_TRENDING_RE.search(mpub)
@@ -1509,11 +1578,21 @@ def run_feeder(
         vid = row["vid"]
         dst = ds_dir / "long_queue" / vid
         dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(row["cache_dir"] / f"{vid}_1080p.mp4", dst / f"{vid}_1080p.mp4")
+        mp4_src = row["cache_dir"] / f"{vid}_1080p.mp4"
+        shutil.copy2(mp4_src, dst / f"{vid}_1080p.mp4")
         (dst / "meta.json").write_text(json.dumps(row["meta"], ensure_ascii=False, indent=2), encoding="utf-8")
         thumb = row["cache_dir"] / "source_thumb.jpg"
         if thumb.is_file():
             shutil.copy2(thumb, dst / "source_thumb.jpg")
+        tr_file = _prefetch_transcript_json(
+            vid,
+            mp4_src,
+            cache_dir=row["cache_dir"],
+            time_offset_s=float(row["meta"].get("source_time_offset") or 0.0),
+            max_duration_s=float(row["meta"].get("slice_target_seconds") or 780.0),
+        )
+        if tr_file is not None and tr_file.is_file():
+            shutil.copy2(tr_file, dst / "transcript.json")
 
     for row in staged_bundles:
         bid = row["bundle_id"]
@@ -1536,6 +1615,15 @@ def run_feeder(
             th_s = src_cl / "source_thumb.jpg"
             if th_s.is_file():
                 shutil.copy2(th_s, dst_cl / "source_thumb.jpg")
+            tr_s = _prefetch_transcript_json(
+                cvid,
+                mp4_s,
+                cache_dir=src_cl,
+                time_offset_s=float(cl.get("source_time_offset") or 0.0),
+                max_duration_s=float(cl.get("slice_target_seconds") or 360.0),
+            )
+            if tr_s is not None and tr_s.is_file():
+                shutil.copy2(tr_s, dst_cl / "transcript.json")
 
     for row in staged_shorts:
         vid = row["vid"]
@@ -1545,6 +1633,15 @@ def run_feeder(
         (dst / "meta.json").write_text(json.dumps(row["meta"], ensure_ascii=False, indent=2), encoding="utf-8")
         if row["polished"] is not None:
             shutil.copy2(row["polished"], dst / f"{vid}.polished.json")
+        tr_q = _prefetch_transcript_json(
+            vid,
+            row["mp4"],
+            cache_dir=row["mp4"].parent,
+            time_offset_s=0.0,
+            max_duration_s=None,
+        )
+        if tr_q is not None and tr_q.is_file():
+            shutil.copy2(tr_q, dst / "transcript.json")
 
     if not YUNET_SRC.is_file():
         YUNET_SRC.parent.mkdir(parents=True, exist_ok=True)
