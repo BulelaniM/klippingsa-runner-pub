@@ -2363,11 +2363,13 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                         tr_words_raw[idx_w]["word"] = fixed_w.get("word", fixed_w.get("text", ""))
                                         tr_words_raw[idx_w]["text"] = tr_words_raw[idx_w]["word"]
                                     proof_tr_path = Path(str(tr_path_raw)).with_name(f"{vid}.slang_proof.json")
-                                    out_tr_obj = (
-                                        {**tr_payload_raw, "words": tr_words_raw}
-                                        if isinstance(tr_payload_raw, dict)
-                                        else tr_words_raw
-                                    )
+                                    if isinstance(tr_payload_raw, dict):
+                                        rebuilt_segs = [
+                                            {"start": float(tr_words_raw[0].get("start", 0.0)), "end": float(tr_words_raw[-1].get("end", 0.0)), "text": " ".join(str(x.get("word") or x.get("text") or "").strip() for x in tr_words_raw), "words": list(tr_words_raw)}
+                                        ] if tr_words_raw else []
+                                        out_tr_obj = {**tr_payload_raw, "words": tr_words_raw, "segments": rebuilt_segs}
+                                    else:
+                                        out_tr_obj = tr_words_raw
                                     proof_tr_path.write_text(json.dumps(out_tr_obj, ensure_ascii=False), encoding="utf-8")
                                     proof_sha = _file_sha(proof_tr_path)
                                     srcs[0]["transcript"]["path"] = str(proof_tr_path)

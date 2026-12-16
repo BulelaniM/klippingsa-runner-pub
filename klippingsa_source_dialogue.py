@@ -698,7 +698,7 @@ def proofread_sa_transcript_words(
     def _apply_tok(idx: int, replacement: str) -> bool:
         nonlocal fixes
         rep = re.sub(r"\s+", " ", str(replacement or "")).strip()
-        if not rep or len(rep.split()) > 3 or len(rep) > 36:
+        if not rep or len(rep.split()) > 3 or len(rep) > 36 or not re.search(r"[\w']", rep):
             return False
         row = words[idx]
         old = str(row.get("word") or row.get("text") or "").strip()

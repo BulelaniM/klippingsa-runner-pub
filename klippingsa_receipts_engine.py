@@ -425,6 +425,9 @@ _NON_ENTITY_PROPER_WORDS = frozenset({
     "call", "changed", "everything", "speaks", "will", "catch", "hands",
     "set", "truths", "lie", "limits", "claims", "studio", "feud", "explode",
     "baby", "mama", "room", "read", "dark", "ndas", "isthembu", "prison", "network",
+    "exposes", "exposed", "breakup", "breaks", "shares", "explains", "reacts",
+    "denies", "addresses", "slams", "calls", "clears", "admits", "reveals",
+    "confirms", "drops", "truth", "split", "airing", "blasts",
 })
 
 

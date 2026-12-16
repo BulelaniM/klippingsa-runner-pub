@@ -1586,6 +1586,112 @@ def _sanitize_sa_transcript_words_and_text(
     return fixes
 
 
+def _sync_and_write_transcript_json(
+    src_path: Path,
+    out_path: Path,
+    updated_words: list[dict[str, Any]],
+) -> str:
+    """Persist updated words with deterministically rebuilt segments so story_first and flow_check stay 100% synced."""
+    clean_words: list[dict[str, Any]] = []
+    for row in updated_words:
+        if not isinstance(row, dict):
+            continue
+        tok = str(row.get("word") or row.get("text") or "").strip()
+        if not tok or not re.search(r"[\w']", tok):
+            continue
+        w_copy = dict(row)
+        w_copy["word"] = tok
+        w_copy["text"] = tok
+        clean_words.append(w_copy)
+
+    segs_rebuilt: list[dict[str, Any]] = []
+    cur_buf: list[dict[str, Any]] = []
+    for idx_w, w_item in enumerate(clean_words):
+        cur_buf.append(w_item)
+        tok = w_item["word"]
+        gap_next = 0.0
+        if idx_w + 1 < len(clean_words):
+            gap_next = float(clean_words[idx_w + 1].get("start", 0.0)) - float(w_item.get("end", 0.0))
+        if (
+            (len(cur_buf) >= 6 and tok.rstrip("\"'”’").endswith((".", "!", "?")))
+            or len(cur_buf) >= 20
+            or gap_next >= 1.5
+            or idx_w == len(clean_words) - 1
+        ):
+            segs_rebuilt.append({
+                "start": float(cur_buf[0].get("start", 0.0)),
+                "end": float(cur_buf[-1].get("end", 0.0)),
+                "text": " ".join(x["word"] for x in cur_buf),
+                "words": list(cur_buf),
+            })
+            cur_buf = []
+
+    raw_payload: Any = {}
+    if src_path.is_file():
+        try:
+            raw_payload = json.loads(src_path.read_text("utf-8"))
+        except Exception:
+            raw_payload = {}
+    if isinstance(raw_payload, dict):
+        out_payload: dict[str, Any] = {
+            **raw_payload,
+            "words": clean_words,
+            "segments": segs_rebuilt,
+        }
+    else:
+        out_payload = {"words": clean_words, "segments": segs_rebuilt}
+    out_path.write_text(json.dumps(out_payload, ensure_ascii=False), encoding="utf-8")
+    return base._file_sha(out_path)
+
+
+def _apply_sa_slang_proofread_and_sync(
+    src_entry: dict[str, Any],
+    passage: dict[str, Any],
+    raw_words_all: list[dict[str, Any]],
+    *,
+    vid: str,
+    api_key: str = "",
+    gemini_fn=None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Run SA slang proofreading on the selected passage slice and sync transcript JSON + passage fields."""
+    from klippingsa_source_dialogue import proofread_sa_transcript_words
+
+    p_s_pr = float(passage["start"])
+    p_e_pr = float(passage["end"])
+    pr_idxs = [
+        idx_w for idx_w, w_obj in enumerate(raw_words_all)
+        if isinstance(w_obj, dict)
+        and float(w_obj.get("end", 0.0)) >= p_s_pr - 0.1
+        and float(w_obj.get("start", 0.0)) <= p_e_pr + 0.1
+    ]
+    pr_slice = [dict(raw_words_all[idx_w]) for idx_w in pr_idxs]
+    pr_fixes = proofread_sa_transcript_words(
+        pr_slice,
+        title=str(passage.get("video_title") or src_entry.get("public_title") or ""),
+        topic=str(passage.get("topic_anchor") or ""),
+        api_key=api_key,
+        gemini_fn=gemini_fn,
+    )
+    if pr_fixes > 0:
+        for idx_w, fixed_w in zip(pr_idxs, pr_slice):
+            tok_fixed = str(fixed_w.get("word") or fixed_w.get("text") or "").strip()
+            raw_words_all[idx_w]["word"] = tok_fixed
+            raw_words_all[idx_w]["text"] = tok_fixed
+        src_tr = Path(src_entry["transcript_path"])
+        sl_tr_path = src_tr.with_name(f"{vid}.slang_proof.json")
+        sl_sha = _sync_and_write_transcript_json(src_tr, sl_tr_path, raw_words_all)
+        src_entry["transcript_path"] = str(sl_tr_path)
+        src_entry["transcript_sha256"] = sl_sha
+        p_span_w = [
+            w for w in raw_words_all
+            if float(w.get("end", 0.0)) >= p_s_pr - 0.05 and float(w.get("start", 0.0)) <= p_e_pr + 0.05
+        ]
+        if p_span_w:
+            passage["text"] = " ".join(str(x.get("word") or x.get("text") or "").strip() for x in p_span_w)
+            passage["evidence_quote"] = _pick_evidence_quote(p_span_w)
+    return raw_words_all, pr_fixes
+
+
 def _synthesize_edge_commentary_bridge_pair(
     *,
     vid: str,
@@ -2755,19 +2861,22 @@ def _prepare_long_source_evidence(
 def _extract_word_list(tr_path: Path) -> list[dict[str, Any]]:
     data = json.loads(tr_path.read_text("utf-8"))
     words: list[dict[str, Any]] = []
-    if isinstance(data.get("words"), list):
-        for w in data["words"]:
-            if isinstance(w, dict) and float(w.get("end", 0)) > float(w.get("start", 0)):
-                txt = str(w.get("word") or w.get("text") or "").strip()
-                if txt:
-                    words.append({"word": txt, "start": float(w["start"]), "end": float(w["end"])})
+    if isinstance(data, list):
+        raw_iter = [
+            w for item in data
+            for w in (item.get("words") if isinstance(item, dict) and isinstance(item.get("words"), list) else [item])
+        ]
+    elif isinstance(data, dict) and isinstance(data.get("words"), list):
+        raw_iter = data["words"]
+    elif isinstance(data, dict):
+        raw_iter = [w for seg in (data.get("segments") or []) if isinstance(seg, dict) for w in (seg.get("words") or [])]
     else:
-        for seg in data.get("segments") or []:
-            for w in seg.get("words") or []:
-                if isinstance(w, dict) and float(w.get("end", 0)) > float(w.get("start", 0)):
-                    txt = str(w.get("word") or w.get("text") or "").strip()
-                    if txt:
-                        words.append({"word": txt, "start": float(w["start"]), "end": float(w["end"])})
+        raw_iter = []
+    for w in raw_iter:
+        if isinstance(w, dict) and float(w.get("end", 0)) > float(w.get("start", 0)):
+            txt = str(w.get("word") or w.get("text") or "").strip()
+            if txt:
+                words.append({"word": txt, "text": txt, "start": float(w["start"]), "end": float(w["end"])})
     words.sort(key=lambda r: (r["start"], r["end"]))
     return words
 
@@ -5554,25 +5663,9 @@ def execute_long_cloud_cycle(
                                         else:
                                             resnapped_co.append(co_c)
                                     passage["cold_open_cues"] = resnapped_co
-                            tr_payload = json.loads(Path(src_entry["transcript_path"]).read_text("utf-8"))
-                            segs_upd = [
-                                seg for seg in (tr_payload.get("segments") or [])
-                                if float(seg.get("end", 0.0)) < p_s - 0.05 or float(seg.get("start", 0.0)) > p_e + 0.05
-                            ]
-                            if span_w:
-                                segs_upd.append({
-                                    "start": float(span_w[0]["start"]),
-                                    "end": float(span_w[-1]["end"]),
-                                    "text": passage["text"],
-                                    "words": span_w,
-                                })
-                            segs_upd.sort(key=lambda r: float(r.get("start", 0.0)))
-                            tr_payload["segments"] = segs_upd
-                            tr_payload["words"] = audited_words
                             if span_w:
                                 from cut_scorer import is_inside_word as _is_inside_word_upd, sentence_completeness as _sc_upd
 
-                                all_upd_words = [w for seg in segs_upd for w in (seg.get("words") or [])]
                                 ok_sc, _ = _sc_upd(passage["text"])
                                 if not ok_sc and len(span_w) > 20:
                                     for k in range(len(span_w) - 1, max(10, len(span_w) - 26), -1):
@@ -5580,7 +5673,7 @@ def execute_long_cloud_cycle(
                                         if not _sc_upd(cand_txt)[0]:
                                             continue
                                         cand_end_t = float(span_w[k]["end"])
-                                        if _is_inside_word_upd(cand_end_t, all_upd_words):
+                                        if _is_inside_word_upd(cand_end_t, audited_words):
                                             continue
                                         span_w = span_w[: k + 1]
                                         passage["text"] = cand_txt
@@ -5588,33 +5681,22 @@ def execute_long_cloud_cycle(
                                         nxt_aud = [float(x["start"]) for x in audited_words if float(x["start"]) >= cand_end_t - 0.001]
                                         pad_end_t = min(0.85, max(0.0, (min(nxt_aud) - cand_end_t - 0.03) * 0.90)) if nxt_aud else 0.50
                                         passage["end"] = round(cand_end_t + pad_end_t, 3)
-                                        segs_upd = [
-                                            seg if float(seg.get("start", -1.0)) != float(span_w[0]["start"]) else {
-                                                **seg,
-                                                "end": float(span_w[-1]["end"]),
-                                                "text": cand_txt,
-                                                "words": span_w,
-                                            }
-                                            for seg in segs_upd
-                                        ]
-                                        tr_payload["segments"] = segs_upd
-                                        all_upd_words = [w for seg in segs_upd for w in (seg.get("words") or [])]
                                         break
-                                if _is_inside_word_upd(float(passage["start"]), all_upd_words):
+                                if _is_inside_word_upd(float(passage["start"]), audited_words):
                                     p_s_new = round(float(span_w[0]["start"]), 3)
-                                    if _is_inside_word_upd(p_s_new, all_upd_words):
+                                    if _is_inside_word_upd(p_s_new, audited_words):
                                         ov_ends = [
-                                            float(w["end"]) for w in all_upd_words
+                                            float(w["end"]) for w in audited_words
                                             if float(w.get("start", 0.0)) < p_s_new < float(w.get("end", 0.0))
                                         ]
                                         if ov_ends:
                                             p_s_new = round(max(ov_ends) + 0.01, 3)
                                     passage["start"] = p_s_new
-                                if _is_inside_word_upd(float(passage["end"]), all_upd_words):
+                                if _is_inside_word_upd(float(passage["end"]), audited_words):
                                     p_e_new = round(float(span_w[-1]["end"]), 3)
-                                    if _is_inside_word_upd(p_e_new, all_upd_words):
+                                    if _is_inside_word_upd(p_e_new, audited_words):
                                         ov_starts = [
-                                            float(w["start"]) for w in all_upd_words
+                                            float(w["start"]) for w in audited_words
                                             if float(w.get("start", 0.0)) < p_e_new < float(w.get("end", 0.0))
                                         ]
                                         if ov_starts:
@@ -5622,10 +5704,13 @@ def execute_long_cloud_cycle(
                                     passage["end"] = p_e_new
                                 passage["duration"] = round(max(1.0, float(passage["end"]) - float(passage["start"])), 3)
                             pro_tr_path = Path(src_entry["transcript_path"]).with_name(f"{vid}.pro_audit.json")
-                            pro_tr_path.write_text(json.dumps(tr_payload, ensure_ascii=False), encoding="utf-8")
+                            src_entry["transcript_sha256"] = _sync_and_write_transcript_json(
+                                Path(src_entry["transcript_path"]),
+                                pro_tr_path,
+                                audited_words,
+                            )
                             src_entry["transcript_path"] = str(pro_tr_path)
-                            src_entry["transcript_sha256"] = base._file_sha(pro_tr_path)
-                            raw_words_all = audited_words
+                            raw_words_all = _extract_word_list(pro_tr_path)
                             print(f"[cloud-long] pro_subtitle_audit fixes={audit_fixes}", flush=True)
                     except Exception as pro_exc:
                         print(f"[cloud-long] pro_subtitle_audit_warn err={type(pro_exc).__name__}", flush=True)
@@ -5636,53 +5721,21 @@ def execute_long_cloud_cycle(
                     and float(w["start"]) <= float(passage["end"]) + 1.0
                 ]
                 try:
-                    from klippingsa_source_dialogue import proofread_sa_transcript_words
-
-                    p_s_pr = float(passage["start"])
-                    p_e_pr = float(passage["end"])
-                    pr_idxs = [
-                        idx_w for idx_w, w_obj in enumerate(raw_words_all)
-                        if isinstance(w_obj, dict) and float(w_obj.get("end", 0.0)) >= p_s_pr - 0.1 and float(w_obj.get("start", 0.0)) <= p_e_pr + 0.1
-                    ]
-                    pr_slice = [dict(raw_words_all[idx_w]) for idx_w in pr_idxs]
-                    pr_fixes = proofread_sa_transcript_words(
-                        pr_slice,
-                        title=str(passage["video_title"] or src_entry.get("public_title") or ""),
-                        topic=str(passage.get("topic_anchor") or ""),
+                    raw_words_all, pr_fixes = _apply_sa_slang_proofread_and_sync(
+                        src_entry,
+                        passage,
+                        raw_words_all,
+                        vid=vid,
                         api_key=gem_key_boot,
                     )
                     if pr_fixes > 0:
-                        for idx_w, fixed_w in zip(pr_idxs, pr_slice):
-                            raw_words_all[idx_w]["word"] = fixed_w.get("word", fixed_w.get("text", ""))
-                            raw_words_all[idx_w]["text"] = raw_words_all[idx_w]["word"]
-                        tr_pay_pr = json.loads(Path(src_entry["transcript_path"]).read_text("utf-8"))
-                        if isinstance(tr_pay_pr, dict):
-                            tr_pay_pr["words"] = raw_words_all
-                            for sg in (tr_pay_pr.get("segments") or []):
-                                if isinstance(sg, dict) and isinstance(sg.get("words"), list):
-                                    for w_sg in sg["words"]:
-                                        match_w = next(
-                                            (rw for rw in pr_slice if abs(float(rw.get("start", -1.0)) - float(w_sg.get("start", -99.0))) <= 0.02),
-                                            None,
-                                        )
-                                        if match_w is not None:
-                                            w_sg["word"] = match_w["word"]
-                                            w_sg["text"] = match_w["word"]
-                        sl_tr_path = Path(src_entry["transcript_path"]).with_name(f"{vid}.slang_proof.json")
-                        sl_tr_path.write_text(json.dumps(tr_pay_pr, ensure_ascii=False), encoding="utf-8")
-                        src_entry["transcript_path"] = str(sl_tr_path)
-                        src_entry["transcript_sha256"] = base._file_sha(sl_tr_path)
+                        raw_words_all = _extract_word_list(Path(src_entry["transcript_path"]))
+                        p_s_pr = float(passage["start"])
+                        p_e_pr = float(passage["end"])
                         passage_words = [
                             w for w in raw_words_all
                             if float(w["end"]) >= p_s_pr - 1.0 and float(w["start"]) <= p_e_pr + 1.0
                         ]
-                        p_span_w = [
-                            w for w in raw_words_all
-                            if float(w["end"]) >= p_s_pr - 0.05 and float(w["start"]) <= p_e_pr + 0.05
-                        ]
-                        if p_span_w:
-                            passage["text"] = " ".join(str(x.get("word") or x.get("text") or "").strip() for x in p_span_w)
-                            passage["evidence_quote"] = _pick_evidence_quote(p_span_w)
                         print(f"[cloud-long] sa_slang_proofread vid={vid} fixes={pr_fixes}", flush=True)
                 except Exception as sl_exc:
                     print(f"[cloud-long] sa_slang_proofread_warn err={type(sl_exc).__name__}", flush=True)
