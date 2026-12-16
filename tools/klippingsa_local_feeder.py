@@ -189,6 +189,13 @@ def _is_excluded_feeder_source(pub: str, title: str, cid: str, *, sr: Any, lr: A
     cid_s = str(cid or "").strip()
     if pub_cf and pub_cf in _EXCLUDED_FOREIGN_RECAP_PUBS:
         return True
+    try:
+        from tools import klippingsa_trend_radar as tr
+
+        if tr.is_excluded_youtube_source(pub, title, cid_s):
+            return True
+    except Exception:
+        pass
     if sr.is_corporate_copyright_source(pub, title, cid_s):
         return True
     is_hub_fn = getattr(sr, "is_clipper_hub_source", None)
@@ -696,6 +703,20 @@ def _prefetch_transcript_json(
     return None
 
 
+def _has_clean_transcript_json(cache_dir: Path, *, min_words: int = 8) -> bool:
+    """Return True iff cache_dir/transcript.json exists with non-empty segments and >= min_words words."""
+    tr_path = Path(cache_dir) / "transcript.json"
+    if not tr_path.is_file():
+        return False
+    try:
+        obj = json.loads(tr_path.read_text("utf-8"))
+        words = obj.get("words") if isinstance(obj, dict) else None
+        segs = obj.get("segments") if isinstance(obj, dict) else None
+        return isinstance(words, list) and len(words) >= min_words and isinstance(segs, list) and len(segs) >= 1
+    except Exception:
+        return False
+
+
 def _is_bundle_clip_traction_ok(view_count: int, vph: float, *, is_watchlist: bool) -> bool:
     """Allow corroborating multi-clip bundle commentary from fresh channels alongside high-velocity anchors."""
     if is_watchlist:
@@ -777,8 +798,17 @@ def _synthesize_fallback_bundles_from_staged(
     }
 
     def _row_tokens(m: dict[str, Any]) -> set[str]:
-        txt = f"{m.get('public_title') or m.get('title') or ''} {m.get('search_anchor') or ''}".casefold()
+        txt = str(m.get("public_title") or m.get("title") or "").casefold()
         return {t for t in re.findall(r"[a-z0-9]{4,}", txt) if t not in stop_toks}
+
+    pool_rows.sort(
+        key=lambda r: (
+            1 if _has_clean_transcript_json(r["cache_dir"], min_words=20) else 0,
+            1 if r["meta"].get("has_en_subs", True) and not r["meta"].get("is_heavy_non_english", False) else 0,
+            float(r["meta"].get("views_per_hour") or 0.0),
+        ),
+        reverse=True,
+    )
 
     groups: list[tuple[str, list[dict[str, Any]]]] = []
     for ht in (fire_topics or {}).get("hot_topics") or []:
@@ -920,7 +950,9 @@ def _backfill_shorts_from_staged_long(
         seen_local.add(vid)
         smeta = dict(meta)
         smeta["backfilled_from"] = "staged_long"
-        candidates.append({"vid": vid, "mp4": mp4_p, "meta": smeta, "polished": None})
+        has_tr = _has_clean_transcript_json(cache_dir, min_words=20)
+        en_ok = bool(smeta.get("has_en_subs", True)) and not bool(smeta.get("is_heavy_non_english", False))
+        candidates.append((has_tr, en_ok, int(smeta.get("drama_score") or 75), {"vid": vid, "mp4": mp4_p, "meta": smeta, "polished": None}))
 
     for row in staged_long:
         _consider(str(row.get("vid") or "").strip(), Path(row["cache_dir"]), dict(row["meta"]))
@@ -931,8 +963,9 @@ def _backfill_shorts_from_staged_long(
             except Exception:
                 continue
 
+    candidates.sort(key=lambda item: (1 if item[0] else 0, 1 if item[1] else 0, item[2]), reverse=True)
     added: list[dict[str, Any]] = []
-    for row in candidates:
+    for _tr_ok, _en_ok, _sc, row in candidates:
         if len(staged_shorts) >= max_shorts:
             break
         staged_shorts.append(row)
@@ -1212,6 +1245,7 @@ def run_feeder(
 
             _download_source_thumb(vid, yt_meta, c_dir / "source_thumb.jpg")
             pub_iso, pub_at = _pub_dates_from_meta(yt_meta)
+            has_en_subs, is_heavy_non_en = tr.has_clean_english_captions_meta(yt_meta)
             qmeta = {
                 "source_id": vid,
                 "url": url,
@@ -1230,11 +1264,20 @@ def run_feeder(
                 "view_count": int(cand.get("view_count") or yt_meta.get("view_count") or 0),
                 "views_per_hour": float(cand.get("views_per_hour") or 0.0),
                 "allow_discovered_sa": bool(allow_sa_cand),
+                "has_en_subs": has_en_subs,
+                "is_heavy_non_english": is_heavy_non_en,
                 "neural_source_score": round(float(ev["source_score"]), 4),
                 "search_anchor": cand.get("search_anchor") or mtitle,
                 "staged_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             }
             meta_file.write_text(json.dumps(qmeta, ensure_ascii=False, indent=2), encoding="utf-8")
+            _prefetch_transcript_json(
+                vid,
+                mp4_path,
+                cache_dir=c_dir,
+                time_offset_s=round(win_start, 3),
+                max_duration_s=780.0,
+            )
             print(f"[feeder] long_staged vid={vid} pub={pub_name!r} score={qmeta['drama_score']} vph={qmeta['views_per_hour']} dur={int(dur)}s slice={win_start:.0f}-{win_end:.0f}s", flush=True)
             staged_long.append({"vid": vid, "cache_dir": c_dir, "meta": qmeta})
             if mcid:
@@ -1518,6 +1561,7 @@ def run_feeder(
                 continue
             _download_source_thumb(vid, yt_meta, cl_dir / "source_thumb.jpg")
             pub_iso, pub_at = _pub_dates_from_meta(yt_meta)
+            has_en_subs_b, is_heavy_non_en_b = tr.has_clean_english_captions_meta(yt_meta)
             cl_meta = {
                 "source_id": vid,
                 "url": url,
@@ -1536,11 +1580,20 @@ def run_feeder(
                 "view_count": int(cl.get("view_count") or yt_meta.get("view_count") or 0),
                 "views_per_hour": float(cl.get("views_per_hour") or 0.0),
                 "allow_discovered_sa": True,
+                "has_en_subs": has_en_subs_b,
+                "is_heavy_non_english": is_heavy_non_en_b,
                 "neural_source_score": round(float(ev["source_score"]), 4),
                 "search_anchor": bun.get("topic") or mtitle,
                 "staged_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             }
             (cl_dir / "meta.json").write_text(json.dumps(cl_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            _prefetch_transcript_json(
+                vid,
+                mp4_path,
+                cache_dir=cl_dir,
+                time_offset_s=round(ws0, 3),
+                max_duration_s=360.0,
+            )
             staged_b_clips.append(cl_meta)
             if mcid:
                 seen_b_cids.add(mcid)
@@ -1770,6 +1823,7 @@ def run_feeder(
                 continue
             pub_name = mpub or "MacG"
             pub_iso, pub_at = _pub_dates_from_meta(yt_meta)
+            has_en_subs_s, is_heavy_non_en_s = tr.has_clean_english_captions_meta(yt_meta)
             smeta = {
                 "source_id": vid,
                 "url": url,
@@ -1781,6 +1835,8 @@ def run_feeder(
                 "drama_score": cand_drama,
                 "viral_heat": float(cand.get("viral_heat") or 0.0),
                 "allow_discovered_sa": allow_sa_short,
+                "has_en_subs": has_en_subs_s,
+                "is_heavy_non_english": is_heavy_non_en_s,
                 "search_anchor": cand.get("search_anchor") or mtitle,
             }
             meta_file.write_text(json.dumps(smeta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1860,6 +1916,34 @@ def run_feeder(
             lr=lr,
             require_hd_fn=require_hd_video,
         )
+
+    # Prioritize clips/bundles with clean prefetched transcript.json and English/code-switched metadata
+    staged_long.sort(
+        key=lambda r: (
+            1 if _has_clean_transcript_json(r["cache_dir"], min_words=20) else 0,
+            1 if r["meta"].get("has_en_subs", True) and not r["meta"].get("is_heavy_non_english", False) else 0,
+            int(r["meta"].get("drama_score") or 75),
+            float(r["meta"].get("views_per_hour") or 0.0),
+        ),
+        reverse=True,
+    )
+    staged_bundles.sort(
+        key=lambda b: (
+            sum(1 for cl in (b["meta"].get("clips") or []) if _has_clean_transcript_json(b["cache_dir"] / "clips" / str(cl.get("source_id") or ""), min_words=20)),
+            sum(1 for cl in (b["meta"].get("clips") or []) if cl.get("has_en_subs", True) and not cl.get("is_heavy_non_english", False)),
+            float(b["meta"].get("combined_heat") or 0.0),
+        ),
+        reverse=True,
+    )
+    staged_shorts.sort(
+        key=lambda r: (
+            1 if _has_clean_transcript_json(r["mp4"].parent, min_words=8) else 0,
+            1 if r["meta"].get("has_en_subs", True) and not r["meta"].get("is_heavy_non_english", False) else 0,
+            int(r["meta"].get("drama_score") or 65),
+            float(r["meta"].get("viral_heat") or 0.0),
+        ),
+        reverse=True,
+    )
 
     # 3. Assemble Kaggle dataset on D:\
     ds_dir = FEEDER_ROOT / "dataset"

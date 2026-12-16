@@ -1148,7 +1148,7 @@ def _resolve_short_display_publisher(publisher: str, title_ctx: str = "") -> str
 def _extract_short_subject_and_focus(clean_head: str, source_title: str, publisher: str) -> tuple[str, str]:
     base_txt = clean_head or re.split(r"\s*[|—–]\s*", str(source_title or ""), 1)[0].strip() or str(publisher or "Mzansi")
     base_txt = re.split(r"\s*[|—–]\s*", base_txt, 1)[0].strip()
-    entities = re.findall(r"\b[A-Z][A-Za-z0-9'’-]{1,18}(?:\s+[A-Z][A-Za-z0-9'’-]{1,18})?", base_txt)
+    entities = re.findall(r"\b[A-Z][A-Za-z0-9%'’-]{1,18}(?:\s+[A-Z][A-Za-z0-9%'’-]{1,18})?", base_txt)
     stop_ent = {
         "the", "this", "that", "why", "who", "what", "how", "when", "where", "watch", "live",
         "shorts", "mzansi", "south", "africa", "will", "would", "can", "could", "did", "does",
@@ -1171,14 +1171,14 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
         picked_ent = re.sub(r"\s+", " ", str(publisher or "Mzansi")).strip() or "Mzansi"
 
     tokens = [
-        t for t in re.findall(r"[A-Za-z0-9'’-]+", base_txt)
+        t for t in re.findall(r"[A-Za-z0-9%'’-]+", base_txt)
         if t.casefold() not in {"the", "a", "an", "to", "for", "of", "on", "in", "over", "about", "and", "with", "shorts"}
     ]
     ent_lows = {p.casefold() for p in picked_ent.split()}
     focus_toks = [t for t in tokens if t.casefold() not in ent_lows][:3]
     if not focus_toks:
         src_toks = [
-            t for t in re.findall(r"[A-Za-z0-9'’-]+", str(source_title or ""))
+            t for t in re.findall(r"[A-Za-z0-9%'’-]+", str(source_title or ""))
             if t.casefold() not in ent_lows and len(t) >= 3
         ]
         focus_toks = src_toks[:3]
@@ -1220,7 +1220,7 @@ def _build_short_editorial_framing(
         debate_raw = f"DID {subj_up} CROSS THE LINE? COMMENT"
     else:
         lens = "CLAIM CHECK"
-        debate_raw = f"AGREE WITH {subj_up} ON {focus_up or 'THIS'}? COMMENT"
+        debate_raw = "DO YOU AGREE WITH THIS TAKE? COMMENT" if not focus_up else "FAIR OR UNFAIR? DROP YOUR VERDICT"
 
     if focus_up:
         thesis_cand = f"{subj_up}: {focus_up} • {lens}"
@@ -1235,6 +1235,229 @@ def _build_short_editorial_framing(
         "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 46),
         "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
     }
+
+
+def _append_short_verdict_outro_card(
+    media_path: Path,
+    *,
+    vid: str,
+    headline: str,
+    source_title: str,
+    segment_text: str,
+    storage: _CloudStorage,
+    api_key: str = "",
+    ffmpeg_bin: str = "ffmpeg",
+) -> tuple[Path, str, float | None, bool]:
+    """Append a crisp 5-7s $0 EdgeTTS Reality Check obsidian-gold verdict outro card to a rendered Short."""
+    import asyncio
+    import wave
+    from PIL import Image, ImageDraw, ImageFont
+    from klippingsa_source_dialogue import apply_sa_tts_pronunciation
+
+    if os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") != "1" or not media_path.is_file():
+        return media_path, _file_sha(media_path), None, False
+
+    clean_head = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or source_title or "Mzansi Claim")), flags=re.I).strip()
+    verdict_line = ""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            import klippingsa_gemini_pool
+            keys = klippingsa_gemini_pool.get_api_keys(api_key)
+            if keys:
+                prompt = (
+                    "Write ONE crisp, neutral, engaging 1-sentence South African pop-culture Reality Check / Verdict "
+                    "(12 to 20 words, max 135 chars) responding specifically to this Short clip's claim or debate.\n"
+                    f"Headline: {clean_head[:100]}\nSource Title: {str(source_title or '')[:120]}\n"
+                    f"Transcript Excerpt: {str(segment_text or '')[:600]}\n"
+                    "Keep it punchy, factual to what was said, with no fake claims, no hashtags, and no emojis."
+                )
+                schema = {
+                    "type": "object",
+                    "properties": {"verdict_sentence": {"type": "string"}},
+                    "required": ["verdict_sentence"],
+                }
+                payload = {
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "temperature": 0.2,
+                        "maxOutputTokens": 256,
+                        "responseMimeType": "application/json",
+                        "responseJsonSchema": schema,
+                        "thinkingConfig": {"thinkingLevel": "LOW"},
+                    },
+                }
+                raw, _m, _k = klippingsa_gemini_pool.generate_content(payload, primary_key=keys[0], timeout=35.0)
+                txt = klippingsa_gemini_pool.extract_text(raw)
+                parsed = json.loads(txt) if txt else {}
+                cand_v = re.sub(r"\s+", " ", str(parsed.get("verdict_sentence") or "")).strip()
+                if 32 <= len(cand_v) <= 165:
+                    verdict_line = cand_v
+        except Exception:
+            verdict_line = ""
+
+    if not verdict_line:
+        topic_short = _trim_phrase_cap(clean_head, 56) or "this studio claim"
+        verdict_line = f"Reality check on {topic_short}: weigh both sides of what was said and drop your verdict."
+
+    try:
+        import edge_tts
+    except Exception:
+        return media_path, _file_sha(media_path), None, False
+
+    out_dir = storage.temp_dir / f"short_verdict_{vid}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    txt_sha = hashlib.sha256(verdict_line.encode("utf-8")).hexdigest()[:10]
+    mp3_path = out_dir / f"verdict_{txt_sha}.mp3"
+    wav_path = out_dir / f"verdict_{txt_sha}.wav"
+    spoken_verdict = apply_sa_tts_pronunciation(verdict_line)
+    try:
+        async def _speak() -> None:
+            await asyncio.wait_for(
+                edge_tts.Communicate(spoken_verdict, voice="en-ZA-LukeNeural").save(str(mp3_path)),
+                timeout=35.0,
+            )
+
+        asyncio.run(_speak())
+        p_wav = subprocess.run(
+            [
+                ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+                "-i", str(mp3_path), "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(wav_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if p_wav.returncode != 0 or not wav_path.is_file():
+            return media_path, _file_sha(media_path), None, False
+        with wave.open(str(wav_path), "rb") as wf:
+            wav_dur = float(wf.getnframes()) / max(1.0, float(wf.getframerate()))
+    except Exception:
+        return media_path, _file_sha(media_path), None, False
+
+    card_dur = round(max(5.0, min(7.5, wav_dur + 0.55)), 3)
+    width, height, fps_val = 1080, 1920, 30
+    try:
+        from style_fingerprint import probe_media
+        pr = probe_media(media_path)
+        if isinstance(pr, dict) and pr.get("width") and pr.get("height"):
+            width, height = int(pr["width"]), int(pr["height"])
+    except Exception:
+        pass
+
+    card_png = out_dir / f"verdict_card_{txt_sha}.png"
+    canvas = Image.new("RGB", (width, height), "#090D18")
+    draw = ImageDraw.Draw(canvas)
+    for gy in range(0, height, 6):
+        shade = int(9 + 12 * (gy / max(1, height)))
+        draw.rectangle([0, gy, width, min(height, gy + 6)], fill=(shade, shade + 4, shade + 15))
+    draw.rectangle([0, 0, width, max(10, int(height * 0.008))], fill="#FFD047")
+
+    def _fnt(sz: int, bold: bool = True):
+        for cand in (
+            "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ):
+            if Path(cand).is_file():
+                return ImageFont.truetype(cand, sz)
+        return ImageFont.load_default(size=sz)
+
+    pad_x = max(56, int(width * 0.08))
+    pill_y = int(height * 0.14)
+    pill_h = max(62, int(height * 0.044))
+    draw.rounded_rectangle([pad_x, pill_y, width - pad_x, pill_y + pill_h], radius=16, fill="#FFD047")
+    f_tag = _fnt(max(26, int(width * 0.032)), True)
+    tag_s = "KLIPPING SA  •  REALITY CHECK"
+    tw_tag = draw.textlength(tag_s, font=f_tag)
+    draw.text(((width - tw_tag) * 0.5, pill_y + pill_h * 0.22), tag_s, font=f_tag, fill="#090D18")
+
+    box_top = pill_y + pill_h + max(44, int(height * 0.035))
+    box_bot = int(height * 0.72)
+    draw.rounded_rectangle([pad_x, box_top, width - pad_x, box_bot], radius=28, fill="#111829", outline="#FFD047", width=4)
+
+    def _draw_wrapped(text_in: str, x0: int, y0: int, max_w: int, f_obj, fill_c: str, line_gap: int) -> int:
+        cur = ""
+        cy = y0
+        for tok in str(text_in or "").split():
+            trial = f"{cur} {tok}".strip()
+            if cur and draw.textlength(trial, font=f_obj) > max_w:
+                draw.text((x0, cy), cur, font=f_obj, fill=fill_c)
+                cy += line_gap
+                cur = tok
+            else:
+                cur = trial
+        if cur:
+            draw.text((x0, cy), cur, font=f_obj, fill=fill_c)
+            cy += line_gap
+        return cy
+
+    inner_x = pad_x + 40
+    inner_w = (width - pad_x * 2) - 80
+    f_head = _fnt(max(30, int(width * 0.040)), True)
+    next_y = _draw_wrapped(clean_head.upper(), inner_x, box_top + 48, inner_w, f_head, "#FFD047", max(42, int(width * 0.052)))
+    draw.rectangle([inner_x, next_y + 12, width - pad_x - 40, next_y + 15], fill="#2C3854")
+    f_body = _fnt(max(34, int(width * 0.046)), False)
+    _draw_wrapped(verdict_line, inner_x, next_y + 42, inner_w, f_body, "#F5F7FC", max(48, int(width * 0.060)))
+
+    cta_y = int(height * 0.77)
+    cta_h = max(66, int(height * 0.048))
+    draw.rounded_rectangle([pad_x, cta_y, width - pad_x, cta_y + cta_h], radius=18, fill="#19233A", outline="#47D0FF", width=3)
+    f_cta = _fnt(max(24, int(width * 0.030)), True)
+    cta_s = "FAIR OR UNFAIR? DROP YOUR VERDICT"
+    tw_cta = draw.textlength(cta_s, font=f_cta)
+    draw.text(((width - tw_cta) * 0.5, cta_y + cta_h * 0.24), cta_s, font=f_cta, fill="#FFFFFF")
+    canvas.save(card_png, "PNG")
+
+    card_mp4 = out_dir / f"verdict_seg_{txt_sha}.mp4"
+    final_mp4 = media_path.with_name(f"{media_path.stem}_verdict.mp4")
+    ffconcat_p = out_dir / f"concat_{txt_sha}.txt"
+    try:
+        p_seg = subprocess.run(
+            [
+                ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+                "-loop", "1", "-framerate", str(fps_val), "-t", f"{card_dur:.3f}", "-i", str(card_png),
+                "-i", str(wav_path),
+                "-vf", f"scale={width}:{height}:flags=lanczos,fade=t=in:st=0:d=0.18,format=yuv420p,setsar=1",
+                "-af", f"aresample=48000,apad,atrim=duration={card_dur:.3f},asetpts=PTS-STARTPTS",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", str(fps_val), "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                "-shortest", str(card_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if p_seg.returncode != 0 or not card_mp4.is_file():
+            return media_path, _file_sha(media_path), None, False
+        ffconcat_p.write_text(
+            f"ffconcat version 1.0\nfile '{media_path.resolve().as_posix()}'\nfile '{card_mp4.resolve().as_posix()}'\n",
+            encoding="utf-8",
+        )
+        p_cat = subprocess.run(
+            [
+                ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", str(ffconcat_p),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                str(final_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if p_cat.returncode == 0 and final_mp4.is_file() and final_mp4.stat().st_size > media_path.stat().st_size * 0.5:
+            tot_d = 0.0
+            try:
+                from style_fingerprint import probe_media
+                pr_fin = probe_media(final_mp4)
+                if isinstance(pr_fin, dict):
+                    tot_d = float(pr_fin.get("duration_s") or 0.0)
+            except Exception:
+                tot_d = 0.0
+            print(f"[cloud] short_verdict_outro vid={vid} card_dur={card_dur:.2f}s verdict={verdict_line!r}", flush=True)
+            return final_mp4, _file_sha(final_mp4), (tot_d or None), True
+    except Exception:
+        pass
+    return media_path, _file_sha(media_path), None, False
 
 
 def _build_short_debate_cta(title: str, publisher: str) -> str:
@@ -2098,6 +2321,19 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
 
             def _in_container_editor(root, *, manifest, config):
                 if isinstance(manifest, dict):
+                    from klippingsa_source_dialogue import proofread_sa_transcript_words
+
+                    srcs = manifest.get("sources") or []
+                    src_tr_rec = (srcs[0].get("transcript") or {}) if srcs and isinstance(srcs[0], dict) else {}
+                    tr_path_raw = src_tr_rec.get("path")
+                    tr_words_raw = None
+                    tr_payload_raw = None
+                    if tr_path_raw and Path(str(tr_path_raw)).is_file():
+                        try:
+                            tr_payload_raw = json.loads(Path(str(tr_path_raw)).read_text("utf-8"))
+                            tr_words_raw = tr_payload_raw.get("words") if isinstance(tr_payload_raw, dict) else tr_payload_raw
+                        except Exception:
+                            tr_words_raw = None
                     for p in manifest.get("projects") or []:
                         if isinstance(p, dict) and p.get("kind") == "short":
                             framing = _build_short_editorial_framing(
@@ -2107,6 +2343,42 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                             )
                             p.setdefault("short_editorial_thesis", framing["short_editorial_thesis"])
                             p.setdefault("short_debate_prompt", framing["short_debate_prompt"])
+                            segs_p = p.get("segments") or []
+                            if isinstance(tr_words_raw, list) and segs_p and isinstance(segs_p[0], dict):
+                                s0 = float(segs_p[0].get("source_start", 0.0) or 0.0)
+                                e0 = float(segs_p[0].get("source_end", 0.0) or 0.0)
+                                slice_idxs = [
+                                    idx_w for idx_w, w_obj in enumerate(tr_words_raw)
+                                    if isinstance(w_obj, dict) and float(w_obj.get("end", 0.0)) > s0 and float(w_obj.get("start", 0.0)) < e0
+                                ]
+                                slice_words = [dict(tr_words_raw[idx_w]) for idx_w in slice_idxs]
+                                fixes_s = proofread_sa_transcript_words(
+                                    slice_words,
+                                    title=str(p.get("clip_headline") or src0.get("public_title") or ""),
+                                    topic=str(cand.get("search_anchor") or ""),
+                                    api_key=gem_key_boot,
+                                )
+                                if fixes_s > 0:
+                                    for idx_w, fixed_w in zip(slice_idxs, slice_words):
+                                        tr_words_raw[idx_w]["word"] = fixed_w.get("word", fixed_w.get("text", ""))
+                                        tr_words_raw[idx_w]["text"] = tr_words_raw[idx_w]["word"]
+                                    proof_tr_path = Path(str(tr_path_raw)).with_name(f"{vid}.slang_proof.json")
+                                    out_tr_obj = (
+                                        {**tr_payload_raw, "words": tr_words_raw}
+                                        if isinstance(tr_payload_raw, dict)
+                                        else tr_words_raw
+                                    )
+                                    proof_tr_path.write_text(json.dumps(out_tr_obj, ensure_ascii=False), encoding="utf-8")
+                                    proof_sha = _file_sha(proof_tr_path)
+                                    srcs[0]["transcript"]["path"] = str(proof_tr_path)
+                                    srcs[0]["transcript"]["sha256"] = proof_sha
+                                    if isinstance(manifest.get("source"), dict) and isinstance(manifest["source"].get("transcript"), dict):
+                                        manifest["source"]["transcript"]["path"] = str(proof_tr_path)
+                                        manifest["source"]["transcript"]["sha256"] = proof_sha
+                                    segs_p[0]["text"] = " ".join(str(w.get("word") or "") for w in slice_words).strip()
+                                    if len(slice_words) >= 4:
+                                        segs_p[0]["evidence_quote"] = " ".join(str(w.get("word") or "") for w in slice_words[:5]).strip()
+                                    print(f"[cloud] short_slang_proofread vid={vid} fixes={fixes_s}", flush=True)
                 return story_first.run(
                     root,
                     manifest=manifest,
@@ -2248,6 +2520,15 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
 
             media_path = Path(rendered[0]["path"])
             media_sha = str(rendered[0]["sha256"])
+            media_path, media_sha, verdict_total_dur, has_verdict_outro = _append_short_verdict_outro_card(
+                media_path,
+                vid=vid,
+                headline=str(proj.get("clip_headline") or cand.get("search_anchor") or ""),
+                source_title=str(src0.get("public_title") or ""),
+                segment_text=str(seg0.get("text") or ""),
+                storage=storage,
+                api_key=gem_key_boot,
+            )
             import klippingsa_external_watchdog as _short_wd
 
             short_wd_title = _enrich_short_title(
@@ -2281,7 +2562,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
             try:
                 preview_path = persist / "state/latest_short_preview.jpg"
                 preview_path.parent.mkdir(parents=True, exist_ok=True)
-                dur_s = max(5.0, float(rendered[0].get("duration_seconds") or float(seg0["source_end"]) - float(seg0["source_start"]) or 30.0))
+                dur_s = max(5.0, float(verdict_total_dur or rendered[0].get("duration_seconds") or float(seg0["source_end"]) - float(seg0["source_start"]) or 30.0))
                 t1 = min(1.5, dur_s * 0.2)
                 t2 = min(max(t1 + 1.0, dur_s * 0.5), max(1.0, dur_s - 0.5))
                 ins_list = proj.get("viral_inserts") or []
@@ -2290,7 +2571,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                     if ins_list and isinstance(ins_list[0], dict) and ins_list[0].get("start") is not None
                     else dur_s * 0.7
                 )
-                t3 = min(max(0.5, ins_t), max(1.0, dur_s - 0.4))
+                t3 = round(max(1.0, dur_s - 2.0), 2) if has_verdict_outro else min(max(0.5, ins_t), max(1.0, dur_s - 0.4))
                 tile_tmp = storage.temp_dir / f"preview_frames_{vid}_{stamp}"
                 tile_tmp.mkdir(parents=True, exist_ok=True)
                 panels: list[Path] = []

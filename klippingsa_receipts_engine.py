@@ -692,13 +692,61 @@ def plan_long_editorial_enhancements(
         max_cutouts=p_cap,
     )
     safe_dur = max(12.0, float(duration or 0.0))
+    # Build sentence buckets from timeline to enforce >= 2 distinct sentence mentions (or title/topic grounding)
+    sent_texts: list[str] = []
+    cur_sent: list[str] = []
+    prev_wt = float(timeline[0][0]) if timeline else 0.0
+    sent_start_wt = prev_wt
+    for wt, ww in timeline:
+        wstr = str(ww or "").strip()
+        if cur_sent and ((float(wt) - prev_wt) > 1.1 or (float(wt) - sent_start_wt) > 14.0):
+            sent_texts.append(" ".join(cur_sent))
+            cur_sent = []
+            sent_start_wt = float(wt)
+        if wstr:
+            cur_sent.append(wstr)
+        prev_wt = float(wt)
+        if wstr.rstrip("\"'”’").endswith((".", "!", "?")):
+            sent_texts.append(" ".join(cur_sent))
+            cur_sent = []
+            sent_start_wt = float(wt)
+    if cur_sent:
+        sent_texts.append(" ".join(cur_sent))
+    title_topic_clean = re.sub(r"[^a-z0-9]+", " ", f"{meta.get('title', '')} {meta.get('topic_anchor', '')}".lower())
+    _GENERIC_BANNER_LABELS = frozenset({
+        "amapiano pioneers", "pioneers", "legends", "artists", "celebrities",
+        "story", "drama", "news", "the receipt", "live context", "featured figure",
+    })
+    use_strict_mentions = bool(v3_mode) if strict_mention_gate is None else bool(strict_mention_gate)
     kept_receipts: list[dict[str, Any]] = []
     for rr in clamped.get("receipt_requests") or []:
         trig = float(rr.get("trigger_time_s") or 0.0)
-        tokens = set(_person_distinctive_tokens(str(rr.get("display_label") or "")))
+        raw_dlbl = re.sub(r"\s+", " ", str(rr.get("display_label") or "")).strip()
+        if raw_dlbl.casefold() in _GENERIC_BANNER_LABELS:
+            continue
+        tokens = set(_person_distinctive_tokens(raw_dlbl))
         tokens |= set(_person_distinctive_tokens(str(rr.get("alt_search_query") or "")))
         if not tokens:
-            kept_receipts.append(rr)
+            if not use_strict_mentions:
+                kept_receipts.append(rr)
+            continue
+        title_hit = any(
+            (tok in title_topic_clean.split() if len(tok) < 4 else re.search(rf"\b{re.escape(tok)}", title_topic_clean))
+            for tok in tokens
+        )
+        sent_hits = 0
+        for st in sent_texts:
+            st_words = [re.sub(r"[^a-z0-9]+", "", w.lower()) for w in st.split()]
+            if any(
+                any(tok == wc or (len(tok) >= 4 and tok in wc) for wc in st_words if wc)
+                for tok in tokens
+            ):
+                sent_hits += 1
+        if use_strict_mentions and len(sent_texts) >= 2 and not title_hit and sent_hits < 2:
+            print(
+                f"[receipt_gate] dropped_single_mention label={raw_dlbl!r} sent_hits={sent_hits} trig={trig:.1f}s",
+                flush=True,
+            )
             continue
         best_spoken: float | None = None
         for wt, ww in timeline:
@@ -1491,6 +1539,12 @@ def render_receipt_badge_png(label: str, sublabel: str, cache_dir: Path) -> Path
             return _clean_text(f"WHEN {ent_title} SPARKED THE DRAMA", 62).upper()
         if re.match(r"^when\b", s, re.I):
             cleaned = re.sub(r"^(when\s+[A-Za-z0-9'’.-]+(?:\s+[A-Za-z0-9'’.-]+)?)\s*:\s*", r"\1 ", s, flags=re.I)
+            ent_toks = [t for t in re.findall(r"[a-z0-9]+", ent_title.casefold()) if len(t) >= 3]
+            cleaned_cf = cleaned.casefold()
+            if ent_title and ent_title.casefold() not in {"story", "drama", "pioneers", "legends"}:
+                if ent_toks and not any(re.search(rf"\b{re.escape(tok)}", cleaned_cf) for tok in ent_toks):
+                    tail_s = re.sub(r"^when\s+", "", cleaned, flags=re.I).strip()
+                    return _clean_text(f"WHEN {ent_title}: {tail_s}", 62).upper()
             return _clean_text(cleaned, 62).upper()
         ent_low = ent_title.casefold()
         if ent_low and s.casefold().startswith(ent_low):

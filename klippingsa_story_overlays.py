@@ -430,6 +430,7 @@ def _caption_group_text(group: list[dict[str, Any]], active: int | None = None,
                         viral_style: bool = False) -> str:
     """Render readable group text, accenting only the currently spoken word."""
     words = []
+    plain_words = []
     for index, word in enumerate(group):
         text = _normalize_caption_compounds(_normalize_caption_pronoun(word["text"]))
         if mask_profanity:
@@ -438,12 +439,28 @@ def _caption_group_text(group: list[dict[str, Any]], active: int | None = None,
             text = _mask_caption_slurs(text)
         if viral_style:
             text = text.upper()
+        plain_words.append(text)
         if index == active:
             if viral_style:
                 text = f"{{\\1c{accent}\\fscx108\\fscy108}}{text}{{\\1c&H00FFFFFF&\\fscx100\\fscy100}}"
             else:
                 text = f"{{\\1c{accent}}}{text}{{\\1c&H00FFFFFF&}}"
         words.append(text)
+    if viral_style and len(words) >= 2 and len(" ".join(plain_words)) > 16:
+        best_split = None
+        best_diff = 10**9
+        for idx in range(1, len(plain_words)):
+            left_len = len(" ".join(plain_words[:idx]))
+            right_len = len(" ".join(plain_words[idx:]))
+            if left_len <= 16 and right_len <= 16:
+                diff = abs(left_len - right_len)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_split = idx
+        if best_split is None:
+            best_split = max(1, len(words) // 2)
+        joined = f"{' '.join(words[:best_split])}\\N{' '.join(words[best_split:])}"
+        return re.sub(r"\s+-([A-Za-z0-9])", r"-\1", joined)
     return re.sub(r"\s+-([A-Za-z0-9])", r"-\1", " ".join(words))
 
 
@@ -520,10 +537,14 @@ def _wrap_headline(text: Any, max_line: int = 26, max_total: int = 56) -> str:
 
 def _ass_header(width: int, height: int, accent: str, profile: dict | None = None,
                 *, smart: bool = False, long_subs: bool = False) -> str:
-    margin_x = max(64, int(width * 0.10)) if long_subs else max(24, int(width * 0.07))
+    viral_style = smart and os.environ.get("SA_BOT_KLIPPINGSA_VIRAL_CAPTION_STYLE") == "1"
+    margin_x = (
+        max(64, int(width * 0.10))
+        if long_subs
+        else (max(54, int(width * 0.09)) if viral_style else max(24, int(width * 0.07)))
+    )
     top_margin = max(28, int(height * 0.09))
     bottom_margin = max(44, int(height * 0.075)) if long_subs else max(44, int(height * 0.29))
-    viral_style = smart and os.environ.get("SA_BOT_KLIPPINGSA_VIRAL_CAPTION_STYLE") == "1"
     caption_size = max(24, int(height * 0.032))
     if long_subs:
         try:
@@ -578,7 +599,7 @@ def _ass_header(width: int, height: int, accent: str, profile: dict | None = Non
         f"Style: Caption,{font_name},{caption_size},&H00FFFFFF&,{accent},{outline},{back_colour},{bold},0,0,0,100,100,0,0,{border_style},{border},{shadow},2,{margin_x},{margin_x},{bottom_margin},1",
         f"Style: Label,{font_name},{label_size},&H00FFFFFF&,&H00FFFFFF&,&HCC000000&,&H80000000&,0,0,0,0,100,100,0,0,1,2,1,7,{margin_x},{margin_x},{top_margin},1",
         *(
-            [f"Style: Teaser,{font_name},38,&H0047D0FF&,&H00FFFFFF&,&H00121622&,&H00121622&,-1,0,0,0,100,100,1,0,3,10,0,7,48,48,38,1"]
+            [f"Style: Teaser,{font_name},38,&H0047D0FF&,&H00FFFFFF&,&H00121622&,&H00121622&,-1,0,0,0,100,100,1,0,3,10,0,9,48,48,38,1"]
             if long_subs else []
         ),
         *(
@@ -723,7 +744,7 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                     if smart_captions:
                         words = _dedupe_caption_stutters(words)
                     viral_style = smart_captions and os.environ.get("SA_BOT_KLIPPINGSA_VIRAL_CAPTION_STYLE") == "1"
-                    chars_limit = 18 if viral_style else ((24 if smart_captions else 22) if profile else 34)
+                    chars_limit = 16 if viral_style else ((24 if smart_captions else 22) if profile else 34)
                     anchor_y_ratio = 0.61 if smart_captions else 0.76
                     if smart_captions and isinstance(project.get("reviewed_camera_plan"), dict):
                         plan_y = _num(project["reviewed_camera_plan"].get("caption_safe_y_ratio"))
@@ -750,7 +771,7 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                     if label:
                         if smart_captions:
                             clean_label = re.sub(r"\s*\|\s*\d{4}-\d{2}-\d{2}\s*$", "", label).strip() or label
-                            label_end = min(output_end, output_start + 4.0)
+                            label_end = min(output_end, output_start + 4.5)
                             lbl_y = max(116, int(h * .062)) if thesis_raw else max(160, int(h * .105))
                             text = f"{{\\an7\\fs{max(26, int(h * .015))}\\bord3\\pos({max(54, int(w * .055))},{lbl_y})}}{clean_label}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(label_end)},Label,,0,0,0,,{text}"))
@@ -782,10 +803,13 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                             deb_start = max(output_start + 3.8, round(output_end - 3.2, 3))
                             deb_end = output_end
                             if deb_end > deb_start + 0.8:
-                                deb_y = int(h * 0.175)
+                                deb_y = int(h * 0.74)
                                 deb_wrap = _wrap_headline(debate_raw.upper(), max_line=24, max_total=52)
-                                deb_sz = max(36, int(h * 0.021))
-                                deb_txt = f"{{\\an8\\fs{deb_sz}\\1c&H0047D0FF&\\pos({w // 2},{deb_y})\\fad(140,180)}}{deb_wrap}"
+                                deb_sz = max(34, int(h * 0.020))
+                                deb_txt = (
+                                    f"{{\\an5\\fs{deb_sz}\\1c&H0047D0FF&\\3c&H00141A29&\\4c&HD0141A29&\\bord10"
+                                    f"\\pos({w // 2},{deb_y})\\fad(140,180)}}{deb_wrap}"
+                                )
                                 events.append((deb_start, 1, f"Dialogue: 1,{_time(deb_start)},{_time(deb_end)},Hook,,0,0,0,,{deb_txt}"))
     else:
         long_subtitles = os.environ.get("SA_BOT_KLIPPINGSA_LONG_SUBTITLES") == "1"
@@ -827,13 +851,33 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         except (TypeError, ValueError):
                             long_y_ratio = 0.85
                         max_y_ratio = 0.83 if os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1" else 0.89
-                        long_y_ratio = max(0.72, min(max_y_ratio, long_y_ratio))
+                        baked_subs_lift = long_y_ratio <= 0.76
+                        if baked_subs_lift:
+                            long_y_ratio = 0.66
+                        else:
+                            long_y_ratio = max(0.72, min(max_y_ratio, long_y_ratio))
                         ls_anchor = (w // 2, int(h * long_y_ratio))
                         dodge_spans = [
                             (float(sp[0]), float(sp[1]))
                             for sp in (cap_profile.get("lower_third_dodge_spans") or [])
                             if isinstance(sp, (list, tuple)) and len(sp) >= 2
                         ]
+                        suppress_spans: list[tuple[float, float]] = [
+                            (float(sp[0]), float(sp[1]))
+                            for sp in (project.get("suppress_caption_ranges") or [])
+                            if isinstance(sp, (list, tuple)) and len(sp) >= 2 and float(sp[1]) > float(sp[0])
+                        ]
+                        for vr in (project.get("video_receipts") or []):
+                            if isinstance(vr, dict) and vr.get("start") is not None and vr.get("end") is not None:
+                                vs, ve = float(vr["start"]), float(vr["end"])
+                                if ve > vs:
+                                    suppress_spans.append((vs - 0.15, ve + 0.15))
+                        for ins in (project.get("viral_inserts") or []):
+                            if isinstance(ins, dict) and ins.get("start") is not None and ins.get("end") is not None:
+                                if ins.get("card_kind") in {"flashback", "graphic_card", "full_card"} or int(ins.get("y", 0) or 0) >= int(h * 0.50):
+                                    is_t, ie_t = float(ins["start"]), float(ins["end"])
+                                    if ie_t > is_t:
+                                        suppress_spans.append((is_t - 0.10, ie_t + 0.10))
                         ls_mask = bool(
                             project.get("audio_dips_enabled") is True
                             or os.environ.get("SA_BOT_KLIPPINGSA_AUDIO_DIPS") == "1"
@@ -845,18 +889,21 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         ls_extra = tuple(project.get("audio_dip_extra_terms") or ())
                         ls_groups = _word_groups(ls_words, max_chars=34, smart=True)
                         for g_i, group in enumerate(ls_groups):
-                            g_mid = (float(group[0]["start"]) + float(group[-1]["end"])) * 0.5 - start
+                            g_mid_abs = (float(group[0]["start"]) + float(group[-1]["end"])) * 0.5
+                            if any(ss_r <= g_mid_abs <= se_r for ss_r, se_r in suppress_spans):
+                                continue
+                            g_mid = g_mid_abs - start
                             in_dodge = any((sp_s - 0.35) <= g_mid <= (sp_e + 0.35) for sp_s, sp_e in dodge_spans)
-                            grp_anchor = (w // 2, int(h * 0.67)) if in_dodge else ls_anchor
+                            grp_anchor = (w // 2, int(h * 0.66)) if in_dodge else ls_anchor
                             cap_evs = _caption_events(
                                 group, width=w, height=h, accent=accent, anchor=grp_anchor,
                                 mask_profanity=(ls_mask and (full_profanity or float(group[0]["start"]) < 30.0)),
                                 mask_slurs=ls_mask,
                                 extra_dip_terms=ls_extra, viral_style=False,
                             )
-                            if cap_evs and in_dodge:
+                            if cap_evs and (in_dodge or baked_subs_lift):
                                 cap_evs = [
-                                    (a, b, re.sub(r"^(\{[^}]*\})", r"\1{\\4c&HC8000000&\\3c&H00000000&\\bord5}", cap_txt, count=1))
+                                    (a, b, re.sub(r"^(\{[^}]*\})", r"\1{\\4c&HD4000000&\\3c&H00000000&\\bord6}", cap_txt, count=1))
                                     for a, b, cap_txt in cap_evs
                                 ]
                             if cap_evs:
@@ -898,7 +945,7 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
             if os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1" and segment.get("cold_open_rms"):
                 label = ""
                 if end > start:
-                    teaser_txt = r"{\an7\pos(48,38)}COMING UP..."
+                    teaser_txt = f"{{\\an9\\pos({max(120, w - 48)},38)}}COMING UP..."
                     events.append((start, 1, f"Dialogue: 1,{_time(start)},{_time(end)},Teaser,,0,0,0,,{teaser_txt}"))
             else:
                 label = _role_label(segment)

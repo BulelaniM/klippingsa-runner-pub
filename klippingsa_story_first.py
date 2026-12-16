@@ -365,7 +365,7 @@ def _validate(manifest: dict, root: Path, config: dict | None = None) -> tuple[l
                                     or not (duration > 0)
                                     or quota_limit < 1 or quota_limit > 5000
                                     or quota_used < 1 or quota_used > quota_limit
-                                    or quota_calls < 1 or quota_calls > 3
+                                    or quota_calls < 1 or quota_calls > (4 if hybrid_commentary else 3)
                                     or not receipt.get("edge_request_id"))
                             if invalid_edge_receipt:
                                 issues.append(f"{kind}: Edge narration does not match the configured bounded fallback receipt")
@@ -384,12 +384,18 @@ def _validate(manifest: dict, root: Path, config: dict | None = None) -> tuple[l
             elif seg.get("narration_text"):
                 issues.append(f"{kind}: segment {index + 1} has narration text but no verified local audio")
     if edge_receipt_usage:
+        any_hybrid_edge = any(
+            isinstance(p, dict) and p.get("kind") == "long"
+            and (config.get("allow_hybrid_commentary") is True or p.get("allow_hybrid_commentary") is True)
+            for p in projects
+        )
+        max_run_edge_calls = 4 if any_hybrid_edge else 3
         total_text_chars = sum(row["text_chars"] for row in edge_receipt_usage.values())
         max_recorded_chars = max(row["chars_used"] for row in edge_receipt_usage.values())
         max_recorded_calls = max(row["calls_used"] for row in edge_receipt_usage.values())
-        if (len(edge_receipt_usage) > 3 or total_text_chars > 5000
-                or max_recorded_chars > 5000 or max_recorded_calls > 3):
-            issues.append("Edge narration receipts exceed the per-run free-service quota (5000 characters/3 calls)")
+        if (len(edge_receipt_usage) > max_run_edge_calls or total_text_chars > 5000
+                or max_recorded_chars > 5000 or max_recorded_calls > max_run_edge_calls):
+            issues.append(f"Edge narration receipts exceed the per-run free-service quota (5000 characters/{max_run_edge_calls} calls)")
     minimum_narration = 0 if config.get("source_dialogue_profile") is True else int(
         config.get("minimum_verified_narration_segments", 2))
     if "long" in kinds and long_narration_count < minimum_narration:
@@ -1690,7 +1696,7 @@ def _suppress_duplicate_card_labels(project: dict) -> None:
         camera_plan = segment.get("reviewed_camera_plan") if isinstance(segment.get("reviewed_camera_plan"), dict) else {}
         if (segment.get("narration_path") and layout.get("enabled") is True
                 and layout.get("mode") == "commentary_card"
-                and segment.get("beat_type") in {"context", "escalation"}):
+                and segment.get("beat_type") in {"context", "escalation", "resolution"}):
             segment["suppress_display_label"] = True
         if (camera_plan.get("enabled") is True
                 and segment.get("beat_type") in {"escalation", "resolution"}):
@@ -1925,11 +1931,14 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
             if spans:
                 edl_project["jump_cut_keep_spans"] = spans
         if project["kind"] == "long" and enriched:
+            act_segs = [s for s in enriched if not s.get("narration_path") and not s.get("cold_open_rms")] or [
+                s for s in enriched if not s.get("cold_open_rms")
+            ] or list(enriched)
             if project.get("source_dialogue_mode") == "trending_multi_clip":
                 body_seg = next((s for s in enriched if not s.get("cold_open_rms")), enriched[0])
             else:
-                body_seg = max(enriched, key=lambda s: float(s.get("source_end", 0)) - float(s.get("source_start", 0)))
-            body_offset = float(body_seg.get("output_start", 0.0))
+                body_seg = max(act_segs, key=lambda s: float(s.get("source_end", 0)) - float(s.get("source_start", 0)))
+            body_offset = float(act_segs[0].get("output_start", 0.0))
             total_proj_dur = max(float(s.get("output_end", 0.0)) for s in enriched)
             for copy_k in ("source_thumb_path", "source_title", "source_channel", "verified_person_cutouts", "verified_social_cards", "shock_moments", "editorial_brief", "emphasis_zoom_windows", "neural_director_params", "neural_thumbnail_style", "thumbnail_badge"):
                 if data.get(copy_k) is not None and edl_project.get(copy_k) is None:
@@ -1937,15 +1946,25 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
             long_keep: list[list[float]] = []
             if (
                 os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1"
+                and len(act_segs) == 1
                 and not body_seg.get("narration_path")
                 and project.get("source_dialogue_mode") != "trending_multi_clip"
             ):
                 orig_body_dur = max(0.0, float(body_seg["source_end"]) - float(body_seg["source_start"]))
+                fb_drops = [list(r) for r in (data.get("body_drop_ranges") or []) if isinstance(r, (list, tuple)) and len(r) >= 2]
+                for co_seg in montage:
+                    if co_seg.get("cold_open_fallback") is True and co_seg.get("source_id") == body_seg.get("source_id"):
+                        co_s = float(co_seg.get("source_start", 0.0) or 0.0)
+                        co_e = float(co_seg.get("source_end", 0.0) or 0.0)
+                        b_s0 = float(body_seg["source_start"])
+                        b_e0 = float(body_seg["source_end"])
+                        if co_s >= b_s0 + 14.0 and co_e <= b_e0 - 4.0 and (orig_body_dur - (co_e - co_s)) >= 60.0:
+                            fb_drops.append([round(co_s - b_s0, 2), round(co_e - b_s0, 2)])
                 long_keep = compute_long_body_keep_spans(
                     body_seg.get("cut_words") or [],
                     float(body_seg["source_start"]),
                     float(body_seg["source_end"]),
-                    drop_ranges=data.get("body_drop_ranges"),
+                    drop_ranges=fb_drops or None,
                 )
                 if long_keep:
                     body_seg["jump_cut_keep_spans"] = long_keep
@@ -2038,39 +2057,65 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                 for vr in data["video_receipts"]:
                     if not isinstance(vr, dict) or not vr.get("clip_path"):
                         continue
-                    v_trig = float(vr.get("trigger_time_s", 0.0) or 0.0)
-                    if long_keep:
-                        if not any(ks - 0.15 <= v_trig <= ke + 0.15 for ks, ke in long_keep):
-                            toks = {
-                                re.sub(r"[^a-z0-9]+", "", tok.lower())
-                                for tok in f"{vr.get('display_label') or ''} {vr.get('query') or ''}".split()
-                            }
-                            toks = {t for t in toks if len(t) >= 4 and t not in _stop_r_toks}
-                            matched_rel = None
-                            if toks:
-                                for cw in (body_seg.get("cut_words") or []):
-                                    wclean = re.sub(r"[^a-z0-9]+", "", str(cw.get("word") or cw.get("text") or "").lower())
-                                    if not wclean:
-                                        continue
-                                    w_rel = float(cw.get("start", 0.0)) - body_src_s
-                                    if any(t == wclean or t in wclean for t in toks) and any(ks - 0.10 <= w_rel <= ke + 0.10 for ks, ke in long_keep):
-                                        matched_rel = w_rel + 0.15
-                                        break
-                            if matched_rel is not None:
-                                v_trig = remap_time_through_spans(matched_rel, long_keep)
+                    r_dur_req = float(vr.get("duration_s", 4.5) or 4.5)
+                    if len(act_segs) > 1:
+                        src_trig = vr.get("source_trigger_s")
+                        host_act = None
+                        if src_trig is not None:
+                            st_f = float(src_trig)
+                            host_act = next(
+                                (s for s in act_segs if float(s["source_start"]) <= st_f <= float(s["source_end"])),
+                                None,
+                            )
+                        if host_act is not None:
+                            r_start = round(float(host_act["output_start"]) + max(0.5, float(src_trig) - float(host_act["source_start"])), 3)
+                            r_end = round(min(float(host_act["output_end"]) - 0.5, r_start + r_dur_req), 3)
+                        else:
+                            v_trig = float(vr.get("trigger_time_s", 0.0) or 0.0)
+                            cand_s = round(body_offset + v_trig, 3)
+                            host_act = next(
+                                (s for s in act_segs if float(s["output_start"]) <= cand_s < float(s["output_end"]) - 0.8),
+                                None,
+                            )
+                            if host_act is None:
+                                continue
+                            r_start = cand_s
+                            r_end = round(min(float(host_act["output_end"]) - 0.5, r_start + r_dur_req), 3)
+                        v_trig = round(r_start - body_offset, 2)
+                    else:
+                        v_trig = float(vr.get("trigger_time_s", 0.0) or 0.0)
+                        if long_keep:
+                            if not any(ks - 0.15 <= v_trig <= ke + 0.15 for ks, ke in long_keep):
+                                toks = {
+                                    re.sub(r"[^a-z0-9]+", "", tok.lower())
+                                    for tok in f"{vr.get('display_label') or ''} {vr.get('query') or ''}".split()
+                                }
+                                toks = {t for t in toks if len(t) >= 4 and t not in _stop_r_toks}
+                                matched_rel = None
+                                if toks:
+                                    for cw in (body_seg.get("cut_words") or []):
+                                        wclean = re.sub(r"[^a-z0-9]+", "", str(cw.get("word") or cw.get("text") or "").lower())
+                                        if not wclean:
+                                            continue
+                                        w_rel = float(cw.get("start", 0.0)) - body_src_s
+                                        if any(t == wclean or t in wclean for t in toks) and any(ks - 0.10 <= w_rel <= ke + 0.10 for ks, ke in long_keep):
+                                            matched_rel = w_rel + 0.15
+                                            break
+                                if matched_rel is not None:
+                                    v_trig = remap_time_through_spans(matched_rel, long_keep)
+                                else:
+                                    v_trig = remap_time_through_spans(v_trig, long_keep)
                             else:
                                 v_trig = remap_time_through_spans(v_trig, long_keep)
-                        else:
-                            v_trig = remap_time_through_spans(v_trig, long_keep)
-                        v_trig = max(5.0, min(max(5.5, trimmed_body_cap - 5.0), v_trig))
-                        while any(abs(v_trig - float(prev["trigger_time_s"])) < 10.0 for prev in aligned_receipts):
-                            cand_up = v_trig + 10.0
-                            if cand_up <= trimmed_body_cap - 5.0:
-                                v_trig = cand_up
-                            else:
-                                break
-                    r_start = round(body_offset + v_trig, 3)
-                    r_end = round(min(total_proj_dur - 0.6, r_start + float(vr.get("duration_s", 4.5))), 3)
+                            v_trig = max(5.0, min(max(5.5, trimmed_body_cap - 5.0), v_trig))
+                            while any(abs(v_trig - float(prev["trigger_time_s"])) < 10.0 for prev in aligned_receipts):
+                                cand_up = v_trig + 10.0
+                                if cand_up <= trimmed_body_cap - 5.0:
+                                    v_trig = cand_up
+                                else:
+                                    break
+                        r_start = round(body_offset + v_trig, 3)
+                        r_end = round(min(float(body_seg.get("output_end", total_proj_dur)) - 0.5, total_proj_dur - 0.6, r_start + r_dur_req), 3)
                     if r_end > r_start + 0.8:
                         aligned_receipts.append({
                             **vr,
@@ -2096,7 +2141,7 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
         is_long_inserts = (
             os.environ.get("SA_BOT_KLIPPINGSA_LONG_INSERTS") == "1"
             and project["kind"] == "long" and enriched
-            and not any(s.get("narration_path") for s in enriched)
+            and any(not s.get("narration_path") and not s.get("cold_open_rms") for s in enriched)
         )
         if is_short_inserts or is_long_inserts:
             try:
@@ -2134,7 +2179,10 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                     audio_dips=dip_spans,
                     is_long=bool(is_long_inserts),
                 )
-                if is_long_inserts and edl_project.get("source_dialogue_mode") == "trending_multi_clip":
+                if is_long_inserts and (
+                    edl_project.get("source_dialogue_mode") == "trending_multi_clip"
+                    or sum(1 for s in enriched if not s.get("narration_path") and not s.get("cold_open_rms")) > 1
+                ):
                     from klippingsa_viral_inserts import _render_long_context_banner_png
                     from klippingsa_web_receipts import pick_face_safe_card_slot
                     from PIL import Image as _PILImg
@@ -2144,48 +2192,58 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                         (str(ins.get("card_kind") or ""), round(float(ins.get("start", 0.0)), 1))
                         for ins in non_cb
                     }
-                    act_segs = [s for s in enriched if not s.get("cold_open_rms")]
-                    first_act_end = float(act_segs[0].get("output_end", 0.0)) if act_segs else 0.0
+                    act_segs_ins = [s for s in enriched if not s.get("narration_path") and not s.get("cold_open_rms")]
+                    first_act_end = float(act_segs_ins[0].get("output_end", 0.0)) if act_segs_ins else 0.0
                     act_banners: list[dict[str, Any]] = []
-                    for act_seg in act_segs:
-                        a_s = float(act_seg.get("output_start", 0.0))
-                        a_e = float(act_seg.get("output_end", 0.0))
-                        b_s = round(a_s + 0.8, 3)
-                        b_e = round(min(a_e - 0.5, a_s + 6.5), 3)
-                        if b_e <= b_s + 1.0:
-                            continue
-                        act_pub = str(act_seg.get("evidence_attribution") or edl_project.get("source_channel") or "Creator").strip()
-                        act_head = str(act_seg.get("act_label") or act_seg.get("source_title") or "Story Update").strip()
-                        b_png = _render_long_context_banner_png(
-                            act_pub,
-                            act_head,
-                            storage.output("cache/viral_inserts"),
-                            source_thumb_path=act_seg.get("source_thumb_path") or edl_project.get("source_thumb_path"),
-                            source_title=str(act_seg.get("source_title") or ""),
-                            canvas_width=target_w,
-                        )
-                        act_banners.append({
-                            "path": str(b_png),
-                            "sha256": _sha(b_png),
-                            "start": b_s,
-                            "end": b_e,
-                            "x": 42,
-                            "y": 36,
-                            "title": act_head[:42] or act_pub,
-                            "card_kind": "context_banner",
-                        })
+                    if edl_project.get("source_dialogue_mode") == "trending_multi_clip":
+                        for act_seg in act_segs_ins:
+                            a_s = float(act_seg.get("output_start", 0.0))
+                            a_e = float(act_seg.get("output_end", 0.0))
+                            b_s = round(a_s + 0.8, 3)
+                            b_e = round(min(a_e - 0.5, a_s + 6.5), 3)
+                            if b_e <= b_s + 1.0:
+                                continue
+                            act_pub = str(act_seg.get("evidence_attribution") or edl_project.get("source_channel") or "Creator").strip()
+                            act_head = str(act_seg.get("act_label") or act_seg.get("source_title") or "Story Update").strip()
+                            b_png = _render_long_context_banner_png(
+                                act_pub,
+                                act_head,
+                                storage.output("cache/viral_inserts"),
+                                source_thumb_path=act_seg.get("source_thumb_path") or edl_project.get("source_thumb_path"),
+                                source_title=str(act_seg.get("source_title") or ""),
+                                canvas_width=target_w,
+                            )
+                            act_banners.append({
+                                "path": str(b_png),
+                                "sha256": _sha(b_png),
+                                "start": b_s,
+                                "end": b_e,
+                                "x": 42,
+                                "y": 36,
+                                "title": act_head[:42] or act_pub,
+                                "card_kind": "context_banner",
+                            })
                     for sc in (edl_project.get("verified_social_cards") or []):
                         sc_path = Path(str(sc.get("card_path") or ""))
                         if not sc_path.is_file():
                             continue
-                        trig_tl = round(body_offset + float(sc.get("trigger_time_s", 0.0) or 0.0), 3)
                         c_kind = str(sc.get("card_kind") or "tweet_receipt")
+                        src_trig = sc.get("source_trigger_s")
+                        if src_trig is not None:
+                            st_f = float(src_trig)
+                            host_act = next(
+                                (s for s in act_segs_ins if float(s["source_start"]) <= st_f <= float(s["source_end"])),
+                                None,
+                            )
+                            trig_tl = round(float(host_act["output_start"]) + max(0.5, st_f - float(host_act["source_start"])), 3) if host_act else -1.0
+                        else:
+                            trig_tl = round(body_offset + float(sc.get("trigger_time_s", 0.0) or 0.0), 3)
+                            host_act = next(
+                                (s for s in act_segs_ins if float(s.get("output_start", 0.0)) <= trig_tl < float(s.get("output_end", 0.0))),
+                                None,
+                            )
                         if trig_tl <= first_act_end - 1.5 and (c_kind, round(trig_tl, 1)) in existing_keys:
                             continue
-                        host_act = next(
-                            (s for s in act_segs if float(s.get("output_start", 0.0)) <= trig_tl < float(s.get("output_end", 0.0))),
-                            None,
-                        )
                         if host_act is None:
                             continue
                         dur_s = max(3.2, min(5.8, float(sc.get("duration_s", 4.5) or 4.5)))

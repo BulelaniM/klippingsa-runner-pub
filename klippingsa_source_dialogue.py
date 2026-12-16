@@ -18,6 +18,33 @@ MONTAGE_BUMP_V3_SECONDS = 1.15
 OUTRO_V3_SHORT_SECONDS = 5.5
 OUTRO_V3_MID_SECONDS = 6.0
 
+_SA_TTS_PRONUNCIATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bKlipping\s*SA\b", re.I), "Klipping S A"),
+    (re.compile(r"\bDlala\s+Thukzin\b", re.I), "Dlala Took-zeen"),
+    (re.compile(r"\bThukzin\b", re.I), "Took-zeen"),
+    (re.compile(r"\bL[\s-]+Tido\b", re.I), "El Tee-doh"),
+    (re.compile(r"\bMacG\b", re.I), "Mac G"),
+    (re.compile(r"\biPlan\b", re.I), "Ee-Plan"),
+    (re.compile(r"\bZaba\b", re.I), "Zah-bah"),
+    (re.compile(r"\bAmapiano\b", re.I), "Ah-mah-pee-ah-no"),
+    (re.compile(r"\bMaphorisa\b", re.I), "Mah-po-ree-sah"),
+    (re.compile(r"\bNota\b", re.I), "Noh-tah"),
+    (re.compile(r"\bPenuel\b", re.I), "Peh-nyoo-el"),
+    (re.compile(r"\bShabba\b", re.I), "Shah-bah"),
+    (re.compile(r"\bKabza\b", re.I), "Kahb-zah"),
+    (re.compile(r"\bMzansi\b", re.I), "Em-zahn-zee"),
+    (re.compile(r"\bUmlazi\b", re.I), "Oom-lah-zee"),
+    (re.compile(r"\bUmbilo\b", re.I), "Oom-bee-loh"),
+)
+
+
+def apply_sa_tts_pronunciation(text: str) -> str:
+    """Apply SA phonetic respellings strictly for TTS audio synthesis (never on-screen text)."""
+    spoken = str(text or "")
+    for pat, repl in _SA_TTS_PRONUNCIATION_RULES:
+        spoken = pat.sub(repl, spoken)
+    return spoken
+
 
 def cold_open(segments, *, ffmpeg, measure=None):
     """Build a short montage of complete source sentences measured for audio intensity."""
@@ -323,6 +350,7 @@ def cold_open(segments, *, ffmpeg, measure=None):
             cut = [w for w in seg_m["cut_words"] if a - 0.02 <= float(w.get("start", -1)) and float(w.get("end", -1)) <= b + 0.02]
             row = _build_hook_row(cut, seg_m, 1)
             if row is not None:
+                row["cold_open_fallback"] = True
                 built_fb.append(row)
         if built_fb:
             chosen_fb = max(
@@ -370,6 +398,7 @@ def cold_open(segments, *, ffmpeg, measure=None):
                        "id": f"cold_open_{index + 1}", "beat_type": "hook", "source_start": a, "source_end": b,
                        "sentence_start": span["sentence_start"], "sentence_end": span["sentence_end"],
                        "duration": b - a, "text": span["text"], "evidence_quote": span["text"], "cold_open_rms": energy,
+                       "cold_open_fallback": True,
                        "cut_words": cut, "cut_diagnostics": snap_cut(cut, [], a, b, start_preroll=0, end_postroll=0)})
     if result:
         print(f"[cold_open] fallback_clips={len(result)} total={sum(r['duration'] for r in result):.1f}s", flush=True)
@@ -393,6 +422,8 @@ def validate_long(project):
             return ["Cold-open clips must precede the brand bumper and intact source body."]
         segments = segments[count:]
     if mode == "single_source":
+        if project.get("allow_hybrid_commentary") is True:
+            return [] if 1 <= len(segments) <= 4 else ["Hybrid single-source commentary requires 1 to 4 acts."]
         return [] if len(segments) == 1 else ["Single-source long form requires one intact passage."]
     if mode == "trending_multi_clip":
         src_ids = {str(r.get("source_id") or "").strip() for r in segments if str(r.get("source_id") or "").strip()}
@@ -633,3 +664,164 @@ def thumbnail(project, destination, *, ffmpeg):
     from klippingsa_thumbnail import render_thumbnail
 
     return render_thumbnail(project, destination, ffmpeg=ffmpeg)
+
+
+_PROOFREAD_SLANG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^iplan$", re.I), "iPlan"),
+    (re.compile(r"^umbil[uo]$", re.I), "Umbilo"),
+    (re.compile(r"^lamontvill[ea]?$", re.I), "Lamontville"),
+    (re.compile(r"^usykes?$", re.I), "uSykes"),
+    (re.compile(r"^as['’]?phuze$", re.I), "As'phuze"),
+    (re.compile(r"^ukut[iy]$", re.I), "ukuthi"),
+    (re.compile(r"^thuk[sz]in$", re.I), "Thukzin"),
+)
+
+
+def proofread_sa_transcript_words(
+    words: list[dict[str, Any]],
+    *,
+    title: str = "",
+    topic: str = "",
+    api_key: str = "",
+    gemini_fn=None,
+) -> int:
+    """Single-call $0 Gemini SA slang/isiZulu/proper-noun subtitle proofread pass (in-place, preserves timestamps)."""
+    import json
+
+    if not words:
+        return 0
+    fixes = 0
+    sa_ctx_words = {"ke", "ya", "ne", "bro", "ntwana", "mfethu", "outie", "hola", "ukuthi", "wena", "daar"}
+    raw_lows = [re.sub(r"[^a-z0-9'’-]+", "", str(w.get("word") or w.get("text") or "").casefold()) for w in words]
+    has_sa_ctx = sum(1 for tok in raw_lows if tok in sa_ctx_words) >= 2
+
+    def _apply_tok(idx: int, replacement: str) -> bool:
+        nonlocal fixes
+        rep = re.sub(r"\s+", " ", str(replacement or "")).strip()
+        if not rep or len(rep.split()) > 3 or len(rep) > 36:
+            return False
+        row = words[idx]
+        old = str(row.get("word") or row.get("text") or "").strip()
+        if not old or rep == old:
+            return False
+        lead_p = re.match(r"^[^\w*]*", old).group(0)
+        trail_p = re.search(r"[^\w*]*$", old).group(0)
+        # Preserve original trailing punctuation if LLM didn't carry it over
+        if trail_p and not rep.endswith(tuple(".!?,;:")) and not rep.endswith("]"):
+            rep_final = f"{lead_p}{rep}{trail_p}"
+        else:
+            rep_final = rep
+        if rep_final != old:
+            row["word"] = rep_final
+            row["text"] = rep_final
+            raw_lows[idx] = re.sub(r"[^a-z0-9'’-]+", "", rep_final.casefold())
+            fixes += 1
+            return True
+        return False
+
+    # Deterministic baseline SA spelling & homophone guardrails
+    title_low = f"{title} {topic}".casefold()
+    protect_ltido = bool(re.search(r"\b(?:l[\s-]*tido|tido|nota|hip[\s-]*hop)\b", title_low))
+    for i, row in enumerate(words):
+        old = str(row.get("word") or row.get("text") or "").strip()
+        if not old:
+            continue
+        core = re.sub(r"^[^\w*]+|[^\w*]+$", "", old)
+        for pat, canon in _PROOFREAD_SLANG_RULES:
+            if pat.fullmatch(core):
+                _apply_tok(i, canon)
+                break
+        if core.casefold() == "gay" and has_sa_ctx:
+            prev_t = raw_lows[i - 1] if i > 0 else ""
+            nxt_t = raw_lows[i + 1] if i + 1 < len(raw_lows) else ""
+            if prev_t in {"ne", "mo", "ya", "hola", "bro", "ntwana", "le", "so"} or nxt_t in {"le", "mo", "wena", "bro", "ntwana", "manje"}:
+                _apply_tok(i, "ke")
+        elif not protect_ltido and re.fullmatch(r"l[\s-]*tido", core.casefold()):
+            win = set(raw_lows[max(0, i - 6) : min(len(raw_lows), i + 7)])
+            if has_sa_ctx or win.intersection({"le", "hola", "ke", "ntwana", "outie", "mfethu", "daar"}):
+                _apply_tok(i, "le outie")
+
+    if len(words) < 4:
+        return fixes
+
+    if gemini_fn is None:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return fixes
+        try:
+            import klippingsa_gemini_pool
+            keys = klippingsa_gemini_pool.get_api_keys(api_key)
+            if not keys:
+                return fixes
+        except Exception:
+            return fixes
+
+    indexed_slice = words[:750]
+    numbered = " ".join(
+        f"[{idx}]{str(w.get('word') or w.get('text') or '').strip()}"
+        for idx, w in enumerate(indexed_slice)
+        if str(w.get("word") or w.get("text") or "").strip()
+    )
+    prompt = (
+        "You are a South African multilingual subtitle proofreader (English, isiZulu, Sesotho/Setswana, Tsotsitaal/Kasi slang, SA music & pop-culture names).\n"
+        f"Title: {title[:120]}\nTopic: {topic[:90]}\n\n"
+        "Inspect the indexed Whisper tokens below and return ONLY genuine ASR mishearings to fix:\n"
+        "1) Fix SA slang/isiZulu/proper nouns & brands when misheard in English ASR: e.g. 'ke' (NEVER 'gay'!), "
+        "'le outie' (NEVER 'L-Tido' unless actually discussing rapper L-Tido!), 'hola', 'ukuthi', \"As'phuze\", "
+        "'Umbilo', 'Lamontville', 'uSykes', 'Moët', 'LVMH', 'iPlan', 'Dlala Thukzin'.\n"
+        "2) Replace completely untranscribable non-English Whisper gibberish tokens with '[speaking Vernac]'.\n"
+        "3) Do NOT rewrite normal spoken English grammar or invent new words — only fix actual ASR errors.\n\n"
+        f"TOKENS:\n{numbered[:18000]}"
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "replacements": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "idx": {"type": "integer"},
+                        "word": {"type": "string"},
+                    },
+                    "required": ["idx", "word"],
+                },
+            }
+        },
+        "required": ["replacements"],
+    }
+    try:
+        if gemini_fn is not None:
+            parsed = gemini_fn(prompt, schema)
+        else:
+            import klippingsa_gemini_pool
+            keys = klippingsa_gemini_pool.get_api_keys(api_key)
+            if not keys:
+                return fixes
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "maxOutputTokens": 4096,
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": schema,
+                    "thinkingConfig": {"thinkingLevel": "LOW"},
+                },
+            }
+            raw, _m, _k = klippingsa_gemini_pool.generate_content(payload, primary_key=keys[0], timeout=45.0)
+            txt = klippingsa_gemini_pool.extract_text(raw)
+            parsed = json.loads(txt) if txt else {}
+        if isinstance(parsed, dict):
+            reps = parsed.get("replacements") or []
+            max_edits = max(3, int(len(indexed_slice) * 0.15))
+            for item in reps[:max_edits]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    idx = int(item.get("idx", -1))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(indexed_slice):
+                    _apply_tok(idx, str(item.get("word") or ""))
+    except Exception:
+        pass
+    return fixes

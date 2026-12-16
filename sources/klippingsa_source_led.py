@@ -211,8 +211,8 @@ def _prompt(trace: dict, candidates: list[dict], rows_by_transcript=None, *, dia
         "choose one that includes the conversational setup AND its payoff inside the window. "
         "Surrounding context helps interpret the conversation but must not supply missing setup "
         "to the viewer: the selected window itself must stand alone. "
-        "Prefer the highest-energy, punchiest self-contained exchange that opens cleanly in the first 3 seconds with a clear question, bold claim, or reaction (Clipped SA style). "
-        "Let strong stories breathe naturally anywhere in the 30–60 second range with continuous spoken dialogue from second 0.0 and zero silent video-watching intros or long pauses; do NOT artificially squeeze or truncate a strong 45–60 second arc under 35s, and end cleanly on the sharpest punchline, reveal, or reaction rather than trailing studio chatter. "
+        "Prefer the highest-energy, punchiest self-contained exchange whose VERY FIRST sentence introduces the headline topic directly from scratch (NO unrelated preceding topic or tangential remark like an earlier Oprah sidebar) and opens cleanly in the first 3 seconds with a clear question, bold claim, or reaction (Clipped SA style). "
+        "Let strong stories breathe naturally anywhere in the 30–60 second range with continuous spoken dialogue from second 0.0 and zero silent video-watching intros or long pauses; do NOT artificially squeeze or truncate a strong 45–60 second arc under 35s, and MUST end on the speaker's completed final answer/punchline on terminal punctuation ('.', '!', or '?') with >= 0.20s trailing breath rather than cutting mid-clause or leaving trailing studio chatter. "
         "Authentic South African podcast episodes naturally include casual conversational banter, laughter, slang, and back-and-forth reactions — do NOT reject genuine studio debates, hot takes, or reactions as generic banter merely for casual phrasing, and strongly prefer real studio dialogue over dry scripted narration. "
         "Reject passages that open mid-sentence or mid-thought (such as 'bro and...', 'there's detailing...', 'and then...', 'but...') when a sharper complete arc exists. "
         "Reject low-energy, meandering studio small-talk or polite praise with no tension, surprise, hot take, controversy, or sharp punchline (classify it as GENERIC_BANTER_WITHOUT_ARC). "
@@ -468,9 +468,12 @@ def _call_multimodal_selector(root, messages, candidates):
         f"framing (reject back-of-head/turned-away angles, heavy overlapping crosstalk, and trailing chatter), and "
         f"complete punchline payoff. Always prefer the passage that introduces a topic FRESH from scratch (e.g., "
         f"a clean opening premise question) over a later callback question referencing an earlier joke or topic "
-        f"from prior seconds. Pick the sharpest natural 30–60 second arc with ZERO "
+        f"from prior seconds. Strictly reject any window whose opening sentence talks about an unrelated earlier subject "
+        f"(e.g., a stray Oprah/movie sidebar before the main claim) — sentence 1 MUST establish the headline topic upfront! "
+        f"Pick the sharpest natural 30–60 second arc with ZERO "
         f"dead-air pauses, cup-sipping silences, or lingering laughter — let great 45–60s exchanges breathe cleanly "
-        f"if every beat earns its place (do not add trailing banter/laughter after the punchline). Reject passages that jump between unrelated podcast topics, switch into untranslated non-English mid-story, or cut "
+        f"if every beat earns its place (do not add trailing banter/laughter after the punchline), and MUST finish the "
+        f"speaker's complete answer on terminal punctuation ('.', '!', or '?') with >= 0.20s trailing breath before the end cut. Reject passages that jump between unrelated podcast topics, switch into untranslated non-English mid-story, or cut "
         f"off before finishing a quoted story/answer/punchline, and prefer clear English-accessible studio exchanges "
         f"on ONE single topic with a complete verbal payoff. Write neutral_topic as a punchy, 4-6 word headline "
         f"(max 42 chars) that frames the debate or person upfront WITHOUT spoiling the closing punchline, final joke, or twist "
@@ -856,6 +859,25 @@ def _recover_supporting_quotes_selection(
         return None
 
 
+def _trailing_breath_and_punct_ok(rows: list[dict], start: float, end: float) -> bool:
+    """True when candidate ends on terminal punctuation (.!?) with >= 0.20s trailing breath before the next word."""
+    if not rows:
+        return True
+    ordered = sorted(rows, key=lambda r: (float(r["start"]), float(r["end"])))
+    inside = [r for r in ordered if float(r["start"]) >= start - 0.01 and float(r["end"]) <= end + 0.01]
+    if not inside:
+        return False
+    last_row = inside[-1]
+    last_tok = str(last_row.get("word") or last_row.get("text") or "").strip().rstrip("\"'”’")
+    if not last_tok.endswith((".", "!", "?")):
+        return False
+    last_end = float(last_row["end"])
+    nxt_starts = [float(r["start"]) for r in ordered if float(r["start"]) >= last_end - 0.001]
+    if nxt_starts:
+        return (min(nxt_starts) - last_end) >= 0.20 or (end - last_end) >= 0.20
+    return True
+
+
 def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, rows_by_transcript=None,
            dialogue_batch=False):
     candidates = contextual_candidates(raw_candidates)
@@ -994,6 +1016,29 @@ def select(root, trace: dict, raw_candidates: list[dict], *, router_call=None, r
                            "validation_issue": str(exc)})
         exc.selection_report = str(proof)
         raise
+    if len(candidates) >= 4 and not dialogue_batch and router_call is None:
+        sel_c = validated["candidate"]
+        sel_rows = (rows_by_transcript or {}).get(sel_c["source"]["transcript_sha256"], [])
+        if sel_rows and not _trailing_breath_and_punct_ok(sel_rows, float(sel_c["start"]), float(sel_c["end"])):
+            clean_cands = [
+                c for c in candidates
+                if _trailing_breath_and_punct_ok(
+                    (rows_by_transcript or {}).get(c["source"]["transcript_sha256"], []),
+                    float(c["start"]),
+                    float(c["end"]),
+                )
+            ]
+            if len(clean_cands) >= 2:
+                try:
+                    clean_msgs = _prompt(trace, clean_cands, rows_by_transcript, dialogue_batch=False)
+                    clean_resp = _call_authorized_router(root, clean_msgs)
+                    if isinstance(clean_resp, dict) and isinstance(clean_resp.get("content"), str) and clean_resp.get("provider") in {"gemini_flash", "groq"}:
+                        clean_val = validate_selection(clean_resp["content"], clean_cands, rows_by_transcript=rows_by_transcript or {}, dialogue_batch=False)
+                        clean_val["provider"] = clean_resp["provider"]
+                        clean_val["model"] = str(clean_resp.get("model") or "")
+                        return clean_val
+                except Exception:
+                    pass
     validated["provider"] = response["provider"]
     validated["model"] = model
     return validated

@@ -789,6 +789,57 @@ def _recover_active_intervals(observations, width, height):
     return observations
 
 
+def _retarget_long_silent_locks(observations, width, height, *, max_silent_s=6.0):
+    """Break up >6s contiguous single-crop locks when another detected face shows clear mouth activity."""
+    if not observations:
+        return
+    def _face_center(box):
+        return float(box[0]) + float(box[2]) * 0.5, float(box[1]) + float(box[3]) * 0.5
+
+    def _active_face_for_row(row):
+        faces = row.get("faces") or []
+        scores = row.get("mouth_scores") or []
+        if not faces or len(faces) != len(scores):
+            return None
+        best_i = max(range(len(scores)), key=lambda i: float(scores[i]))
+        return faces[best_i], float(scores[best_i]), scores
+
+    run_start = 0
+    while run_start < len(observations):
+        cur_crop = observations[run_start].get("crop_pixels")
+        if not cur_crop or observations[run_start].get("pane_crops"):
+            run_start += 1
+            continue
+        run_end = run_start + 1
+        while (
+            run_end < len(observations)
+            and not observations[run_end].get("pane_crops")
+            and observations[run_end].get("crop_pixels") == cur_crop
+        ):
+            run_end += 1
+        run_dur = float(observations[run_end - 1]["end"]) - float(observations[run_start]["start"])
+        if run_dur > max_silent_s:
+            for row in observations[run_start:run_end]:
+                act = _active_face_for_row(row)
+                if act is None:
+                    continue
+                best_face, best_score, all_scores = act
+                if best_score <= 0.02:
+                    continue
+                faces = row.get("faces") or []
+                in_cur = [
+                    float(all_scores[i])
+                    for i, f in enumerate(faces)
+                    if contains_faces(cur_crop, [f], margin=.05, source_width=width)
+                ]
+                cur_max = max(in_cur, default=0.0)
+                if not contains_faces(cur_crop, [best_face], margin=.05, source_width=width) and best_score > cur_max * 1.35 + 0.02:
+                    new_crop = crop_for_face(best_face, width, height, min_height_ratio=0.45)
+                    if new_crop and contains_faces(new_crop, [best_face], margin=.05, source_width=width):
+                        row.update(crop_pixels=new_crop, tracked_faces=[best_face], recovery="ACTIVE_SPEAKER_OVERRIDE")
+        run_start = run_end
+
+
 def _consolidate_crops_to_limit(observations, width, height, *, max_crops=6, min_height_ratio=0.55, headroom_ratio=0.16):
     """Merge geometrically closest active-speaker crops when unique count exceeds max_crops."""
     def _grouped():
@@ -1621,11 +1672,33 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
             for row in observations:
                 row.pop("pane_crops", None)
                 if row.get("crop_pixels") is None:
-                    faces = [f for f in (row.get("face_samples") or ()) if isinstance(f, (list, tuple)) and len(f) >= 4]
-                    if faces:
-                        fx, fy, fw, fh = max(faces, key=lambda box: float(box[2]) * float(box[3]))
-                        cx = float(fx) + float(fw) * 0.5
-                        cy = float(fy) + float(fh) * 0.5
+                    raw_faces = row.get("faces") or []
+                    raw_scores = row.get("mouth_scores") or []
+                    picked_box = None
+                    if (
+                        isinstance(raw_faces, (list, tuple))
+                        and isinstance(raw_scores, (list, tuple))
+                        and len(raw_faces) == len(raw_scores)
+                        and raw_faces
+                        and max(float(s) for s in raw_scores) > 0.01
+                    ):
+                        best_i = max(range(len(raw_scores)), key=lambda i: (float(raw_scores[i]), float(raw_faces[i][2]) * float(raw_faces[i][3])))
+                        cand_b = raw_faces[best_i]
+                        if isinstance(cand_b, (list, tuple)) and len(cand_b) >= 4:
+                            picked_box = tuple(float(v) for v in cand_b[:4])
+                    if picked_box is None:
+                        flat_faces = [
+                            tuple(float(v) for v in f[:4])
+                            for sample in (row.get("face_samples") or ())
+                            for f in (sample if isinstance(sample, (list, tuple)) and (not sample or isinstance(sample[0], (list, tuple))) else ([sample] if isinstance(sample, (list, tuple)) and len(sample) >= 4 else ()))
+                            if isinstance(f, (list, tuple)) and len(f) >= 4 and all(isinstance(v, (int, float)) for v in f[:4])
+                        ]
+                        if flat_faces:
+                            picked_box = max(flat_faces, key=lambda box: box[2] * box[3])
+                    if picked_box is not None:
+                        fx, fy, fw, fh = picked_box
+                        cx = fx + fw * 0.5
+                        cy = fy + fh * 0.5
                     else:
                         cx, cy = width * 0.5, height * 0.42
                     ch_s = int(height) - (int(height) % 2)
@@ -1641,9 +1714,11 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
                     sy -= sy % 2
                     row.update(crop_pixels=[sx, sy, cw_s, ch_s], recovery="SINGLE_PORTRAIT_NO_STACK")
         if active_framing:
+            _retarget_long_silent_locks(observations, width, height, max_silent_s=6.0)
             _replace_brief_stacks(observations, width, height)
             _recover_active_broll_and_gaps(observations, width, height)
             _consolidate_crops_to_limit(observations, width, height, max_crops=4)
+            _retarget_long_silent_locks(observations, width, height, max_silent_s=6.0)
     shots = [{"start": row["start"], "end": row["end"],
               **({"pane_crops": row["pane_crops"]} if row.get("pane_crops")
                  else {"crop_pixels": row["crop_pixels"]})}

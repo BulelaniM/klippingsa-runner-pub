@@ -53,13 +53,14 @@ _BLOCKED_PUBLISHERS = frozenset({
     "rewind streams rsa",
     "clip plug",
     "klippingsa",
+    "misspodclipper",
     "south africa daily",
     "daily updates za",
     "daily cast news",
 })
 _CLIPPER_HUB_RE = re.compile(
     r"\b(?:sip\s*&\s*relax|eish\s*trends(?:\s*tv)?|daily\s*scoop|sa\s*streams|sa['’]?s\s*top\s*ghost|"
-    r"clipped\s*sa|mr\s*clipper|maclippa|clippa\w*|sa\s*clips|mzansi\s*clips|pod\s*clips|"
+    r"clipped\s*sa|mr\s*clipper|maclippa|clippa\w*|[a-z0-9_]*clipper[a-z0-9_]*|sa\s*clips|mzansi\s*clips|pod\s*clips|"
     r"rewind\s*streams(?:\s*rsa)?|clip\s*plug|klippingsa|tiktok\s*compilation|"
     r"umgosi\s+entertainment|mamgobhozi\s+tv|glamoure)\b",
     re.IGNORECASE,
@@ -98,6 +99,7 @@ _STRICT_NOISE_RE = re.compile(
     r"uzalo|skeem\s+saam|generations|umkhokha|inimba|inyosi|nyala\s*o|telenovela|"
     r"official\s+music\s+video|official\s+audio|audio\s+only|lyric\s+video|full\s+album|album\s+stream|"
     r"gta\s*[56]|minecraft|roblox|efootball|gameplay\s+walkthrough|"
+    r"homes\s+cost|towns\s+where\s+homes|real\s+estate|property\s+for\s+sale|nobody\s+buying|"
     r"type\s+beat|instrumental|remix|visualizer|prod\.?\s+by)\b|"
     r"\[free\]|\b[a-z0-9_]+(?:\s+[a-z0-9_]+){0,2}\s+x\s+[a-z0-9_]+(?:\s+[a-z0-9_]+){0,2}\s+x\s+[a-z0-9_]+\b|\s-\s*topic$)",
     re.IGNORECASE,
@@ -144,7 +146,25 @@ _TREND_STOPWORDS = frozenset({
     "today", "latest", "online", "reacts", "reaction", "viral", "trending", "celebrity", "star",
     "about", "after", "amid", "over", "with", "from", "into", "their", "that", "this", "what",
     "when", "where", "they", "have", "been", "shares", "reveals", "makes", "list",
+    "making", "road", "million", "cape", "town", "takeover", "podcast", "chill", "open",
+    "chats", "responds", "drama", "episode", "shows", "show", "live", "official", "part",
+    "story", "update", "updates", "breaking", "exposed", "expose", "full", "interview",
 })
+
+
+def has_clean_english_captions_meta(yt_meta: dict[str, Any] | None) -> tuple[bool, bool]:
+    """Return (has_en_captions, is_heavy_non_english) from yt-dlp metadata without extra HTTP calls."""
+    if not isinstance(yt_meta, dict):
+        return False, False
+    subs = yt_meta.get("subtitles") or {}
+    auto_subs = yt_meta.get("automatic_captions") or {}
+    has_manual_en = any(str(k).lower().startswith("en") for k in subs) if isinstance(subs, dict) else False
+    has_auto_en = any(str(k).lower().startswith("en") for k in auto_subs) if isinstance(auto_subs, dict) else False
+    has_en = bool(has_manual_en or has_auto_en)
+    lang = str(yt_meta.get("language") or "").strip().lower()
+    is_non_en_lang = bool(lang) and not lang.startswith("en")
+    is_heavy_non_en = is_non_en_lang and not has_manual_en
+    return has_en, is_heavy_non_en
 
 
 def _clean_line(text: str, max_len: int = 160) -> str:
@@ -1348,39 +1368,78 @@ def discover_trending_youtube_clips(
     }
 
 
+def _concrete_title_entity_tokens(title: str) -> set[str]:
+    """Extract non-stopword concrete entity/topic tokens strictly from a clip's actual title."""
+    return {
+        t for t in re.findall(r"[a-z0-9]{4,}", str(title or "").casefold())
+        if t not in _TREND_STOPWORDS
+    }
+
+
 def build_story_bundles_from_candidates(
     candidates: Sequence[dict[str, Any]],
     topics: dict[str, Any] | Sequence[str],
     *,
     max_bundles: int = 8,
 ) -> list[dict[str, Any]]:
-    """Group multi-channel SA clips covering the same trending topic into story bundles."""
+    """Group multi-channel SA clips sharing a real concrete entity in their titles into story bundles."""
     query_pairs = _extract_queries_from_topics(topics, max_queries=12)
     bundles: list[dict[str, Any]] = []
     seen_sigs: set[frozenset[str]] = set()
     for q, anchor in query_pairs:
         q_toks = [t for t in re.findall(r"[a-z0-9]{4,}", q.casefold()) if t not in _TREND_STOPWORDS]
+        if not q_toks:
+            continue
         matched: list[dict[str, Any]] = []
         seen_cids: set[str] = set()
         for cl in candidates:
             dur = float(cl.get("duration_s") or 0.0)
             if dur > 0.0 and dur < 60.0:
                 continue
-            ckey = str(cl.get("channel_id") or cl.get("publisher_hint") or cl.get("vid") or "").strip()
+            pub_s = str(cl.get("publisher_hint") or cl.get("publisher") or cl.get("channel") or "").strip()
+            ttl_s = str(cl.get("title") or cl.get("public_title") or "").strip()
+            cid_s = str(cl.get("channel_id") or cl.get("publisher_id") or "").strip()
+            if not ttl_s or is_excluded_youtube_source(pub_s, ttl_s, cid_s):
+                continue
+            ckey = cid_s or pub_s or str(cl.get("vid") or "").strip()
             if not ckey or ckey in seen_cids:
                 continue
-            blob = " ".join([
-                str(cl.get("title") or ""),
-                str(cl.get("search_anchor") or ""),
-                " ".join(str(m) for m in (cl.get("matched_queries") or [])),
-            ]).casefold()
-            hits = sum(1 for tok in q_toks if tok in blob)
-            if q in (cl.get("matched_queries") or []) or (q_toks and hits >= min(2, len(q_toks))):
+            title_toks = _concrete_title_entity_tokens(ttl_s)
+            overlap = set(q_toks) & title_toks
+            has_strong = any(len(t) >= 5 for t in overlap)
+            if len(overlap) >= min(2, len(q_toks)) or (len(overlap) >= 1 and has_strong):
                 seen_cids.add(ckey)
                 matched.append(cl)
         if len(matched) < 2:
             continue
-        sig = frozenset(str(c.get("vid") or "") for c in matched[:6])
+
+        # Verify clips actually share a concrete entity token directly between their own titles
+        anchor_toks = _concrete_title_entity_tokens(
+            str(matched[0].get("title") or matched[0].get("public_title") or "")
+        )
+        cohesive: list[dict[str, Any]] = [matched[0]]
+        for cand_cl in matched[1:]:
+            c_toks = _concrete_title_entity_tokens(
+                str(cand_cl.get("title") or cand_cl.get("public_title") or "")
+            )
+            shared = (anchor_toks & c_toks) & set(q_toks)
+            if not shared:
+                shared = anchor_toks & c_toks
+            if any(len(t) >= 4 for t in shared):
+                cohesive.append(cand_cl)
+        if len(cohesive) < 2:
+            continue
+
+        # Sort bundle clips so clips with clean transcript_json / English captions / non-heavy-nonEn lead
+        cohesive.sort(
+            key=lambda c: (
+                1 if c.get("has_transcript_json") else 0,
+                1 if c.get("has_en_subs", True) and not c.get("is_heavy_non_english", False) else 0,
+                float(c.get("viral_heat") or c.get("views_per_hour") or 0.0),
+            ),
+            reverse=True,
+        )
+        sig = frozenset(str(c.get("vid") or c.get("source_id") or "") for c in cohesive[:6])
         if sig in seen_sigs:
             continue
         seen_sigs.add(sig)
@@ -1390,9 +1449,9 @@ def build_story_bundles_from_candidates(
             "bundle_id": bid,
             "topic": anchor,
             "query": q,
-            "clips": matched[:6],
-            "distinct_channels": len(matched[:6]),
-            "combined_heat": round(sum(float(c.get("viral_heat") or 0.0) for c in matched[:6]), 2),
+            "clips": cohesive[:6],
+            "distinct_channels": len(cohesive[:6]),
+            "combined_heat": round(sum(float(c.get("viral_heat") or 0.0) for c in cohesive[:6]), 2),
         })
     bundles.sort(key=lambda b: (b["distinct_channels"], b["combined_heat"]), reverse=True)
     return bundles[: max(1, int(max_bundles))]
