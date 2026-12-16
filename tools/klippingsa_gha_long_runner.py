@@ -1692,6 +1692,236 @@ def _apply_sa_slang_proofread_and_sync(
     return raw_words_all, pr_fixes
 
 
+_LWAZI_REF_SHA256 = "8470080705e6967d1849cb68fab295e153fce4656ef7d6cc3e7cb367331cba28"
+_LWAZI_VC_MODEL: Any = None
+
+
+def _locate_lwazi_conditioning_wav(storage: base._CloudStorage) -> Path | None:
+    """Locate Lwazi's SHA-verified conditioning WAV across persist/data/local voice paths."""
+    cands = [
+        base.PERSIST_ROOT / "models" / "lwazi_desk_20261201_conditioning.wav",
+        Path(storage.data_root) / "models" / "lwazi_desk_20261201_conditioning.wav",
+        Path(storage.data_root) / "inputs" / "models" / "lwazi_desk_20261201_conditioning.wav",
+        Path(r"D:\SA_Viral_Bot\Lwazis_Desk\voices\lwazi_desk_20261201_conditioning.wav"),
+    ]
+    for p in cands:
+        if p.is_file() and base._file_sha(p).lower() == _LWAZI_REF_SHA256:
+            return p
+    return None
+
+
+def _synthesize_lwazi_voice_wav(
+    text_line: str,
+    *,
+    vid: str,
+    role_tag: str,
+    call_idx: int,
+    nar_dir: Path,
+    tmp_dir: Path,
+    storage: base._CloudStorage,
+    ffmpeg_bin: str = "ffmpeg",
+    api_key: str = "",
+    total_chars_before: int = 0,
+    vc_generate_fn=None,
+) -> tuple[Path, str, Path, str, dict[str, Any], float] | None:
+    """Synthesize Lwazi's host narration via $0 Gemini/Edge guide + cached ChatterboxVC + tight pacing."""
+    import asyncio
+    import base64
+    import uuid
+    import wave
+    from klippingsa_source_dialogue import apply_sa_tts_pronunciation
+
+    txt_sha = hashlib.sha256(text_line.encode("utf-8")).hexdigest()
+    wav_path = nar_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.lwazi.wav"
+    rec_path = wav_path.with_suffix(".receipt.json")
+    if wav_path.is_file() and rec_path.is_file():
+        try:
+            rec_ex = json.loads(rec_path.read_text("utf-8"))
+            if rec_ex.get("status") == "PASS" and rec_ex.get("text_sha256") == txt_sha:
+                dur_ex = float(rec_ex.get("duration_seconds") or 6.0)
+                return wav_path, base._file_sha(wav_path), rec_path, base._file_sha(rec_path), rec_ex, dur_ex
+        except Exception:
+            pass
+
+    spoken_tts = apply_sa_tts_pronunciation(text_line)
+    guide_wav = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.guide.wav"
+    stage1_engine = ""
+
+    # Stage 1 Tier-1: $0 Gemini 2.5 Flash Preview TTS (Orus) -> conversational Joburg cadence
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            keys = klippingsa_gemini_pool.get_api_keys(api_key)
+            if keys:
+                tts_prompt = (
+                    "Read aloud in a warm, natural Johannesburg South African male YouTuber voice "
+                    "(crisp conversational pacing, sharp investigative wit, zero robotic stiffness):\n"
+                    f"{spoken_tts}"
+                )
+                payload = {
+                    "contents": [{"parts": [{"text": tts_prompt}]}],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Orus"}}
+                        },
+                    },
+                }
+                raw_tts, _m_tts, _k_tts = klippingsa_gemini_pool.generate_content(
+                    payload,
+                    model="gemini-2.5-flash-preview-tts",
+                    primary_key=keys[0],
+                    timeout=45.0,
+                )
+                cands_tts = (raw_tts or {}).get("candidates") or []
+                for c_item in cands_tts:
+                    for part in ((c_item.get("content") or {}).get("parts") or []):
+                        idata = part.get("inlineData") if isinstance(part, dict) else None
+                        if isinstance(idata, dict) and idata.get("data"):
+                            raw_audio = base64.b64decode(idata["data"])
+                            raw_guide = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.gem.raw"
+                            mime = str(idata.get("mimeType") or "").lower()
+                            if raw_audio[:4] == b"RIFF":
+                                raw_guide = raw_guide.with_suffix(".wav")
+                                raw_guide.write_bytes(raw_audio)
+                                cmd_g = [ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1", "-i", str(raw_guide), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(guide_wav)]
+                            else:
+                                sr_g = 24000
+                                m_sr = re.search(r"rate=(\d+)", mime)
+                                if m_sr:
+                                    sr_g = int(m_sr.group(1))
+                                raw_guide.write_bytes(raw_audio)
+                                cmd_g = [ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1", "-f", "s16le", "-ar", str(sr_g), "-ac", "1", "-i", str(raw_guide), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(guide_wav)]
+                            pg = subprocess.run(cmd_g, capture_output=True, text=True, timeout=30)
+                            if pg.returncode == 0 and guide_wav.is_file() and guide_wav.stat().st_size > 1000:
+                                stage1_engine = "gemini_sa_tts"
+                                break
+                    if stage1_engine:
+                        break
+        except Exception as gem_tts_exc:
+            print(f"[cloud-long] gemini_sa_tts_fallback role={role_tag} err={type(gem_tts_exc).__name__}", flush=True)
+
+    # Stage 1 Tier-2: $0 EdgeTTS fallback
+    lwazi_ref = _locate_lwazi_conditioning_wav(storage) if os.environ.get("SA_BOT_KLIPPINGSA_LWAZI_VOICE", "1") == "1" else None
+    if not stage1_engine:
+        import edge_tts
+
+        mp3_path = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.edge.mp3"
+        use_voice = "en-ZA-LeahNeural" if (lwazi_ref or vc_generate_fn is not None) else "en-ZA-LukeNeural"
+        comm_kw = {"voice": use_voice, "rate": "-4%"} if use_voice == "en-ZA-LeahNeural" else {"voice": use_voice, "rate": "+10%", "pitch": "+3Hz"}
+
+        async def _speak() -> None:
+            await asyncio.wait_for(
+                edge_tts.Communicate(spoken_tts, **comm_kw).save(str(mp3_path)),
+                timeout=45.0,
+            )
+
+        asyncio.run(_speak())
+        p_e = subprocess.run(
+            [ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1", "-i", str(mp3_path), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(guide_wav)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if p_e.returncode != 0 or not guide_wav.is_file():
+            return None
+        stage1_engine = "EdgeTTS"
+
+    # Stage 2: $0 Lwazi Voice Conversion via singleton ChatterboxVC (if ref WAV present)
+    pre_trim_wav = guide_wav
+    final_engine = stage1_engine
+    ref_sha_used = ""
+    if (lwazi_ref is not None or vc_generate_fn is not None) and (vc_generate_fn is not None or not os.environ.get("PYTEST_CURRENT_TEST")):
+        vc_wav = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.vc.wav"
+        try:
+            if vc_generate_fn is not None:
+                ok_vc = bool(vc_generate_fn(guide_wav, lwazi_ref, vc_wav))
+            else:
+                global _LWAZI_VC_MODEL
+                from chatterbox.vc import ChatterboxVC
+                import torchaudio as _ta
+
+                if _LWAZI_VC_MODEL is None:
+                    _LWAZI_VC_MODEL = ChatterboxVC.from_pretrained(device="cpu")
+                wav_tensor = _LWAZI_VC_MODEL.generate(audio=str(guide_wav), target_voice_path=str(lwazi_ref))
+                _ta.save(str(vc_wav), wav_tensor.detach().cpu(), int(getattr(_LWAZI_VC_MODEL, "sr", 24000)))
+                ok_vc = vc_wav.is_file() and vc_wav.stat().st_size > 1000
+            if ok_vc and vc_wav.is_file():
+                pre_trim_wav = vc_wav
+                final_engine = "lwazi_vc"
+                ref_sha_used = _LWAZI_REF_SHA256
+        except Exception as vc_exc:
+            print(f"[cloud-long] lwazi_vc_fallback role={role_tag} err={type(vc_exc).__name__}", flush=True)
+
+    # Stage 3: Lwazi Pacing & Glue (tight silence trim + 60ms lead + 0.20s tail + -14 LUFS 24kHz mono WAV)
+    af_glue = (
+        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-42dB:"
+        "stop_periods=-1:stop_duration=0.14:stop_threshold=-42dB,"
+        "adelay=60|60,apad=pad_dur=0.20,loudnorm=I=-14:TP=-1.5:LRA=11"
+    )
+    p_fin = subprocess.run(
+        [
+            ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+            "-i", str(pre_trim_wav), "-af", af_glue,
+            "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(wav_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if p_fin.returncode != 0 or not wav_path.is_file():
+        return None
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = int(wf.getframerate())
+        ch = int(wf.getnchannels())
+        dur_s = float(wf.getnframes()) / max(1.0, float(sr))
+    if sr != 24000 or ch != 1 or dur_s <= 0.4:
+        return None
+    wav_sha = base._file_sha(wav_path)
+    total_chars_now = total_chars_before + len(text_line)
+    if final_engine == "EdgeTTS":
+        receipt: dict[str, Any] = {
+            "schema": "klippingsa.narration.v1",
+            "status": "PASS",
+            "engine": "EdgeTTS",
+            "provider": "edge_tts",
+            "region": "global",
+            "voice": "en-ZA-LeahNeural" if (lwazi_ref or vc_generate_fn is not None) else "en-ZA-LukeNeural",
+            "text_sha256": txt_sha,
+            "source_text_sha256": txt_sha,
+            "wav_sha256": wav_sha,
+            "output_sha256": wav_sha,
+            "output_path": str(wav_path),
+            "network_call_performed": True,
+            "paid_api_calls": False,
+            "free_tier_authorization_source": "legacy_free_edge_service",
+            "edge_request_id": uuid.uuid4().hex,
+            "sample_rate": 24000,
+            "channels": 1,
+            "duration_seconds": round(dur_s, 4),
+            "quota": {"max_chars_per_run": 5000, "chars_used": total_chars_now, "calls_used": call_idx},
+        }
+    else:
+        receipt = {
+            "schema": "klippingsa.narration.v1",
+            "status": "PASS",
+            "engine": final_engine,
+            "provider": final_engine,
+            "voice": "lwazi" if final_engine == "lwazi_vc" else "Orus",
+            "text_sha256": txt_sha,
+            "source_text_sha256": txt_sha,
+            "wav_sha256": wav_sha,
+            "output_sha256": wav_sha,
+            "output_path": str(wav_path),
+            **({"reference_sha256": ref_sha_used} if ref_sha_used else {}),
+            "paid_api_calls": False,
+            "sample_rate": 24000,
+            "channels": 1,
+            "duration_seconds": round(dur_s, 4),
+        }
+    rec_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return wav_path, wav_sha, rec_path, base._file_sha(rec_path), receipt, dur_s
+
+
 def _synthesize_edge_commentary_bridge_pair(
     *,
     vid: str,
@@ -2017,8 +2247,9 @@ def _generate_four_bridge_scripts_and_tone(
     video_title: str,
     api_key: str = "",
     gemini_fn=None,
+    investigative_dossier: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate 4 tone-accurate host commentary bridges + accurate title + chapter labels in 1 Gemini JSON call."""
+    """Generate 4 tone-accurate investigative Lwazi commentary bridges + accurate title + chapter labels in 1 Gemini JSON call."""
     clean_pub = re.sub(r"\s+", " ", str(publisher or "this podcast")).strip()[:40]
     clean_topic = re.sub(r"\s+", " ", str(topic_anchor or video_title or "this story")).strip(" .!?:;\"'")[:68]
     acts_text_all = " ".join(str(a.get("text") or "") for a in acts).casefold()
@@ -2037,22 +2268,51 @@ def _generate_four_bridge_scripts_and_tone(
             f"ACT {a['act_idx']} ({a['duration']:.0f}s):\n{str(a['text'])[:1500]}"
             for a in acts[:3]
         )
+        dossier_lines: list[str] = []
+        if isinstance(investigative_dossier, dict):
+            for ang in (investigative_dossier.get("angles") or [])[:4]:
+                if isinstance(ang, dict):
+                    dossier_lines.append(
+                        f"- ANGLE ({ang.get('angle_type', 'backstory').upper()}): target={ang.get('target_person')} | "
+                        f"claim={ang.get('claim_in_clip')} | Q={ang.get('question')} | lore={ang.get('lore_caption') or ''}"
+                    )
+            for vc in (investigative_dossier.get("verified_clips") or [])[:4]:
+                if isinstance(vc, dict):
+                    dossier_lines.append(
+                        f"- VERIFIED FLASHBACK CLIP ({vc.get('platform')} / {vc.get('angle_type') or 'receipt'}): "
+                        f"{vc.get('label')} — \"{vc.get('source_title')}\" ({vc.get('reason')})"
+                    )
+            for tw in (investigative_dossier.get("verified_tweets") or [])[:4]:
+                if isinstance(tw, dict):
+                    dossier_lines.append(f"- VERIFIED X/SOCIAL POST ({tw.get('author')}): \"{tw.get('text')}\"")
+            for ns in (investigative_dossier.get("news_snippets") or [])[:4]:
+                if isinstance(ns, dict):
+                    dossier_lines.append(f"- SA PRESS ({ns.get('source')}): {ns.get('title')} — {ns.get('snippet')}")
+        dossier_block = (
+            "\n\nINVESTIGATIVE DOSSIER (verified receipts, lore origin clips & press findings — CONNECT THE DOTS in Lwazi's scripts!):\n"
+            + "\n".join(dossier_lines)
+            + "\n"
+            if dossier_lines
+            else "\n"
+        )
         prompt = (
-            "You are the lead South African entertainment host & analyst for KlippingSA.\n"
+            "You are Lwazi, the sharp, conversational Johannesburg South African entertainment journalist & investigative host of KlippingSA.\n"
             f"Source Show: {clean_pub}\nSource Title: {str(source_title or '')[:120]}\n"
             f"Current Working Title: {str(video_title or '')[:100]}\nTopic Anchor: {clean_topic}\n\n"
-            "Write a cohesive 3-act analytical breakdown package in ONE JSON response grounded strictly in the 3 acts below:\n"
+            "Write a cohesive 3-act investigative breakdown package in ONE JSON response grounded strictly in the 3 acts and Investigative Dossier below:\n"
             "1) tone_profile: choose EXACTLY one of 'inside_story', 'music_breakdown', 'debate', or 'clash'.\n"
             "   STRICT TONE ACCURACY: NEVER label a respectful studio story or music breakdown as 'clash' or 'EXPOSES' when the speaker is complimentary!\n"
             "2) tone_accurate_title: sharp third-person KlippingSA title (<= 74 chars, NO #Shorts, NO '| ShowName' suffix). "
-            "Match actual tone (e.g. if complimentary music story: `Zaba Opens Up On Dlala Thukzin's Hit 'iPlan'` or `Inside How Dlala Thukzin Recorded 'iPlan'`, NEVER fake 'EXPOSES'!).\n"
+            "Match actual tone (e.g. if complimentary music story: `Zaba Opens Up On Dlala Thukzin's Hit 'iPlan'`, NEVER fake 'EXPOSES'!).\n"
             "3) chapter_titles: array of 3 crisp chapter titles (3-6 words each) matching Act 1, Act 2, and Act 3.\n"
-            "4) bridges: array of EXACTLY 4 host commentary bridge objects in order: role='intro', role='mid1', role='mid2', role='verdict'.\n"
-            "   - Each bridge MUST have card_heading (2-5 uppercase words, <= 30 chars) AND script (18-26 spoken words = ~8-11s read time).\n"
-            "   - Write punchy, conversational South African host commentary adding real perspective and reacting specifically to what happens next.\n"
-            "   - STRICTLY BANNED robotic phrasing: NEVER start or write 'Notice how the key claims around...', 'Analysts break down the danger of...', "
-            "'That wraps the...', or 'weigh both sides'. Sound like a real sharp SA podcast analyst, NOT a dry AI summary!\n\n"
+            "4) bridges: array of EXACTLY 4 Lwazi commentary bridge objects in order: role='intro', role='mid1', role='mid2', role='verdict'.\n"
+            "   - Each bridge MUST have card_heading (2-5 uppercase words, <= 30 chars) AND script (20-30 spoken words = ~8-12s read time).\n"
+            "   - INVESTIGATIVE JOURNALISM MANDATE: Do NOT write passive clip summaries! Expose contradictions, investigate WHY the breakup/drama happened, "
+            "and explicitly tie verified lore callbacks/receipts/tweets from the Investigative Dossier straight into Lwazi's narration (e.g., calling back a past 'Rizz Master' clip or X post).\n"
+            "   - STRICTLY BANNED robotic phrasing: NEVER write 'Notice how the key claims around...', 'Analysts break down the danger of...', "
+            "'That wraps the...', or 'weigh both sides'. Sound like Lwazi talking straight to SA YouTube viewers!\n\n"
             + act_snips
+            + dossier_block
         )
         schema = {
             "type": "object",
@@ -2316,20 +2576,13 @@ def _synthesize_four_bridge_segments(
     raw_words_all: list[dict[str, Any]],
     storage: base._CloudStorage,
     ffmpeg_bin: str = "ffmpeg",
+    api_key: str = "",
+    vc_generate_fn=None,
 ) -> list[dict[str, Any]]:
-    """Synthesize up to 4 EdgeTTS en-ZA-LukeNeural commentary bridge segments with obsidian-gold cards."""
+    """Synthesize $0 Lwazi (Gemini/Edge + ChatterboxVC + tight pacing) 4 commentary bridges + 16:9 cards."""
     if os.environ.get("SA_BOT_KLIPPINGSA_SINGLE_CLIP_BRIDGE", "1") != "1" or not acts:
         return []
-    import asyncio
-    import uuid
-    import wave
     from cut_scorer import is_inside_word
-    from klippingsa_source_dialogue import apply_sa_tts_pronunciation
-
-    try:
-        import edge_tts
-    except Exception:
-        return []
 
     clean_pub = re.sub(r"\s+", " ", str(publisher or "South African podcast")).strip()[:36]
     nar_dir = storage.output("audio/narration")
@@ -2351,68 +2604,26 @@ def _synthesize_four_bridge_segments(
         if not text_line:
             return []
         txt_sha = hashlib.sha256(text_line.encode("utf-8")).hexdigest()
-        wav_path = nar_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.edge.wav"
-        rec_path = wav_path.with_suffix(".receipt.json")
-        mp3_path = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.edge.mp3"
-        spoken_tts = apply_sa_tts_pronunciation(text_line)
         try:
-            if not wav_path.is_file() or not rec_path.is_file():
-                async def _speak() -> None:
-                    await asyncio.wait_for(
-                        edge_tts.Communicate(spoken_tts, voice="en-ZA-LukeNeural", rate="+10%", pitch="+3Hz").save(str(mp3_path)),
-                        timeout=45.0,
-                    )
-
-                asyncio.run(_speak())
-                proc = subprocess.run(
-                    [
-                        ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
-                        "-i", str(mp3_path), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le",
-                        str(wav_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if proc.returncode != 0 or not wav_path.is_file():
-                    return []
-                with wave.open(str(wav_path), "rb") as wf:
-                    sr = int(wf.getframerate())
-                    ch = int(wf.getnchannels())
-                    dur_s = float(wf.getnframes()) / max(1.0, float(sr))
-                if sr != 24000 or ch != 1 or dur_s <= 0.4:
-                    return []
-                wav_sha = base._file_sha(wav_path)
-                total_chars += len(text_line)
-                receipt = {
-                    "schema": "klippingsa.narration.v1",
-                    "status": "PASS",
-                    "engine": "EdgeTTS",
-                    "provider": "edge_tts",
-                    "region": "global",
-                    "voice": "en-ZA-LukeNeural",
-                    "text_sha256": txt_sha,
-                    "source_text_sha256": txt_sha,
-                    "wav_sha256": wav_sha,
-                    "output_sha256": wav_sha,
-                    "output_path": str(wav_path),
-                    "network_call_performed": True,
-                    "paid_api_calls": False,
-                    "free_tier_authorization_source": "legacy_free_edge_service",
-                    "edge_request_id": uuid.uuid4().hex,
-                    "sample_rate": 24000,
-                    "channels": 1,
-                    "duration_seconds": round(dur_s, 4),
-                    "quota": {"max_chars_per_run": 5000, "chars_used": total_chars, "calls_used": idx_b},
-                }
-                rec_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-            else:
-                receipt = json.loads(rec_path.read_text("utf-8"))
-                dur_s = float(receipt.get("duration_seconds") or 6.0)
-                wav_sha = base._file_sha(wav_path)
-                total_chars += len(text_line)
+            synth = _synthesize_lwazi_voice_wav(
+                text_line,
+                vid=vid,
+                role_tag=role_tag,
+                call_idx=idx_b,
+                nar_dir=nar_dir,
+                tmp_dir=tmp_dir,
+                storage=storage,
+                ffmpeg_bin=ffmpeg_bin,
+                api_key=api_key,
+                total_chars_before=total_chars,
+                vc_generate_fn=vc_generate_fn,
+            )
+            if synth is None:
+                return []
+            wav_path, wav_sha, rec_path, rec_sha, receipt, dur_s = synth
+            total_chars += len(text_line)
         except Exception as exc:
-            print(f"[cloud-long] edge_4bridge_skip role={role_tag} err={type(exc).__name__}", flush=True)
+            print(f"[cloud-long] lwazi_4bridge_skip role={role_tag} err={type(exc).__name__}", flush=True)
             return []
 
         span_need = max(7.0, dur_s + 1.4)
@@ -2517,10 +2728,10 @@ def _synthesize_four_bridge_segments(
             "narration_sha256": wav_sha,
             "narration_text": text_line,
             "narration_text_sha256": txt_sha,
-            "narration_engine": "EdgeTTS",
-            "narration_voice": "en-ZA-LukeNeural",
+            "narration_engine": str(receipt.get("engine") or "EdgeTTS"),
+            "narration_voice": str(receipt.get("voice") or "en-ZA-LukeNeural"),
             "narration_receipt_path": str(rec_path),
-            "narration_receipt_sha256": base._file_sha(rec_path),
+            "narration_receipt_sha256": rec_sha,
             "visual_layout": vis_layout,
         })
     return built if len(built) == len(bridges_spec) else []
@@ -5782,17 +5993,6 @@ def execute_long_cloud_cycle(
                     float(passage["start"]),
                     float(passage["end"]),
                 )
-                tone_pkg = _generate_four_bridge_scripts_and_tone(
-                    split_acts if split_acts else [{"act_idx": 1, "start": passage["start"], "end": passage["end"], "duration": float(passage["end"]) - float(passage["start"]), "text": passage["text"]}],
-                    publisher=display_publisher,
-                    source_title=str(src_entry.get("public_title") or ""),
-                    topic_anchor=str(passage.get("topic_anchor") or passage["video_title"]),
-                    video_title=passage["video_title"],
-                    api_key=gem_key_boot,
-                )
-                if tone_pkg.get("tone_accurate_title"):
-                    passage["video_title"] = tone_pkg["tone_accurate_title"]
-                tone_profile_val = str(tone_pkg.get("tone_profile") or "inside_story")
                 if len(split_acts) == 3:
                     passage_words = [w for a in split_acts for w in (a.get("words") or [])] or passage_words
                     body_dur_est = max(60.0, sum(float(a["duration"]) for a in split_acts))
@@ -5825,7 +6025,7 @@ def execute_long_cloud_cycle(
                 segment = {
                     "id": evidence_id,
                     "source_id": vid,
-                    "beat_type": "hook",
+                    "beat_type": "receipt",
                     "source_start": passage["start"],
                     "source_end": passage["end"],
                     "sentence_start": passage["start"],
@@ -5866,7 +6066,7 @@ def execute_long_cloud_cycle(
                     "source_dialogue_mode": "single_source",
                     "story_spine": list(SPINE),
                     "audio_dips_enabled": True,
-        "caption_profile": {
+                    "caption_profile": {
                         "channel": "klippingsa",
                         "font_size": font_sz_cfg,
                         "high_contrast": True,
@@ -5917,94 +6117,14 @@ def execute_long_cloud_cycle(
                 }
                 distinct_source_ids = [vid]
                 act_urls = [str(src_entry.get("url") or f"https://www.youtube.com/watch?v={vid}")]
-                if len(split_acts) == 3 and len(tone_pkg.get("bridges") or []) == 4:
-                    four_bridges = _synthesize_four_bridge_segments(
-                        vid=vid,
-                        publisher=display_publisher,
-                        topic_anchor=passage.get("topic_anchor") or passage["video_title"],
-                        source_sha256=src_entry["media_sha256"],
-                        acts=split_acts,
-                        bridges_spec=tone_pkg["bridges"],
-                        raw_words_all=raw_words_all,
-                        storage=storage,
-                    )
-                    if len(four_bridges) == 4:
-                        for br in four_bridges:
-                            br["published"] = src_entry["published"]
-                        ch_titles = tone_pkg.get("chapter_titles") or []
-                        co_list = passage.get("cold_open_cues") or []
-                        co_cue0 = co_list[0] if (co_list and isinstance(co_list[0], dict)) else None
-                        act_seg_rows: list[dict[str, Any]] = []
-                        cum_cursor = 0.0
-                        act_spans = []
-                        for a_idx, a_row in enumerate(split_acts):
-                            a_id = f"{vid}-act-{a_row['act_idx']}"
-                            a_co = (
-                                [co_cue0]
-                                if (co_cue0 and float(a_row["start"]) <= float(co_cue0.get("start", -1.0)) and float(co_cue0.get("end", 999999.0)) <= float(a_row["end"]))
-                                else []
-                            )
-                            act_seg_rows.append({
-                                "id": a_id,
-                                "source_id": vid,
-                                "beat_type": "hook",
-                                "act_label": (ch_titles[a_idx] if a_idx < len(ch_titles) else f"Act {a_row['act_idx']}"),
-                                "source_start": a_row["start"],
-                                "source_end": a_row["end"],
-                                "sentence_start": a_row["start"],
-                                "sentence_end": a_row["end"],
-                                "evidence_ids": [a_id],
-                                "text": a_row["text"],
-                                "evidence_quote": a_row["evidence_quote"],
-                                "quote_verified": True,
-                                "quote_verification_basis": "EXACT_HASH_BOUND_ASR_MATCH_NOT_LISTENING_VERIFICATION",
-                                "quote_audio_verified": False,
-                                "evidence_attribution": display_publisher,
-                                "published": src_entry["published"],
-                                "caption_anchor": [960, 960] if v2_receipts else [640, 620],
-                                **({"cold_open_cues": a_co} if a_co else {}),
-                                **({"term_locks": passage["term_locks"]} if passage.get("term_locks") else {}),
-                            })
-                            a_dur = float(a_row["duration"])
-                            act_spans.append((cum_cursor, cum_cursor + a_dur, Path(src_entry["path"]), float(a_row["start"])))
-                            cum_cursor += a_dur
-                        if co_cue0 and not any(s.get("cold_open_cues") for s in act_seg_rows):
-                            pass  # fallback cold_open handles cleanly when cue outside acts
-                        project_cfg["allow_hybrid_commentary"] = True
-                        project_cfg["segments"] = [
-                            four_bridges[0],
-                            act_seg_rows[0],
-                            four_bridges[1],
-                            act_seg_rows[1],
-                            four_bridges[2],
-                            act_seg_rows[2],
-                            four_bridges[3],
-                        ]
-                        manifest["tone_profile"] = tone_profile_val
-                        print(
-                            f"[cloud-long] single_clip_3act_4bridge vid={vid} tone={tone_profile_val} "
-                            f"acts_dur={cum_cursor:.1f}s bridges=4",
-                            flush=True,
-                        )
-                if len(project_cfg["segments"]) == 1:
-                    bridge_segs = _synthesize_edge_commentary_bridge_pair(
-                        vid=vid,
-                        publisher=display_publisher,
-                        topic_anchor=passage.get("topic_anchor") or passage["video_title"],
-                        passage_start=float(passage["start"]),
-                        passage_end=float(passage["end"]),
-                        raw_words_all=raw_words_all,
-                        storage=storage,
-                    )
-                    if len(bridge_segs) == 2:
-                        bridge_segs[0]["published"] = src_entry["published"]
-                        bridge_segs[1]["published"] = src_entry["published"]
-                        project_cfg["allow_hybrid_commentary"] = True
-                        project_cfg["segments"] = [bridge_segs[0], segment, bridge_segs[1]]
-                        print(
-                            f"[cloud-long] single_clip_edge_bridge vid={vid} intro={bridge_segs[0]['narration_path']} verdict={bridge_segs[1]['narration_path']}",
-                            flush=True,
-                        )
+                act_spans = []
+                if len(split_acts) == 3:
+                    cum_pre = 0.0
+                    for a_row in split_acts:
+                        a_dur_p = float(a_row["duration"])
+                        act_spans.append((cum_pre, cum_pre + a_dur_p, Path(src_entry["path"]), float(a_row["start"])))
+                        cum_pre += a_dur_p
+            investigative_dossier: dict[str, Any] = {}
             if v2_receipts:
                 try:
                     import klippingsa_receipts_engine as receipts_engine
@@ -6067,6 +6187,8 @@ def execute_long_cloud_cycle(
                             enable_web_bridge=v3_masterclass,
                             social_cards_out=tweet_receipt_cards,
                             collected_tweets_out=web_tweets_pool,
+                            investigative_dossier_out=investigative_dossier,
+                            investigative_angles=ed_plan.get("investigative_angles"),
                         )
                         def _resolve_act_probe(timeline_t: float) -> tuple[Path, float]:
                             if act_spans:
@@ -6237,60 +6359,22 @@ def execute_long_cloud_cycle(
                                         "card_path": str(cc_png),
                                         "sha256": web_receipts._sha256_file(cc_png),
                                     })
-                            ed_callouts = list(ed_plan.get("editorial_callouts") or [])
-                            if len(ed_callouts) < 2 and body_dur_est >= 120.0:
-                                anchor_clean = re.sub(r"\s+", " ", str(passage.get("topic_anchor") or passage["video_title"])).strip()[:48]
-                                is_clash_tone = manifest.get("tone_profile") == "clash"
-                                synth_specs = [
-                                    (
-                                        round(min(22.0, body_dur_est * 0.12), 2),
-                                        "STORY THESIS",
-                                        "KEY SETUP",
-                                        (
-                                            f"Notice what sparked this {anchor_clean} clash right here."
-                                            if is_clash_tone
-                                            else f"Notice how the story around {anchor_clean} unfolds right here."
-                                        ),
-                                    ),
-                                    (
-                                        round(max(45.0, body_dur_est * 0.52), 2),
-                                        "INSIDE DETAIL" if not is_clash_tone else "THE CONTRADICTION",
-                                        "CLOSER LOOK" if not is_clash_tone else "COMPARE THE CLAIMS",
-                                        f"Compare what {display_publisher} share next with earlier details.",
-                                    ),
-                                    (
-                                        round(max(75.0, body_dur_est - 18.0), 2),
-                                        "THE VERDICT",
-                                        "WHAT DO YOU THINK?",
-                                        f"This closing takeaway frames the {anchor_clean} story — drop your thoughts.",
-                                    ),
-                                ]
-                                for t_syn, b_syn, h_syn, body_syn in synth_specs:
-                                    if len(ed_callouts) >= 3:
-                                        break
-                                    if any(abs(t_syn - float(ec.get("trigger_time_s", 0.0))) < 24.0 for ec in ed_callouts):
-                                        continue
-                                    ed_callouts.append({
-                                        "trigger_time_s": t_syn,
-                                        "duration_s": 5.2,
-                                        "badge_tag": b_syn,
-                                        "headline": h_syn,
-                                        "body": body_syn,
-                                    })
-                            for e_idx, ec in enumerate(ed_callouts[:4]):
-                                ec_png = rc_dir / f"editorial_cards/ed_callout_{e_idx}.png"
-                                web_receipts.render_context_callout_card_png(ec, out_path=ec_png, scale_factor=1.0)
-                                if ec_png.is_file():
-                                    social_cards.append({
-                                        "card_kind": "editorial_callout",
-                                        "badge_tag": ec.get("badge_tag") or "STORY THESIS",
-                                        "author": ec.get("headline") or "ANALYSIS",
-                                        "text": ec.get("body") or "",
-                                        "trigger_time_s": float(ec.get("trigger_time_s", 16.0)),
-                                        "duration_s": float(ec.get("duration_s", 5.2) or 5.2),
-                                        "card_path": str(ec_png),
-                                        "sha256": web_receipts._sha256_file(ec_png),
-                                    })
+                            if not v3_masterclass:
+                                ed_callouts = list(ed_plan.get("editorial_callouts") or [])
+                                for e_idx, ec in enumerate(ed_callouts[:4]):
+                                    ec_png = rc_dir / f"editorial_cards/ed_callout_{e_idx}.png"
+                                    web_receipts.render_context_callout_card_png(ec, out_path=ec_png, scale_factor=1.0)
+                                    if ec_png.is_file():
+                                        social_cards.append({
+                                            "card_kind": "editorial_callout",
+                                            "badge_tag": ec.get("badge_tag") or "STORY THESIS",
+                                            "author": ec.get("headline") or "ANALYSIS",
+                                            "text": ec.get("body") or "",
+                                            "trigger_time_s": float(ec.get("trigger_time_s", 16.0)),
+                                            "duration_s": float(ec.get("duration_s", 5.2) or 5.2),
+                                            "card_path": str(ec_png),
+                                            "sha256": web_receipts._sha256_file(ec_png),
+                                        })
                             verified_receipts, social_cards, verified_cutouts = receipts_engine.resolve_overlay_collisions(
                                 verified_receipts,
                                 social_cards,
@@ -6352,7 +6436,15 @@ def execute_long_cloud_cycle(
                         publishers=[display_publisher],
                         work_dir=rc_dir,
                         max_gap_s=30.0,
+                        investigative_dossier=investigative_dossier,
+                        allow_generic_callouts=not v3_masterclass,
                     )
+                    if v3_masterclass:
+                        social_cards = [
+                            sc for sc in social_cards
+                            if isinstance(sc, dict)
+                            and (sc.get("card_kind") != "editorial_callout" or sc.get("is_investigative") is True)
+                        ]
                     if act_spans and cand_story_mode == "single_clip":
                         for sc_row in social_cards:
                             if isinstance(sc_row, dict) and sc_row.get("source_trigger_s") is None:
@@ -6408,6 +6500,107 @@ def execute_long_cloud_cycle(
                     )
                 except Exception as v2_exc:
                     print(f"[v2_receipts] warn vid={vid} err={type(v2_exc).__name__}: {str(v2_exc)[:180]}", flush=True)
+            if cand_story_mode == "single_clip":
+                tone_pkg = _generate_four_bridge_scripts_and_tone(
+                    split_acts if split_acts else [{"act_idx": 1, "start": passage["start"], "end": passage["end"], "duration": float(passage["end"]) - float(passage["start"]), "text": passage["text"]}],
+                    publisher=display_publisher,
+                    source_title=str(src_entry.get("public_title") or ""),
+                    topic_anchor=str(passage.get("topic_anchor") or passage["video_title"]),
+                    video_title=passage["video_title"],
+                    api_key=gem_key_boot,
+                    investigative_dossier=investigative_dossier or None,
+                )
+                if tone_pkg.get("tone_accurate_title"):
+                    passage["video_title"] = tone_pkg["tone_accurate_title"]
+                    project_cfg["clip_headline"] = tone_pkg["tone_accurate_title"]
+                tone_profile_val = str(tone_pkg.get("tone_profile") or "inside_story")
+                if len(split_acts) == 3 and len(tone_pkg.get("bridges") or []) == 4:
+                    four_bridges = _synthesize_four_bridge_segments(
+                        vid=vid,
+                        publisher=display_publisher,
+                        topic_anchor=passage.get("topic_anchor") or passage["video_title"],
+                        source_sha256=src_entry["media_sha256"],
+                        acts=split_acts,
+                        bridges_spec=tone_pkg["bridges"],
+                        raw_words_all=raw_words_all,
+                        storage=storage,
+                        api_key=gem_key_boot,
+                    )
+                    if len(four_bridges) == 4:
+                        for br in four_bridges:
+                            br["published"] = src_entry["published"]
+                        ch_titles = tone_pkg.get("chapter_titles") or []
+                        co_list = passage.get("cold_open_cues") or []
+                        co_cue0 = co_list[0] if (co_list and isinstance(co_list[0], dict)) else None
+                        act_seg_rows: list[dict[str, Any]] = []
+                        cum_cursor = 0.0
+                        for a_idx, a_row in enumerate(split_acts):
+                            a_id = f"{vid}-act-{a_row['act_idx']}"
+                            a_co = (
+                                [co_cue0]
+                                if (co_cue0 and float(a_row["start"]) <= float(co_cue0.get("start", -1.0)) and float(co_cue0.get("end", 999999.0)) <= float(a_row["end"]))
+                                else []
+                            )
+                            act_seg_rows.append({
+                                "id": a_id,
+                                "source_id": vid,
+                                "beat_type": "receipt" if a_idx == 0 else "hook",
+                                "act_label": (ch_titles[a_idx] if a_idx < len(ch_titles) else f"Act {a_row['act_idx']}"),
+                                "source_start": a_row["start"],
+                                "source_end": a_row["end"],
+                                "sentence_start": a_row["start"],
+                                "sentence_end": a_row["end"],
+                                "evidence_ids": [a_id],
+                                "text": a_row["text"],
+                                "evidence_quote": a_row["evidence_quote"],
+                                "quote_verified": True,
+                                "quote_verification_basis": "EXACT_HASH_BOUND_ASR_MATCH_NOT_LISTENING_VERIFICATION",
+                                "quote_audio_verified": False,
+                                "evidence_attribution": display_publisher,
+                                "published": src_entry["published"],
+                                "caption_anchor": [960, 960] if v2_receipts else [640, 620],
+                                **({"cold_open_cues": a_co} if a_co else {}),
+                                **({"term_locks": passage["term_locks"]} if passage.get("term_locks") else {}),
+                                **({"thumbnail_frame_seconds": segment["thumbnail_frame_seconds"]} if segment.get("thumbnail_frame_seconds") is not None else {}),
+                                **({"thumbnail_alt_frame_seconds": segment["thumbnail_alt_frame_seconds"]} if segment.get("thumbnail_alt_frame_seconds") is not None else {}),
+                                **({"thumbnail_subject": segment["thumbnail_subject"]} if segment.get("thumbnail_subject") else {}),
+                            })
+                            cum_cursor += float(a_row["duration"])
+                        project_cfg["allow_hybrid_commentary"] = True
+                        project_cfg["segments"] = [
+                            four_bridges[0],
+                            act_seg_rows[0],
+                            four_bridges[1],
+                            act_seg_rows[1],
+                            four_bridges[2],
+                            act_seg_rows[2],
+                            four_bridges[3],
+                        ]
+                        manifest["tone_profile"] = tone_profile_val
+                        print(
+                            f"[cloud-long] single_clip_3act_4bridge vid={vid} tone={tone_profile_val} "
+                            f"acts_dur={cum_cursor:.1f}s bridges=4 dossier_angles={len(investigative_dossier.get('angles') or [])}",
+                            flush=True,
+                        )
+                if len(project_cfg["segments"]) == 1:
+                    bridge_segs = _synthesize_edge_commentary_bridge_pair(
+                        vid=vid,
+                        publisher=display_publisher,
+                        topic_anchor=passage.get("topic_anchor") or passage["video_title"],
+                        passage_start=float(passage["start"]),
+                        passage_end=float(passage["end"]),
+                        raw_words_all=raw_words_all,
+                        storage=storage,
+                    )
+                    if len(bridge_segs) == 2:
+                        bridge_segs[0]["published"] = src_entry["published"]
+                        bridge_segs[1]["published"] = src_entry["published"]
+                        project_cfg["allow_hybrid_commentary"] = True
+                        project_cfg["segments"] = [bridge_segs[0], segment, bridge_segs[1]]
+                        print(
+                            f"[cloud-long] single_clip_edge_bridge vid={vid} intro={bridge_segs[0]['narration_path']} verdict={bridge_segs[1]['narration_path']}",
+                            flush=True,
+                        )
             has_spoken_commentary = any(
                 isinstance(s, dict) and bool(s.get("narration_path") or s.get("narration_text"))
                 for s in (project_cfg.get("segments") or [])

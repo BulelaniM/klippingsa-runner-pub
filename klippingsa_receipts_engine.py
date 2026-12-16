@@ -144,6 +144,7 @@ def _editorial_plan_schema() -> dict[str, Any]:
                         "display_label": {"type": "STRING"},
                         "badge_context": {"type": "STRING"},
                         "is_person": {"type": "BOOLEAN"},
+                        "angle_type": {"type": "STRING"},
                     },
                     "required": [
                         "trigger_time_s",
@@ -154,6 +155,22 @@ def _editorial_plan_schema() -> dict[str, Any]:
                         "badge_context",
                         "is_person",
                     ],
+                },
+            },
+            "investigative_angles": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "angle_type": {"type": "STRING"},
+                        "target_person": {"type": "STRING"},
+                        "claim_in_clip": {"type": "STRING"},
+                        "question": {"type": "STRING"},
+                        "search_query": {"type": "STRING"},
+                        "lore_caption": {"type": "STRING"},
+                        "trigger_time_s": {"type": "NUMBER"},
+                    },
+                    "required": ["angle_type", "target_person", "claim_in_clip", "question", "search_query"],
                 },
             },
             "person_requests": {
@@ -260,6 +277,7 @@ def _clamp_editorial_plan(
                 "display_label": clean_label,
                 "badge_context": _clean_text(item.get("badge_context") or "", 54),
                 "is_person": bool(item.get("is_person", False)),
+                **({"angle_type": str(item.get("angle_type")).strip().lower()} if item.get("angle_type") else {}),
             }
         )
         if len(receipts) >= max_receipts:
@@ -350,11 +368,47 @@ def _clamp_editorial_plan(
         if len(editorial_callouts) >= 4:
             break
 
+    inv_angles: list[dict[str, Any]] = []
+    seen_inv_q: set[str] = set()
+    for item in raw.get("investigative_angles") or []:
+        if not isinstance(item, dict):
+            continue
+        ang_t = str(item.get("angle_type") or "").strip().lower()
+        if ang_t not in {"contradiction", "backstory", "lore_callback"}:
+            ang_t = "backstory"
+        tgt_p = _clean_text(item.get("target_person") or "", 42)
+        claim_c = _clean_text(item.get("claim_in_clip") or "", 140)
+        q_c = _clean_text(item.get("question") or "", 140)
+        sq_c = _clean_text(item.get("search_query") or "", 80)
+        lore_c = _clean_text(item.get("lore_caption") or "", 64)
+        if not (tgt_p and sq_c and (claim_c or q_c)):
+            continue
+        qk = re.sub(r"[^a-z0-9]+", " ", sq_c.casefold()).strip()
+        if not qk or qk in seen_inv_q:
+            continue
+        seen_inv_q.add(qk)
+        try:
+            trig_a = float(item.get("trigger_time_s", 18.0) or 18.0)
+        except Exception:
+            trig_a = 18.0
+        inv_angles.append({
+            "angle_type": ang_t,
+            "target_person": tgt_p,
+            "claim_in_clip": claim_c,
+            "question": q_c,
+            "search_query": sq_c,
+            "lore_caption": lore_c,
+            "trigger_time_s": round(max(4.0, min(max(5.0, safe_dur - 5.0), trig_a)), 2),
+        })
+        if len(inv_angles) >= 5:
+            break
+
     return {
         "receipt_requests": receipts,
         "person_requests": cutouts,
         "shock_moments": shocks,
         "editorial_callouts": editorial_callouts,
+        "investigative_angles": inv_angles,
     }
 
 
@@ -652,17 +706,22 @@ def plan_long_editorial_enhancements(
     if learned_rules:
         rules_block = "\nSELF-IMPROVING LEARNED LESSONS FROM PAST CRITIQUES:\n- " + "\n- ".join(str(r) for r in learned_rules[:6]) + "\n"
     prompt = (
-        "You are an investigative South African pop-culture, streamer, celebrity, YouTuber, and podcast drama video editor "
-        "selecting VISUAL RECEIPTS for a 16:9 recap.\n"
+        "You are an investigative South African pop-culture, streamer, celebrity, YouTuber, and podcast journalist & producer "
+        "investigating claims, contradictions, breakup/drama backstories, and viral lore callbacks for a 16:9 breakdown.\n"
         f"Episode Title: {_clean_text(meta.get('title', ''), 120)}\n"
         f"Topic Focus: {_clean_text(meta.get('topic_anchor', ''), 80)}\n"
         f"Source Channel: {_clean_text(meta.get('channel_title', ''), 60)}\n"
         f"Body Duration: {float(duration):.1f}s\n\n"
         f"{rules_block}"
         "From the timestamped transcript below:\n"
-        f"1. receipt_requests (MANDATORY: return 3 to {r_cap} items whenever ANY real South African celebrity, podcaster, streamer, YouTuber, artist, public figure, viral beef, or controversy is discussed — INCLUDING people sitting on the show such as Nota Baloyi, MacG, Sol Phenduka, or anyone they name! NEVER return an empty receipt_requests list): "
-        "KlippingSA uses each request to pull REAL X/Twitter quote cards, TikTok/Instagram/Facebook/YouTube reference clips, or verified photos showing that person or drama! "
-        "Craft `search_query` around the concise 3-6 word topic/beef (e.g., 'MacG Nota Baloyi clash', 'Nota Baloyi prison', 'Cyan Boujee blesser drama') and set `alt_search_query` to `<Name> South Africa`. "
+        "0. investigative_angles (MANDATORY 3 to 5 specific investigative angles grounded in claims, mysteries, nicknames, boasts, or drama in the transcript):\n"
+        "   Each angle MUST pick `angle_type` in {'contradiction', 'backstory', 'lore_callback'}:\n"
+        "   - `contradiction`: challenge or verify what the speaker claims (e.g., if speaker claims 'I am totally fine', investigate breakup signs, partner responses, deleted posts).\n"
+        "   - `backstory`: investigate WHY the event happened (e.g., 'why did X and Y break up', ex-partner side, SA entertainment press reports).\n"
+        "   - `lore_callback`: trace a nickname, boast, or past viral moment mentioned (e.g., 'Rizz Master' -> search `'<Person> rizz master clip TikTok YouTube'`, set lore_caption='WHEN <PERSON> CALLED HIMSELF THE RIZZ MASTER').\n"
+        f"1. receipt_requests (MANDATORY: return 3 to {r_cap} items whenever ANY real South African celebrity, podcaster, streamer, YouTuber, artist, public figure, viral beef, or controversy is discussed — INCLUDING people sitting on the show such as Nota Baloyi, MacG, Sol Phenduka, Sonwabile, or anyone they name! NEVER return an empty receipt_requests list): "
+        "KlippingSA uses each request to pull REAL X/Twitter quote cards, TikTok/Instagram/Facebook/YouTube lore origin clips, or news receipts uncovering the backstory or contradiction! "
+        "Align each receipt_request's `search_query` and optional `angle_type` with the investigative angles above (e.g. `'Sonwabile Bonita breakup why TikTok'`, `'Sonwabile rizz master clip TikTok YouTube'`) and set `alt_search_query` to `<Name> South Africa`. "
         "ALWAYS include the PRIMARY headline SA public figures named in Episode Title / Topic Focus (e.g., NOTA BALOYI, L-TIDO, MACG) among your first receipt_requests when they appear in the transcript! "
         "NEVER waste a receipt slot on an off-topic throwaway video game, movie, or episode-outline remark (such as 'let\\'s end with GTA 6' when the topic is relationships/blessers), "
         "and NEVER request receipts for children's cartoons, throwaway joke analogies, or generic common nouns (e.g., Cocomelon, Popeye, Mickey Mouse, SpongeBob, generic cash/controllers). "
@@ -2034,11 +2093,18 @@ def discover_and_verify_video_receipts(
     verify_tweet_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     social_cards_out: list[dict[str, Any]] | None = None,
     collected_tweets_out: list[dict[str, Any]] | None = None,
+    investigative_dossier_out: dict[str, Any] | None = None,
+    investigative_angles: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Search YouTube + Tier-2 SA News/X/TikTok/IG/FB/Kick/Photo/Social Post bridge, verify with Gemini, and package flashbacks.
 
     Unverified, duplicate-video, or low-confidence candidates are silently dropped; never fabricated.
     """
+    if investigative_dossier_out is not None:
+        investigative_dossier_out.setdefault("angles", list(investigative_angles or []))
+        investigative_dossier_out.setdefault("news_snippets", [])
+        investigative_dossier_out.setdefault("verified_tweets", [])
+        investigative_dossier_out.setdefault("verified_clips", [])
     base_dir = Path(work_dir) / "receipts"
     base_dir.mkdir(parents=True, exist_ok=True)
     verified: list[dict[str, Any]] = []
@@ -2132,6 +2198,17 @@ def discover_and_verify_video_receipts(
                     strict_live=(verify_fn is None),
                 )
                 if matched_receipt is not None:
+                    if req.get("angle_type"):
+                        matched_receipt["angle_type"] = str(req["angle_type"])
+                    if investigative_dossier_out is not None:
+                        investigative_dossier_out["verified_clips"].append({
+                            "label": matched_receipt.get("display_label"),
+                            "source_title": matched_receipt.get("source_title"),
+                            "source_channel": matched_receipt.get("source_channel"),
+                            "platform": matched_receipt.get("platform"),
+                            "reason": matched_receipt.get("reason"),
+                            "angle_type": matched_receipt.get("angle_type") or "",
+                        })
                     verified.append(matched_receipt)
                     break
             continue
@@ -2149,6 +2226,14 @@ def discover_and_verify_video_receipts(
         )
         web_video_cands: list[dict[str, Any]] = list(web_res.get("video_urls") or [])
         photo_pool: list[dict[str, Any]] = list(web_res.get("photo_urls") or [])
+        if investigative_dossier_out is not None:
+            for ns in (web_res.get("news_snippets") or []):
+                if isinstance(ns, dict) and ns not in investigative_dossier_out["news_snippets"]:
+                    investigative_dossier_out["news_snippets"].append({
+                        **ns,
+                        "entity": str(req.get("display_label") or ""),
+                        "angle_type": str(req.get("angle_type") or ""),
+                    })
         resolved_tweets: list[dict[str, Any]] = []
         seen_tw_u: set[str] = set()
         no_vid_tweet_urls: set[str] = set()
@@ -2176,6 +2261,13 @@ def discover_and_verify_video_receipts(
                     **tw_obj,
                     "platform": tw_plat_lbl,
                     "author": tw_obj.get("handle") or tw_obj.get("author_name") or "@x",
+                    "likes": int(tw_obj.get("likes") or 0),
+                })
+            if investigative_dossier_out is not None:
+                investigative_dossier_out["verified_tweets"].append({
+                    "author": tw_obj.get("handle") or tw_obj.get("author_name") or "@x",
+                    "platform": tw_plat_lbl,
+                    "text": _clean_text(tw_obj.get("text") or "", 180),
                     "likes": int(tw_obj.get("likes") or 0),
                 })
             if tw_obj.get("video_url"):
@@ -2248,6 +2340,17 @@ def discover_and_verify_video_receipts(
                     strict_live=(verify_fn is None),
                 )
                 if matched_receipt is not None:
+                    if req.get("angle_type"):
+                        matched_receipt["angle_type"] = str(req["angle_type"])
+                    if investigative_dossier_out is not None:
+                        investigative_dossier_out["verified_clips"].append({
+                            "label": matched_receipt.get("display_label"),
+                            "source_title": matched_receipt.get("source_title"),
+                            "source_channel": matched_receipt.get("source_channel"),
+                            "platform": matched_receipt.get("platform"),
+                            "reason": matched_receipt.get("reason"),
+                            "angle_type": matched_receipt.get("angle_type") or "",
+                        })
                     verified.append(matched_receipt)
                     break
 
@@ -2453,8 +2556,10 @@ def ensure_transformative_pacing_coverage(
     publishers: list[str] | None = None,
     work_dir: Path | None = None,
     max_gap_s: float = 30.0,
+    investigative_dossier: dict[str, Any] | None = None,
+    allow_generic_callouts: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Ensure no continuous stretch > max_gap_s lacks a visual/editorial transformation (receipt, callout card, or cutout)."""
+    """Ensure no continuous stretch > max_gap_s lacks a visual/editorial transformation (receipt, investigative card, or cutout)."""
     dur = max(0.0, float(duration or 0.0))
     if dur < 60.0:
         return list(social_cards), list(zoom_windows)
@@ -2475,6 +2580,25 @@ def ensure_transformative_pacing_coverage(
     out_cards = list(social_cards or ())
     out_zooms = list(zoom_windows or ())
 
+    inv_pool: list[tuple[str, str, str]] = []
+    if isinstance(investigative_dossier, dict):
+        for sn in (investigative_dossier.get("news_snippets") or [])[:4]:
+            if not isinstance(sn, dict):
+                continue
+            src_lbl = _clean_text(sn.get("source") or "SA PRESS REPORT", 24).upper()
+            head_s = _clean_text(sn.get("title") or "BACKSTORY", 32).upper()
+            body_s = _clean_text(sn.get("snippet") or sn.get("title") or "", 155)
+            if head_s and body_s:
+                inv_pool.append((src_lbl or "PRESS RECEIPT", head_s, body_s))
+        for ang in (investigative_dossier.get("angles") or [])[:4]:
+            if not isinstance(ang, dict):
+                continue
+            a_t = str(ang.get("angle_type") or "backstory").upper().replace("_", " ")
+            head_s = _clean_text(ang.get("target_person") or "STORY CHECK", 32).upper()
+            body_s = _clean_text(ang.get("question") or ang.get("claim_in_clip") or "", 155)
+            if head_s and body_s:
+                inv_pool.append((a_t, head_s, body_s))
+
     pub_label = ", ".join(str(p).strip() for p in (publishers or []) if str(p).strip()) or "the creators"
     clean_topic = _clean_text(topic_anchor or "the public feud", 64)
     callout_angles = (
@@ -2487,9 +2611,18 @@ def ensure_transformative_pacing_coverage(
     used_badges = {str(c.get("badge_tag") or c.get("author") or "").strip().upper() for c in out_cards}
     unused_angles = [a for a in callout_angles if a[0] not in used_badges] or list(callout_angles)
 
-    def _make_callout(trig_t: float, idx: int) -> dict[str, Any]:
-        pool = unused_angles if idx < len(unused_angles) else callout_angles
-        badge, head, body = pool[idx % len(pool)]
+    def _make_callout(trig_t: float, idx: int) -> dict[str, Any] | None:
+        if inv_pool:
+            if idx >= len(inv_pool) and not allow_generic_callouts:
+                return None
+            badge, head, body = inv_pool[idx % len(inv_pool)]
+            is_inv = True
+        elif allow_generic_callouts:
+            pool = unused_angles if idx < len(unused_angles) else callout_angles
+            badge, head, body = pool[idx % len(pool)]
+            is_inv = False
+        else:
+            return None
         card: dict[str, Any] = {
             "card_kind": "editorial_callout",
             "trigger_time_s": round(trig_t, 2),
@@ -2497,7 +2630,8 @@ def ensure_transformative_pacing_coverage(
             "badge_tag": badge,
             "headline": head,
             "body": body,
-            "source": "transformative_pacing_backfill",
+            "source": "investigative_pacing_backfill" if is_inv else "transformative_pacing_backfill",
+            **({"is_investigative": True} if is_inv else {}),
         }
         if work_dir is not None:
             try:
@@ -2518,24 +2652,30 @@ def ensure_transformative_pacing_coverage(
             c_start = round(cursor + min(max(12.0, max_gap_s * 0.55), (s0 - cursor) * 0.5), 2)
             card = _make_callout(c_start, callout_idx)
             callout_idx += 1
-            out_cards.append(card)
+            if card is not None:
+                out_cards.append(card)
+                cursor = c_start + float(card["duration_s"])
+            else:
+                cursor = c_start + 4.0
             z_start = round(max(2.0, c_start - 1.0), 2)
             z_end = round(min(s0 - 1.5, z_start + 3.8), 2)
             if z_end - z_start >= 2.2:
                 out_zooms.append({"start": z_start, "end": z_end, "source": "transformative_pacing_backfill"})
-            cursor = c_start + float(card["duration_s"])
         cursor = max(cursor, e0)
 
     while (dur - cursor) > max_gap_s and (cursor + 18.0) < (dur - 5.5):
         c_start = round(cursor + min(max(14.0, max_gap_s * 0.6), (dur - cursor) * 0.5), 2)
         card = _make_callout(c_start, callout_idx)
         callout_idx += 1
-        out_cards.append(card)
+        if card is not None:
+            out_cards.append(card)
+            cursor = c_start + float(card["duration_s"])
+        else:
+            cursor = c_start + 4.0
         z_start = round(c_start, 2)
         z_end = round(min(dur - 2.0, z_start + 3.8), 2)
         if z_end - z_start >= 2.2:
             out_zooms.append({"start": z_start, "end": z_end, "source": "transformative_pacing_backfill"})
-        cursor = c_start + float(card["duration_s"])
 
     out_cards.sort(key=lambda c: float(c.get("trigger_time_s", 0.0) or 0.0))
     out_zooms.sort(key=lambda z: float(z.get("start", 0.0) or 0.0))

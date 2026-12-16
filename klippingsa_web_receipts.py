@@ -790,10 +790,29 @@ def discover_sa_web_sources(
     agg_videos: list[dict[str, Any]] = []
     agg_tweets: list[dict[str, Any]] = []
     agg_photos: list[dict[str, Any]] = []
+    agg_snippets: list[dict[str, str]] = []
     seen_v: set[str] = set()
     seen_t: set[str] = set()
     seen_p: set[str] = set()
+    seen_snips: set[str] = set()
     fetched_articles = 0
+
+    def _add_snippet(title_s: str, source_s: str, url_s: str, snippet_s: str, kind_s: str = "article") -> None:
+        clean_t = _clean_text(title_s, 120)
+        clean_body = _clean_text(snippet_s, 220)
+        if not (clean_t or clean_body):
+            return
+        dedup_k = re.sub(r"[^a-z0-9]+", " ", f"{clean_t} {clean_body[:60]}".casefold()).strip()
+        if not dedup_k or dedup_k in seen_snips:
+            return
+        seen_snips.add(dedup_k)
+        agg_snippets.append({
+            "title": clean_t,
+            "source": _clean_text(source_s, 48),
+            "url": str(url_s or "").strip()[:300],
+            "snippet": clean_body,
+            "kind": kind_s,
+        })
 
     def _absorb(ext: dict[str, list[dict[str, Any]]]) -> None:
         for v in ext.get("video_urls") or []:
@@ -819,6 +838,8 @@ def discover_sa_web_sources(
                 continue
             title = str(hit.get("title") or "")
             source = str(hit.get("source") or "")
+            snip = str(hit.get("snippet") or hit.get("description") or "")
+            _add_snippet(title, source, link, snip or title, kind_s="search_hit")
             _absorb(extract_embedded_receipts_from_html(link, base_url=link, article_title=title, publisher=source))
 
             if fetched_articles >= max_articles:
@@ -849,6 +870,14 @@ def discover_sa_web_sources(
                 continue
             fetched_articles += 1
             pub_host = resolved_host.replace("www.", "")
+            m_desc = re.search(
+                r'<meta[^>]+(?:name=["\']description["\']|property=["\']og:description["\'])[^>]+content=["\']([^"\']+)["\']',
+                html_txt,
+                re.I,
+            )
+            desc_txt = html.unescape(m_desc.group(1)) if m_desc else ""
+            if desc_txt:
+                _add_snippet(title, source or pub_host, final_url or link, desc_txt, kind_s="article_meta")
             _absorb(
                 extract_embedded_receipts_from_html(
                     html_txt,
@@ -903,7 +932,12 @@ def discover_sa_web_sources(
             wiki_added += len(wiki_rows)
             _absorb({"photo_urls": wiki_rows})
 
-    return {"video_urls": agg_videos, "tweet_urls": agg_tweets, "photo_urls": agg_photos}
+    return {
+        "video_urls": agg_videos,
+        "tweet_urls": agg_tweets,
+        "photo_urls": agg_photos,
+        "news_snippets": agg_snippets[:10],
+    }
 
 
 def _verify_schema() -> dict[str, Any]:

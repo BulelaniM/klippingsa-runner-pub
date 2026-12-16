@@ -320,6 +320,47 @@ def _validate(manifest: dict, root: Path, config: dict | None = None) -> tuple[l
                                 issues.append(f"{kind}: Azure narration does not match a bounded source/text-bound receipt")
                         except (OSError, ValueError, TypeError):
                             issues.append(f"{kind}: Azure narration receipt is unreadable or escapes storage")
+                elif engine in {"lwazi_vc", "gemini_sa_tts"}:
+                    if kind != "long" or not (allow_clone or hybrid_commentary):
+                        issues.append(f"{kind}: {engine} narration requires long-form hybrid commentary opt-in")
+                    try:
+                        rp = _inside(root, seg.get("narration_receipt_path", ""))
+                    except ValueError:
+                        issues.append(f"{kind}: segment {index + 1} {engine} receipt escapes external channel storage")
+                        rp = root / "__invalid_receipt__"
+                    if not rp.is_file() or _sha(rp) != str(seg.get("narration_receipt_sha256", "")).lower():
+                        issues.append(f"{kind}: {engine} narration needs a hash-verified local receipt")
+                    else:
+                        try:
+                            receipt = _read_json(rp)
+                            narration_sha = str(seg.get("narration_sha256", "")).lower()
+                            text_sha = str(seg.get("narration_text_sha256", "")).lower()
+                            output_path = _inside(root, receipt.get("output_path", ""))
+                            duration = _num(receipt.get("duration_seconds"))
+                            invalid_lwazi = (
+                                receipt.get("schema") != "klippingsa.narration.v1"
+                                or str(receipt.get("status", "")).upper() != "PASS"
+                                or str(receipt.get("engine", "")).casefold() != engine
+                                or str(receipt.get("text_sha256", "")).lower() != text_sha
+                                or str(receipt.get("source_text_sha256", "")).lower() != text_sha
+                                or str(receipt.get("wav_sha256", "")).lower() != narration_sha
+                                or str(receipt.get("output_sha256", "")).lower() != narration_sha
+                                or not output_path.is_file()
+                                or _sha(output_path) != narration_sha
+                                or output_path.resolve() != np.resolve()
+                                or int(_num(receipt.get("sample_rate"))) != 24000
+                                or int(_num(receipt.get("channels"))) != 1
+                                or not (duration > 0)
+                                or (
+                                    engine == "lwazi_vc"
+                                    and str(receipt.get("reference_sha256", "")).lower()
+                                    != "8470080705e6967d1849cb68fab295e153fce4656ef7d6cc3e7cb367331cba28"
+                                )
+                            )
+                            if invalid_lwazi:
+                                issues.append(f"{kind}: {engine} narration does not match its verified local receipt")
+                        except (OSError, ValueError, TypeError, OverflowError):
+                            issues.append(f"{kind}: {engine} narration receipt is unreadable or escapes storage")
                 elif engine in {"edge_tts", "edgetts", "edge"}:
                     voice_cfg = config.get("voice") if isinstance(config.get("voice"), dict) else {}
                     fallbacks = voice_cfg.get("long_fallbacks", [])
@@ -1415,7 +1456,10 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
     else:
         video_input_label = "joinedv"
         filters.append("[0:v]null[joinedv]")
-    long_receipts_active = kind == "long" and os.environ.get("SA_BOT_KLIPPINGSA_LONG_RECEIPTS") == "1"
+    long_receipts_active = (
+        (kind == "long" and os.environ.get("SA_BOT_KLIPPINGSA_LONG_RECEIPTS") == "1")
+        or (kind == "short" and bool(project.get("video_receipts")))
+    )
     active_receipt_spans: list[tuple[float, float]] = []
     if long_receipts_active and isinstance(project.get("video_receipts"), list):
         for vr in project["video_receipts"]:
@@ -1480,7 +1524,10 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                 f"enable='between(t,{s:.3f},{e:.3f})':eof_action=pass:shortest=0[vio{i}]"
             )
             video_input_label = f"vio{i}"
-    long_receipts_active = kind == "long" and os.environ.get("SA_BOT_KLIPPINGSA_LONG_RECEIPTS") == "1"
+    long_receipts_active = (
+        (kind == "long" and os.environ.get("SA_BOT_KLIPPINGSA_LONG_RECEIPTS") == "1")
+        or (kind == "short" and bool(project.get("video_receipts")))
+    )
     neural_cfg = project.get("neural_director_params") if isinstance(project.get("neural_director_params"), dict) else {}
     t_ease_in = 0.16 if use_v3 else max(0.20, min(0.34, float(neural_cfg.get("transition_duration_s", 0.26) or 0.26)))
     t_ease_out = 0.18 if use_v3 else max(0.18, min(0.30, t_ease_in - 0.04))
@@ -1524,12 +1571,17 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
             in_idx = next_in
             next_in += 1
             concat_input += ["-threads", "1", "-i", str(clip_p)]
-            if use_v3:
+            if use_v3 or kind == "short":
                 fade_d = 0.24
                 fade_out_fl = max(s + 0.25, e - fade_d)
+                scale_crop = (
+                    f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                    if kind == "short"
+                    else f"scale={width}:{height}"
+                )
                 filters.append(
                     f"[{in_idx}:v]trim=0:{dur:.3f},setpts=PTS-STARTPTS+{s:.3f}/TB,"
-                    f"scale={width}:{height},format=rgba,"
+                    f"{scale_crop},format=rgba,"
                     f"fade=t=in:st={s:.3f}:d={fade_d:.2f}:alpha=1,fade=t=out:st={fade_out_fl:.3f}:d={fade_d:.2f}:alpha=1[vrec{r_idx}]"
                 )
                 filters.append(
@@ -1552,19 +1604,21 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                     b_idx = next_in
                     next_in += 1
                     concat_input += ["-loop", "1", "-t", f"{total_duration:.3f}", "-threads", "1", "-i", str(badge_p)]
-                    if use_v3:
-                        bw = int(round(width * 0.68))
+                    if use_v3 or kind == "short":
+                        bw = int(round(width * (0.88 if kind == "short" else 0.68)))
                         bh = max(48, int(round(bw * 92 / 920)))
                         bw -= bw % 2
                         bh -= bh % 2
                         fade_d = 0.24
                         fade_out_fl = max(s + 0.25, e - fade_d)
+                        bx = max(24, (width - bw) // 2) if kind == "short" else 48
+                        by = max(140, int(round(height * 0.22))) if kind == "short" else 42
                         filters.append(
                             f"[{b_idx}:v]format=rgba,scale={bw}:{bh},"
                             f"fade=t=in:st={s:.3f}:d={fade_d:.2f}:alpha=1,fade=t=out:st={fade_out_fl:.3f}:d={fade_d:.2f}:alpha=1[vrb{r_idx}]"
                         )
                         filters.append(
-                            f"[{video_input_label}][vrb{r_idx}]overlay=x=48:y=42:"
+                            f"[{video_input_label}][vrb{r_idx}]overlay=x={bx}:y={by}:"
                             f"enable='between(t,{s:.3f},{e:.3f})':eof_action=pass:shortest=0[vrbo{r_idx}]"
                         )
                     else:
@@ -1574,7 +1628,7 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                             f"enable='between(t,{s:.3f},{e:.3f})':eof_action=pass:shortest=0[vrbo{r_idx}]"
                         )
                     video_input_label = f"vrbo{r_idx}"
-            if vr.get("source_watermark_path") and use_v3:
+            if vr.get("source_watermark_path") and (use_v3 or kind == "short"):
                 wm_p = _inside(root, vr["source_watermark_path"])
                 if wm_p.is_file():
                     wm_idx = next_in
@@ -1631,10 +1685,15 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
             if not isinstance(sfx, dict) or not sfx.get("path"):
                 continue
             sfx_path = _inside(root, sfx["path"])
+            sfx_kind_low = str(sfx.get("kind") or "").strip().casefold()
+            if sfx_kind_low in {"riser", "siren", "alarm", "ding"} or any(
+                bad_sfx in sfx_path.name.casefold() for bad_sfx in ("siren", "riser", "alarm", "ding")
+            ):
+                continue
             sfx_t = max(0.0, float(sfx.get("time", 0.0)))
             if sfx_t >= max(0.1, total_duration - 0.05):
                 continue
-            sfx_vol = max(0.05, min(0.6, float(sfx.get("volume", 0.22))))
+            sfx_vol = max(0.02, min(0.08, float(sfx.get("volume", 0.08))))
             delay_ms = int(round(sfx_t * 1000.0))
             in_idx = next_in
             next_in += 1
@@ -2304,8 +2363,20 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                         })
                         existing_keys.add((c_kind, round(trig_tl, 1)))
                     inserts = [*act_banners, *non_cb]
-                if inserts:
-                    edl_project["viral_inserts"] = inserts
+                pre_inserts = [
+                    x for x in (edl_project.get("viral_inserts") or [])
+                    if isinstance(x, dict) and x.get("path")
+                ]
+                merged_inserts = list(pre_inserts)
+                for ins_n in (inserts or []):
+                    if not isinstance(ins_n, dict):
+                        continue
+                    ns, ne = float(ins_n.get("start", 0.0)), float(ins_n.get("end", 0.0))
+                    if any(ns < float(pi.get("end", 0.0)) + 0.4 and ne > float(pi.get("start", 0.0)) - 0.4 for pi in merged_inserts):
+                        continue
+                    merged_inserts.append(ins_n)
+                if merged_inserts:
+                    edl_project["viral_inserts"] = merged_inserts
                 if sfx_list:
                     edl_project["viral_sfx"] = sfx_list
             except Exception:

@@ -110,7 +110,41 @@ jobs:
             beautifulsoup4 \
             edge-tts \
             isodate
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.6.0 \
+            torchaudio==2.6.0 \
+            || echo "::warning::CPU torch/torchaudio install degraded; runtime will use Stage 1 fallback"
+          python -m pip install --no-deps chatterbox-tts==0.1.7 s3tokenizer \
+            || echo "::warning::chatterbox-tts install degraded; runtime will use Stage 1 fallback"
+          python -m pip install --upgrade-strategy only-if-needed \
+            librosa \
+            soundfile \
+            scipy \
+            onnx \
+            onnxruntime \
+            pyloudnorm \
+            tqdm \
+            resemble-perth \
+            conformer \
+            diffusers==0.29.0 \
+            safetensors \
+            omegaconf \
+            einops \
+            transformers \
+            huggingface_hub \
+            pykakasi \
+            || echo "::warning::Chatterbox auxiliary dependency install degraded; runtime will use Stage 1 fallback"
           python -c "import kaggle; print('kaggle ok')"
+          python -c "from chatterbox.vc import ChatterboxVC; print('chatterbox.vc ok')" || echo "::warning::chatterbox.vc unavailable; Stage 1 fallback active"
+
+      - name: Cache HuggingFace Chatterbox-VC models
+        if: ${{ steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: chatterbox-vc-v1
+          restore-keys: |
+            chatterbox-vc-
 
       - name: Restore persistent KlippingSA state
         if: ${{ steps.preflight.outputs.should_run == 'true' }}
@@ -139,6 +173,8 @@ jobs:
           KLIPPINGSA_CHANNEL_ID: ${{ secrets.KLIPPINGSA_CHANNEL_ID }}
           KLIPPINGSA_YT_COOKIES_TXT: ${{ secrets.KLIPPINGSA_YT_COOKIES_TXT }}
           KLIPPINGSA_ALLOW_SINGLE_CLIP_FALLBACK: "1"
+          SA_BOT_KLIPPINGSA_CACHED_CLONED_VOICE: "1"
+          SA_BOT_KLIPPINGSA_LWAZI_VOICE: "1"
         run: |
           ARGS=""
           if [ -n "${{ inputs.seed_video_id }}" ]; then

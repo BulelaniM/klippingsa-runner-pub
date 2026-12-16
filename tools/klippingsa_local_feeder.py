@@ -24,6 +24,14 @@ TEMP_ROOT = DATA_ROOT / "temp"
 CHANNEL_ID = "UCJLbAuOveOzeMdN5Zq94SYg"
 DATASET_SLUG = "klippingsa-cloud-queue"
 YUNET_SRC = DATA_ROOT / "cache/models/yunet/face_detection_yunet_2023mar.onnx"
+LWAZI_VOICE_REF_NAME = "lwazi_desk_20261201_conditioning.wav"
+LWAZI_VOICE_REF_SHA256 = "8470080705e6967d1849cb68fab295e153fce4656ef7d6cc3e7cb367331cba28"
+LWAZI_VOICE_REF_SRC = Path(
+    os.environ.get(
+        "KLIPPINGSA_LWAZI_VOICE_REF",
+        f"D:/SA_Viral_Bot/Lwazis_Desk/voices/{LWAZI_VOICE_REF_NAME}",
+    )
+)
 READINESS_SRC = DATA_ROOT / "reports/provider_readiness.json"
 DEFAULT_YUNET_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 
@@ -37,6 +45,34 @@ def require_external_drive(root: Path = DATA_ROOT) -> None:
     anchor = Path(root.anchor) if root.anchor else None
     if not drive or drive == "C" or anchor is None or not anchor.exists():
         raise RuntimeError("EXTERNAL_DRIVE_D_UNAVAILABLE")
+
+
+def _stage_lwazi_voice_ref(
+    models_dir: Path,
+    *,
+    src_path: Path | None = None,
+    expected_sha256: str | None = None,
+) -> tuple[Path, str]:
+    """Verify Lwazi's conditioning WAV SHA-256 and bundle it into the private Kaggle models dir."""
+    src = Path(src_path) if src_path is not None else Path(LWAZI_VOICE_REF_SRC)
+    if not src.is_file():
+        raise FileNotFoundError(f"LWAZI_VOICE_REF_MISSING: {src}")
+    h = hashlib.sha256()
+    with src.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    actual_sha = h.hexdigest().lower()
+    expected = (
+        expected_sha256 if expected_sha256 is not None else LWAZI_VOICE_REF_SHA256
+    ).strip().lower()
+    if expected and actual_sha != expected:
+        raise RuntimeError(
+            f"LWAZI_VOICE_REF_SHA256_MISMATCH: expected={expected} actual={actual_sha}"
+        )
+    models_dir.mkdir(parents=True, exist_ok=True)
+    dst = models_dir / LWAZI_VOICE_REF_NAME
+    shutil.copy2(src, dst)
+    return dst, actual_sha
 
 
 def _configure_env_and_paths() -> None:
@@ -2025,6 +2061,7 @@ def run_feeder(
         YUNET_SRC.parent.mkdir(parents=True, exist_ok=True)
         urllib.request.urlretrieve(DEFAULT_YUNET_URL, YUNET_SRC)
     shutil.copy2(YUNET_SRC, ds_dir / "models" / YUNET_SRC.name)
+    lwazi_staged, lwazi_sha = _stage_lwazi_voice_ref(ds_dir / "models")
 
     if READINESS_SRC.is_file():
         shutil.copy2(READINESS_SRC, ds_dir / "reports" / "provider_readiness.json")
@@ -2068,6 +2105,7 @@ def run_feeder(
         [("long", r["vid"]) for r in staged_long]
         + [("bundle", r["bundle_id"]) for r in staged_bundles]
         + [("short", r["vid"]) for r in staged_shorts]
+        + [("model", f"{lwazi_staged.name}:{lwazi_sha[:12]}")]
     )
     manifest_sha = hashlib.sha256(json.dumps(manifest_pairs).encode("utf-8")).hexdigest()[:24]
     unchanged = manifest_sha == prev_state.get("last_uploaded_manifest_sha")
@@ -2128,6 +2166,7 @@ def run_feeder(
         "bundle_ids": [r["bundle_id"] for r in staged_bundles],
         "short_vids": [r["vid"] for r in staged_shorts],
         "manifest_sha": manifest_sha,
+        "lwazi_voice_ref_sha256": lwazi_sha,
         "last_uploaded_manifest_sha": manifest_sha if uploaded else prev_state.get("last_uploaded_manifest_sha"),
         "uploaded": uploaded,
         "upload_skipped_reason": upload_skipped_reason,

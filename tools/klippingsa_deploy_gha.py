@@ -57,6 +57,7 @@ IGNORE_DIRS = frozenset({
     "transcript",
     "vendor",
     "voices",
+    "voice_references",
     "work",
     "reports",
     "tests",
@@ -219,7 +220,15 @@ def stage_clean_repo() -> dict[str, Any]:
             continue
         low = p.name.lower()
         rel = p.relative_to(STAGE_REPO).as_posix().lower()
-        if low.startswith(".env") or low.startswith("config.json.") or "client_secret" in low or "token.local" in low or rel.startswith("config/oauth"):
+        if (
+            low.startswith(".env")
+            or low.startswith("config.json.")
+            or low.endswith(".wav")
+            or "client_secret" in low
+            or "token.local" in low
+            or "voice_references" in rel
+            or rel.startswith("config/oauth")
+        ):
             raise RuntimeError(f"Blocked sensitive file found in staged repo: {rel}")
         if p.suffix.lower() in {".py", ".yml", ".yaml", ".json", ".md", ".txt", ".sh", ".ps1", ".toml", ".ini", ".cfg"}:
             txt = p.read_text("utf-8", errors="replace")

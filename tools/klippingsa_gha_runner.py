@@ -1251,96 +1251,43 @@ def _append_short_verdict_outro_card(
     api_key: str = "",
     ffmpeg_bin: str = "ffmpeg",
 ) -> tuple[Path, str, float | None, bool]:
-    """Append a crisp 5-7s $0 EdgeTTS Reality Check obsidian-gold verdict outro card to a rendered Short."""
-    import asyncio
+    """Append an ultra-tight 1.2s silent/subtle-swoosh visual end-card (ZERO Short TTS voiceover)."""
+    import array as _arr
+    import math as _math
     import wave
     from PIL import Image, ImageDraw, ImageFont
-    from klippingsa_source_dialogue import apply_sa_tts_pronunciation
 
     if os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") != "1" or not media_path.is_file():
         return media_path, _file_sha(media_path), None, False
 
-    clean_head = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or source_title or "Mzansi Claim")), flags=re.I).strip()
-    verdict_line = ""
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        try:
-            import klippingsa_gemini_pool
-            keys = klippingsa_gemini_pool.get_api_keys(api_key)
-            if keys:
-                prompt = (
-                    "Write ONE entertaining, conversational 1-sentence South African podcast commentator Reality Check / Verdict "
-                    "(18 to 26 words, max 190 chars) reacting with real personality to this Short clip.\n"
-                    f"Headline: {clean_head[:100]}\nSource Title: {str(source_title or '')[:120]}\n"
-                    f"Transcript Excerpt: {str(segment_text or '')[:600]}\n"
-                    "Sound like a lively SA host wrapping up a viral debate — NEVER dry corporate stock like "
-                    "'weigh both sides' or 'analysts note'. Keep it grounded in what was said, no hashtags, no emojis."
-                )
-                schema = {
-                    "type": "object",
-                    "properties": {"verdict_sentence": {"type": "string"}},
-                    "required": ["verdict_sentence"],
-                }
-                payload = {
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "temperature": 0.25,
-                        "maxOutputTokens": 256,
-                        "responseMimeType": "application/json",
-                        "responseJsonSchema": schema,
-                        "thinkingConfig": {"thinkingLevel": "LOW"},
-                    },
-                }
-                raw, _m, _k = klippingsa_gemini_pool.generate_content(payload, primary_key=keys[0], timeout=35.0)
-                txt = klippingsa_gemini_pool.extract_text(raw)
-                parsed = json.loads(txt) if txt else {}
-                cand_v = re.sub(r"\s+", " ", str(parsed.get("verdict_sentence") or "")).strip()
-                if 45 <= len(cand_v) <= 210:
-                    verdict_line = cand_v
-        except Exception:
-            verdict_line = ""
-
-    if not verdict_line:
-        topic_short = _trim_phrase_cap(clean_head, 56) or "this studio claim"
-        verdict_line = (
-            f"Wait — after hearing that take on {topic_short}, would you actually defend it or call cap right away? Tell us below."
-        )
-
-    try:
-        import edge_tts
-    except Exception:
-        return media_path, _file_sha(media_path), None, False
-
     out_dir = storage.temp_dir / f"short_verdict_{vid}"
     out_dir.mkdir(parents=True, exist_ok=True)
+    clean_head = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or source_title or "Mzansi Debate")), flags=re.I).strip()
+    topic_short = _trim_phrase_cap(clean_head, 56) or "this clip"
+    verdict_line = f"{topic_short} — what do you think? Drop your verdict below."
     txt_sha = hashlib.sha256(verdict_line.encode("utf-8")).hexdigest()[:10]
-    mp3_path = out_dir / f"verdict_{txt_sha}.mp3"
-    wav_path = out_dir / f"verdict_{txt_sha}.wav"
-    spoken_verdict = apply_sa_tts_pronunciation(verdict_line)
-    try:
-        async def _speak() -> None:
-            await asyncio.wait_for(
-                edge_tts.Communicate(spoken_verdict, voice="en-ZA-LukeNeural", rate="+12%", pitch="+4Hz").save(str(mp3_path)),
-                timeout=35.0,
-            )
+    card_dur = 1.20
+    wav_path = out_dir / f"swoosh_{txt_sha}.wav"
+    w_rate = 48000
+    w_n = int(w_rate * card_dur)
+    swoosh_n = int(w_rate * 0.25)
+    w_samples = _arr.array("h")
+    for wi in range(w_n):
+        if wi < swoosh_n:
+            wt = wi / float(w_rate)
+            env = _math.sin(_math.pi * (wi / float(max(1, swoosh_n - 1)))) ** 1.5
+            freq = 135.0 + 520.0 * (wi / float(max(1, swoosh_n - 1)))
+            # Subtle low-gain (-18 dB) transition swoosh with zero voiceover
+            val = 0.08 * env * _math.sin(2.0 * _math.pi * freq * wt)
+            iv = int(max(-32767, min(32767, val * 32767.0)))
+        else:
+            iv = 0
+        w_samples.append(iv)
+        w_samples.append(iv)
+    with wave.open(str(wav_path), "wb") as wf_w:
+        wf_w.setparams((2, 2, w_rate, 0, "NONE", "not compressed"))
+        wf_w.writeframes(w_samples.tobytes())
 
-        asyncio.run(_speak())
-        p_wav = subprocess.run(
-            [
-                ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
-                "-i", str(mp3_path), "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(wav_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if p_wav.returncode != 0 or not wav_path.is_file():
-            return media_path, _file_sha(media_path), None, False
-        with wave.open(str(wav_path), "rb") as wf:
-            wav_dur = float(wf.getnframes()) / max(1.0, float(wf.getframerate()))
-    except Exception:
-        return media_path, _file_sha(media_path), None, False
-
-    card_dur = round(max(5.0, min(7.5, wav_dur + 0.55)), 3)
     width, height, fps_val = 1080, 1920, 30
     try:
         from style_fingerprint import probe_media
@@ -1372,7 +1319,7 @@ def _append_short_verdict_outro_card(
     pill_h = max(62, int(height * 0.044))
     draw.rounded_rectangle([pad_x, pill_y, width - pad_x, pill_y + pill_h], radius=16, fill="#FFD047")
     f_tag = _fnt(max(26, int(width * 0.032)), True)
-    tag_s = "KLIPPING SA  •  REALITY CHECK"
+    tag_s = "KLIPPING SA  •  YOUR VERDICT"
     tw_tag = draw.textlength(tag_s, font=f_tag)
     draw.text(((width - tw_tag) * 0.5, pill_y + pill_h * 0.22), tag_s, font=f_tag, fill="#090D18")
 
@@ -1408,7 +1355,7 @@ def _append_short_verdict_outro_card(
     cta_h = max(66, int(height * 0.048))
     draw.rounded_rectangle([pad_x, cta_y, width - pad_x, cta_y + cta_h], radius=18, fill="#19233A", outline="#47D0FF", width=3)
     f_cta = _fnt(max(24, int(width * 0.030)), True)
-    cta_s = "FAIR OR UNFAIR? DROP YOUR VERDICT"
+    cta_s = "FAIR OR CAP? COMMENT BELOW"
     tw_cta = draw.textlength(cta_s, font=f_cta)
     draw.text(((width - tw_cta) * 0.5, cta_y + cta_h * 0.24), cta_s, font=f_cta, fill="#FFFFFF")
     canvas.save(card_png, "PNG")
@@ -1422,7 +1369,7 @@ def _append_short_verdict_outro_card(
                 ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
                 "-loop", "1", "-framerate", str(fps_val), "-t", f"{card_dur:.3f}", "-i", str(card_png),
                 "-i", str(wav_path),
-                "-vf", f"scale={width}:{height}:flags=lanczos,fade=t=in:st=0:d=0.18,format=yuv420p,setsar=1",
+                "-vf", f"scale={width}:{height}:flags=lanczos,fade=t=in:st=0:d=0.14,format=yuv420p,setsar=1",
                 "-af", f"aresample=48000,apad,atrim=duration={card_dur:.3f},asetpts=PTS-STARTPTS",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", str(fps_val), "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
@@ -1446,38 +1393,18 @@ def _append_short_verdict_outro_card(
 
         p_cat = None
         if body_dur_s >= 2.0:
-            import array as _arr
-            import math as _math
-
-            whoosh_wav = out_dir / f"whoosh_{txt_sha}.wav"
-            w_rate = 48000
-            w_n = int(w_rate * 0.28)
-            w_samples = _arr.array("h")
-            for wi in range(w_n):
-                wt = wi / float(w_rate)
-                env = _math.sin(_math.pi * (wi / float(max(1, w_n - 1)))) ** 1.4
-                freq = 150.0 + 760.0 * (wi / float(max(1, w_n - 1)))
-                val = 0.28 * env * (_math.sin(2.0 * _math.pi * freq * wt) + 0.35 * _math.sin(2.0 * _math.pi * (freq * 1.9) * wt))
-                iv = int(max(-32767, min(32767, val * 32767.0)))
-                w_samples.append(iv)
-                w_samples.append(iv)
-            with wave.open(str(whoosh_wav), "wb") as wf_w:
-                wf_w.setparams((2, 2, w_rate, 0, "NONE", "not compressed"))
-                wf_w.writeframes(w_samples.tobytes())
-            xf_off = round(max(0.2, body_dur_s - 0.25), 3)
+            xf_off = round(max(0.2, body_dur_s - 0.18), 3)
             p_cat = subprocess.run(
                 [
                     ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
                     "-i", str(media_path),
                     "-i", str(card_mp4),
-                    "-i", str(whoosh_wav),
                     "-filter_complex",
                     (
                         f"[0:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[bv];"
                         f"[1:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[cv];"
-                        f"[bv][cv]xfade=transition=fade:duration=0.25:offset={xf_off:.3f},format=yuv420p[vfin];"
-                        f"[1:a][2:a]amix=inputs=2:duration=first:normalize=0[ca];"
-                        f"[0:a][ca]acrossfade=d=0.25:c1=tri:c2=tri[afin]"
+                        f"[bv][cv]xfade=transition=fade:duration=0.18:offset={xf_off:.3f},format=yuv420p[vfin];"
+                        f"[0:a][1:a]acrossfade=d=0.18:c1=tri:c2=tri[afin]"
                     ),
                     "-map", "[vfin]", "-map", "[afin]",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
@@ -2238,6 +2165,132 @@ def _flush_run_report(
     return run_report
 
 
+def _attach_short_investigative_receipts(
+    proj: dict[str, Any],
+    *,
+    vid: str,
+    words: list[dict[str, Any]],
+    headline: str,
+    source_title: str,
+    publisher: str,
+    work_dir: Path,
+    api_key: str = "",
+    plan_fn=None,
+    discover_fn=None,
+    cutout_fn=None,
+) -> dict[str, int]:
+    """Attach 1-2 investigative visual receipts (floating person cutout / X card / 2.2-3.0s flashback) to a Short."""
+    segs = proj.get("segments") or []
+    if not segs or not isinstance(segs[0], dict) or not words:
+        return {"video_receipts": 0, "viral_inserts": 0}
+    s0 = float(segs[0].get("source_start", 0.0) or 0.0)
+    e0 = float(segs[0].get("source_end", 0.0) or 0.0)
+    dur_s = max(0.0, e0 - s0)
+    if dur_s < 12.0:
+        return {"video_receipts": 0, "viral_inserts": 0}
+    if not api_key and plan_fn is None and discover_fn is None:
+        return {"video_receipts": 0, "viral_inserts": 0}
+
+    import klippingsa_receipts_engine as re_eng
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    planner = plan_fn or re_eng.plan_long_editorial_enhancements
+    ed = planner(
+        words,
+        source_start=s0,
+        duration=dur_s,
+        source_meta={"title": source_title or headline, "topic_anchor": headline, "channel_title": publisher, "video_id": vid},
+        api_key=api_key,
+        v3_mode=True,
+        strict_mention_gate=True,
+        max_receipts_override=2,
+        max_cutouts_override=2,
+    ) or {}
+    reqs = [{**r, "show_context": r.get("show_context") or publisher} for r in (ed.get("receipt_requests") or []) if isinstance(r, dict)]
+    p_reqs = [{**p, "show_context": p.get("show_context") or publisher} for p in (ed.get("person_requests") or []) if isinstance(p, dict)]
+
+    cards_out: list[dict[str, Any]] = []
+    discoverer = discover_fn or (
+        lambda r_list: re_eng.discover_and_verify_video_receipts(
+            r_list,
+            work_dir=work_dir,
+            source_video_id=vid,
+            api_key=api_key,
+            max_verified=1,
+            max_tweet_cards=1,
+            min_confidence=0.88,
+            enable_web_bridge=True,
+            social_cards_out=cards_out,
+        )
+    )
+    verified_recs = discoverer(reqs) if reqs else []
+    cutout_builder = cutout_fn or (
+        lambda p_list: re_eng.build_verified_person_cutouts(
+            p_list,
+            work_dir=work_dir,
+            source_video_id=vid,
+            api_key=api_key,
+            max_cutouts=1,
+            min_confidence=0.85,
+            strict_identity=True,
+            v3_card=True,
+            fallback_photo_receipts=verified_recs,
+        )
+    )
+    cutouts = cutout_builder(p_reqs) if (p_reqs or verified_recs) else []
+
+    added_vr = 0
+    if verified_recs and isinstance(verified_recs[0], dict) and verified_recs[0].get("clip_path"):
+        vr0 = dict(verified_recs[0])
+        trig = max(4.2, min(max(4.5, dur_s - 4.2), float(vr0.get("trigger_time_s", dur_s * 0.42) or dur_s * 0.42)))
+        vr_dur = max(2.2, min(3.0, float(vr0.get("duration_s", 2.6) or 2.6), dur_s - trig - 1.5))
+        if vr_dur >= 2.0:
+            vr0["start"] = round(trig, 3)
+            vr0["end"] = round(trig + vr_dur, 3)
+            proj["video_receipts"] = [vr0]
+            added_vr = 1
+
+    added_ins = 0
+    pre_ins = [x for x in (proj.get("viral_inserts") or []) if isinstance(x, dict)]
+    if cutouts and isinstance(cutouts[0], dict) and cutouts[0].get("sticker_path") and Path(str(cutouts[0]["sticker_path"])).is_file():
+        pc0 = cutouts[0]
+        p_t = max(3.5, min(max(4.0, dur_s - 3.5), float(pc0.get("trigger_time_s", dur_s * 0.65) or dur_s * 0.65)))
+        if not (proj.get("video_receipts") and abs(p_t - float(proj["video_receipts"][0]["start"])) < 3.6):
+            sp = Path(str(pc0["sticker_path"]))
+            pre_ins.append({
+                "path": str(sp),
+                "sha256": _file_sha(sp),
+                "start": round(p_t, 3),
+                "end": round(min(dur_s - 1.2, p_t + 2.6), 3),
+                "x": 68,
+                "y": 420,
+                "slide_side": "left",
+                "title": str(pc0.get("person_name") or "PUBLIC FIGURE")[:32],
+                "card_kind": "person_receipt",
+            })
+            added_ins += 1
+    elif cards_out and isinstance(cards_out[0], dict) and cards_out[0].get("card_path") and Path(str(cards_out[0]["card_path"])).is_file():
+        tc0 = cards_out[0]
+        t_t = max(3.8, min(max(4.2, dur_s - 4.0), float(tc0.get("trigger_time_s", dur_s * 0.68) or dur_s * 0.68)))
+        if not (proj.get("video_receipts") and abs(t_t - float(proj["video_receipts"][0]["start"])) < 3.8):
+            cp = Path(str(tc0["card_path"]))
+            pre_ins.append({
+                "path": str(cp),
+                "sha256": _file_sha(cp),
+                "start": round(t_t, 3),
+                "end": round(min(dur_s - 1.2, t_t + 2.8), 3),
+                "x": 110,
+                "y": 410,
+                "slide_side": "center",
+                "title": str(tc0.get("author") or "SOCIAL POST")[:32],
+                "card_kind": "tweet_receipt",
+            })
+            added_ins += 1
+    if pre_ins:
+        proj["viral_inserts"] = pre_ins
+    return {"video_receipts": added_vr, "viral_inserts": added_ins}
+
+
 def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = False) -> dict[str, Any]:
     storage = _patch_cloud_runtime()
     persist = PERSIST_ROOT
@@ -2444,6 +2497,19 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                     if len(slice_words) >= 4:
                                         segs_p[0]["evidence_quote"] = " ".join(str(w.get("word") or "") for w in slice_words[:5]).strip()
                                     print(f"[cloud] short_slang_proofread vid={vid} fixes={fixes_s}", flush=True)
+                            try:
+                                _attach_short_investigative_receipts(
+                                    p,
+                                    vid=vid,
+                                    words=(slice_words if isinstance(tr_words_raw, list) and segs_p else []),
+                                    headline=str(p.get("clip_headline") or cand["search_anchor"] or ""),
+                                    source_title=str(src0.get("public_title") or ""),
+                                    publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),
+                                    work_dir=storage.output(f"research/short_receipts_{vid}"),
+                                    api_key=gem_key_boot,
+                                )
+                            except Exception as sr_exc:
+                                print(f"[cloud] short_receipts_skip vid={vid} err={type(sr_exc).__name__}", flush=True)
                 return story_first.run(
                     root,
                     manifest=manifest,
