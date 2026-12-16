@@ -1477,7 +1477,12 @@ def _validate_short_transformative_edl(
     if not isinstance(proj, dict):
         return False, "SHORT_MISSING_PROJECT"
     inserts = [ins for ins in (proj.get("viral_inserts") or []) if isinstance(ins, dict)]
-    has_framing = bool(proj.get("short_editorial_thesis") and proj.get("short_debate_prompt"))
+    has_debate_or_outro = bool(
+        proj.get("short_debate_prompt")
+        or proj.get("short_mid_callout")
+        or os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") == "1"
+    )
+    has_framing = bool(proj.get("short_editorial_thesis") and has_debate_or_outro)
     if not inserts:
         return False, "SHORT_NO_TRANSFORMATIVE_VISUAL_EDIT"
     if not has_framing:

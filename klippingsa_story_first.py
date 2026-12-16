@@ -1114,6 +1114,21 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                 inputs.append(asset)
             filters.append(str(visual_result.get("filtergraph", "")))
             video_label = str(visual_result.get("output_label", f"segvisual{idx}"))
+            if visual_layout.get("mode") == "commentary_card":
+                card_motion_lbl = f"segcardmot{idx}"
+                bar_y = max(24, height - 56)
+                wave_y = max(12, height - 38)
+                bar_w_max = max(120, width - 192)
+                wave_w_max = max(96, width // 3)
+                seg_dur_safe = max(1.0, float(duration or 1.0))
+                filters.append(
+                    f"[{video_label}]"
+                    f"drawbox=x=96:y={bar_y}:w={bar_w_max}:h=10:color=0x334155@0.55:t=fill,"
+                    f"drawbox=x=96:y={bar_y}:w='max(16,trunc({bar_w_max}*min(1,t/{seg_dur_safe:.2f})))':h=10:color=0xF5C518@0.95:t=fill,"
+                    f"drawbox=x=96:y={wave_y}:w='max(24,trunc({wave_w_max}*(0.25+0.75*abs(sin(t*2.4)))))':h=4:color=0x38BDF8@0.85:t=fill"
+                    f"[{card_motion_lbl}]"
+                )
+                video_label = card_motion_lbl
         elif kind == "short" and visual_active:
             from klippingsa_story_visuals import build_visual_filter
             from style_fingerprint import probe_media
@@ -1155,7 +1170,7 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                 and os.environ.get("SA_BOT_KLIPPINGSA_LONG_VISUAL_RHYTHM") == "1"):
             rhythm_label = f"segrhythm{idx}"
             if use_v3:
-                nd_zoom = 1.14
+                nd_zoom = 1.22
                 zoom_w = int((width * nd_zoom) // 2 * 2)
                 zoom_h = int((height * nd_zoom) // 2 * 2)
                 has_explicit_wins = (
@@ -1194,8 +1209,16 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                         ze = min(duration - 0.5, float(zw["end"]))
                         if ze < zs + 2.0:
                             continue
-                        px = max(0, zoom_w - width)
-                        py = 0
+                        try:
+                            cx_ratio = min(1.0, max(0.0, float(zw.get("cx", 0.5) if zw.get("cx") is not None else 0.5)))
+                        except (TypeError, ValueError):
+                            cx_ratio = 0.5
+                        try:
+                            cy_ratio = min(1.0, max(0.0, float(zw.get("cy", 0.34) if zw.get("cy") is not None else 0.34)))
+                        except (TypeError, ValueError):
+                            cy_ratio = 0.34
+                        px = max(0, min(zoom_w - width, int(round((zoom_w - width) * cx_ratio))))
+                        py = max(0, min(zoom_h - height, int(round((zoom_h - height) * cy_ratio))))
                         parsed_wins.append((zs, ze, px, py))
                         prev_ze = ze
                     except (KeyError, TypeError, ValueError):

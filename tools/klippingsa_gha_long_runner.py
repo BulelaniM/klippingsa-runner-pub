@@ -2381,12 +2381,26 @@ def _generate_four_bridge_scripts_and_tone(
                     ch_raw[i] if i < len(ch_raw) and ch_raw[i] else f"Act {i + 1}: {clean_topic[:28]}"
                     for i in range(3)
                 ]
+                _banned_bridge_re = re.compile(
+                    r"\b(?:"
+                    r"the\s+guy\s+makes\s+it\s+clear|"
+                    r"true\s+feelings|"
+                    r"do\s+not\s+just\s+vanish\s+overnight|"
+                    r"vanish\s+overnight|"
+                    r"love\s+relationships?\s+are\s+tough|"
+                    r"notice\s+how\s+the\s+key\s+claims|"
+                    r"analysts\s+break\s+down|"
+                    r"weigh\s+both\s+sides|"
+                    r"that\s+wraps\s+the"
+                    r")\b",
+                    re.I,
+                )
                 bridges_clean = []
                 for role_k, beat_t in (("intro", "context"), ("mid1", "escalation"), ("mid2", "escalation"), ("verdict", "resolution")):
                     row_b = by_role[role_k]
                     sc = re.sub(r"\s+", " ", str(row_b.get("script") or "")).strip()
                     hd = re.sub(r"\s+", " ", str(row_b.get("card_heading") or role_k.upper())).strip().upper()[:30]
-                    if 8 <= len(sc.split()) <= 40:
+                    if 8 <= len(sc.split()) <= 40 and not _banned_bridge_re.search(sc):
                         bridges_clean.append({"role": role_k, "beat_type": beat_t, "card_heading": hd, "script": sc})
                 if len(bridges_clean) == 4:
                     return {
@@ -2445,6 +2459,47 @@ def _generate_four_bridge_scripts_and_tone(
         ],
         "bridges": fb_bridges,
     }
+
+
+def _assign_split_act_thumbnail_frames(
+    act_rows: list[dict[str, Any]],
+    *,
+    primary_t: float | None,
+    alt_t: float | None = None,
+) -> list[dict[str, Any]]:
+    """Attach primary/alt thumbnail timestamps ONLY to the act cut containing them."""
+    if not act_rows:
+        return act_rows
+    bounds = [
+        (float(r.get("source_start", 0.0)), float(r.get("source_end", 0.0)))
+        for r in act_rows
+    ]
+
+    def _place(t_val: float | None, field: str) -> None:
+        if t_val is None:
+            return
+        try:
+            tf = float(t_val)
+        except (TypeError, ValueError):
+            return
+        for row, (s_t, e_t) in zip(act_rows, bounds):
+            if s_t <= tf < e_t:
+                row[field] = round(tf, 3)
+                return
+        best_idx = min(
+            range(len(bounds)),
+            key=lambda idx: min(abs(tf - bounds[idx][0]), abs(tf - bounds[idx][1])),
+        )
+        bs, be = bounds[best_idx]
+        if be > bs + 0.2:
+            margin = min(0.5, max(0.05, (be - bs) * 0.15))
+            clamped = min(be - margin, max(bs + margin, tf))
+            if bs <= clamped < be:
+                act_rows[best_idx][field] = round(clamped, 3)
+
+    _place(primary_t, "thumbnail_frame_seconds")
+    _place(alt_t, "thumbnail_alt_frame_seconds")
+    return act_rows
 
 
 def _card_punchy_summary(script_text: str, *, max_words: int = 16) -> str:
@@ -5515,6 +5570,11 @@ def execute_long_cloud_cycle(
     os.environ["GEMINI_MODEL"] = "gemini-3-flash-preview"
     persist = base.PERSIST_ROOT
     state_dir = persist / "state"
+    for _stale_img in (state_dir / "latest_long_preview.jpg", state_dir / "latest_long_thumbnail.jpg"):
+        try:
+            _stale_img.unlink(missing_ok=True)
+        except OSError:
+            pass
     import klippingsa_neural_director as nd
     import klippingsa_story_first as story_first
     from sources.klippingsa_trace_short import SPINE
@@ -6577,11 +6637,14 @@ def execute_long_cloud_cycle(
                                 "caption_anchor": [960, 960] if v2_receipts else [640, 620],
                                 **({"cold_open_cues": a_co} if a_co else {}),
                                 **({"term_locks": passage["term_locks"]} if passage.get("term_locks") else {}),
-                                **({"thumbnail_frame_seconds": segment["thumbnail_frame_seconds"]} if segment.get("thumbnail_frame_seconds") is not None else {}),
-                                **({"thumbnail_alt_frame_seconds": segment["thumbnail_alt_frame_seconds"]} if segment.get("thumbnail_alt_frame_seconds") is not None else {}),
                                 **({"thumbnail_subject": segment["thumbnail_subject"]} if segment.get("thumbnail_subject") else {}),
                             })
                             cum_cursor += float(a_row["duration"])
+                        _assign_split_act_thumbnail_frames(
+                            act_seg_rows,
+                            primary_t=segment.get("thumbnail_frame_seconds"),
+                            alt_t=segment.get("thumbnail_alt_frame_seconds"),
+                        )
                         project_cfg["allow_hybrid_commentary"] = True
                         project_cfg["segments"] = [
                             four_bridges[0],
@@ -6617,6 +6680,30 @@ def execute_long_cloud_cycle(
                             f"[cloud-long] single_clip_edge_bridge vid={vid} intro={bridge_segs[0]['narration_path']} verdict={bridge_segs[1]['narration_path']}",
                             flush=True,
                         )
+            if isinstance(manifest.get("editorial_brief"), dict):
+                card_spans: list[dict[str, Any]] = []
+                cur_out_t = 0.0
+                for seg_item in project_cfg.get("segments") or []:
+                    if not isinstance(seg_item, dict):
+                        continue
+                    try:
+                        seg_d = (
+                            float(seg_item.get("audio_duration_seconds"))
+                            if seg_item.get("audio_duration_seconds") is not None
+                            else max(0.0, float(seg_item.get("source_end", 0.0)) - float(seg_item.get("source_start", 0.0)))
+                        )
+                    except (TypeError, ValueError):
+                        seg_d = 0.0
+                    vis_m = ((seg_item.get("visual_layout") or {}).get("mode") if isinstance(seg_item.get("visual_layout"), dict) else None)
+                    if vis_m == "commentary_card" or seg_item.get("narration_path"):
+                        card_spans.append({
+                            "id": seg_item.get("id"),
+                            "start": round(cur_out_t, 2),
+                            "end": round(cur_out_t + seg_d, 2),
+                        })
+                    cur_out_t += seg_d
+                if card_spans:
+                    manifest["editorial_brief"]["commentary_card_spans"] = card_spans
             has_spoken_commentary = any(
                 isinstance(s, dict) and bool(s.get("narration_path") or s.get("narration_text"))
                 for s in (project_cfg.get("segments") or [])

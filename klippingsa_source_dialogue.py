@@ -757,8 +757,8 @@ def proofread_sa_transcript_words(
             win = set(raw_lows[max(0, i - 6) : min(len(raw_lows), i + 7)])
             if has_sa_ctx or win.intersection({"le", "hola", "ke", "ntwana", "outie", "mfethu", "daar"}):
                 _apply_tok(i, "le outie")
-        elif core.casefold() in {"chai", "chayi"} and nxt_t not in {"tea", "latte", "spiced"}:
-            if has_sa_ctx or prev_t in {"no", "ah", "ey", "eish", "bro", "ya", "ne"} or nxt_t in {"manje", "bro", "mfethu", "wena", "no"}:
+        elif core.casefold() in {"chai", "chayi"} and prev_t not in {"iced", "green", "drink", "cup"} and nxt_t not in {"tea", "latte", "spiced"}:
+            if has_sa_ctx or prev_t in {"its", "it's", "no", "ah", "ey", "eish", "bro", "ya", "ne"} or nxt_t in {"boys", "manje", "bro", "mfethu", "wena", "no"}:
                 _apply_tok(i, "hayi")
         elif core.casefold() == "ibed" and (old.isupper() or has_sa_ctx):
             _apply_tok(i, "I bet")

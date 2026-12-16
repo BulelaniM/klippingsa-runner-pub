@@ -945,10 +945,16 @@ def plan_long_editorial_enhancements(
                 })
                 used_p_times.append(best_t)
         clamped["person_requests"] = kept_people
-    if v3_mode and gemini_fn is None and not clamped["person_requests"] and safe_dur >= 30.0:
+    min_cutout_target = min(2, p_cap) if safe_dur >= 120.0 else 1
+    if v3_mode and gemini_fn is None and len(clamped["person_requests"]) < min_cutout_target and safe_dur >= 30.0:
         receipt_trigs = [float(r.get("trigger_time_s") or 0.0) for r in kept_receipts]
         p_fallback_cands: list[str] = []
-        seen_pf_toks: set[str] = set()
+        seen_pf_toks: set[str] = {
+            " ".join(sorted(set(_person_distinctive_tokens(str(existing_p.get("person_name") or "")))))
+            for existing_p in clamped["person_requests"]
+            if str(existing_p.get("person_name") or "").strip()
+        }
+        seen_pf_toks.discard("")
         for kr in kept_receipts:
             if kr.get("is_person") is False:
                 continue
@@ -967,7 +973,7 @@ def plan_long_editorial_enhancements(
                     seen_pf_toks.add(norm_k)
                     p_fallback_cands.append(known)
         pf_limit = min(2, p_cap)
-        used_pf_times: list[float] = []
+        used_pf_times: list[float] = [float(existing_p.get("trigger_time_s") or 0.0) for existing_p in clamped["person_requests"]]
         for cand_p in p_fallback_cands:
             if len(clamped["person_requests"]) >= pf_limit:
                 break
@@ -992,6 +998,14 @@ def plan_long_editorial_enhancements(
                 for ht in hits_p:
                     if not any(abs(ht - ut) < 14.0 for ut in used_pf_times):
                         chosen_t = ht
+                        break
+            if chosen_t is None and any(
+                (tok in title_topic_clean.split() if len(tok) < 4 else bool(re.search(rf"\b{re.escape(tok)}", title_topic_clean)))
+                for tok in toks_p
+            ):
+                for fallback_t in (14.0, 32.0, 52.0, 74.0):
+                    if fallback_t <= max(6.5, safe_dur - 4.5) and not any(abs(fallback_t - ut) < 14.0 for ut in used_pf_times):
+                        chosen_t = fallback_t
                         break
             if chosen_t is not None:
                 used_pf_times.append(chosen_t)
@@ -2036,32 +2050,34 @@ def _try_verify_video_candidate(
             from klippingsa_web_receipts import encode_photo_receipt_clip
 
             thumb_img_p: Path | None = None
-            for t_name in ("maxresdefault.jpg", "hqdefault.jpg", "1.jpg", "2.jpg"):
+            t_conf = 0.0
+            for t_name in ("maxresdefault.jpg", "hqdefault.jpg", "1.jpg", "2.jpg", "3.jpg"):
                 t_url = f"https://i.ytimg.com/vi/{cid}/{t_name}"
                 cand_img = _default_fetch_image(t_url, base_dir / f"yt_thumb_{idx}_{cid}_{t_name}")
-                if cand_img is not None and cand_img.is_file():
-                    if main_frame_hashes and is_perceptually_duplicate_media(cand_img, main_frame_hashes):
-                        continue
-                    thumb_img_p = cand_img
-                    break
-            if thumb_img_p is not None:
+                if cand_img is None or not cand_img.is_file():
+                    continue
+                if main_frame_hashes and is_perceptually_duplicate_media(cand_img, main_frame_hashes):
+                    continue
                 if photo_verifier is not None:
-                    tv_verdict = photo_verifier(thumb_img_p, req, cand) or {}
+                    tv_verdict = photo_verifier(cand_img, req, cand) or {}
                 elif strict_live:
                     tv_verdict = _default_verify_person_image(
-                        thumb_img_p,
+                        cand_img,
                         str(req.get("display_label") or "STORY"),
                         str(req.get("verification_question") or req.get("claim_summary") or ""),
                         api_key=api_key,
                     )
                 else:
-                    tv_verdict = verifier(thumb_img_p, req, cand) or {}
+                    tv_verdict = verifier(cand_img, req, cand) or {}
                 t_match = bool(tv_verdict.get("verified_match", False)) and tv_verdict.get("topic_relevant") is not False
                 try:
                     t_conf = float(tv_verdict.get("confidence", 0.0) or 0.0)
                 except Exception:
                     t_conf = 0.0
                 if t_match and t_conf >= max(float(min_confidence or 0.0), 0.80):
+                    thumb_img_p = cand_img
+                    break
+            if thumb_img_p is not None:
                     pip_dur = max(3.5, min(6.0, float(req.get("duration_s", 4.6) or 4.6)))
                     kb_mp4 = base_dir / f"yt_kb_{tag}_{idx}_{cid}.mp4"
                     encoded_kb = encode_photo_receipt_clip(thumb_img_p, kb_mp4, duration_s=pip_dur)

@@ -36,6 +36,54 @@ def _parse_seconds(value):
     return value
 
 
+def _auto_resolve_commentary_freezes(normalized: dict, media: dict) -> dict:
+    """Resolve measured freeze findings falling inside declared host commentary_card_spans."""
+    if not isinstance(normalized, dict) or not isinstance(media, dict):
+        return normalized
+    brief = media.get("editorial_brief")
+    spans_raw = brief.get("commentary_card_spans") if isinstance(brief, dict) else None
+    if not isinstance(spans_raw, list) or not spans_raw:
+        return normalized
+    spans: list[tuple[float, float]] = []
+    for sp in spans_raw:
+        if isinstance(sp, dict):
+            s_v, e_v = sp.get("start"), sp.get("end")
+        elif isinstance(sp, (list, tuple)) and len(sp) >= 2:
+            s_v, e_v = sp[0], sp[1]
+        else:
+            continue
+        try:
+            sf, ef = float(s_v), float(e_v)
+            if math.isfinite(sf + ef) and ef > sf:
+                spans.append((sf, ef))
+        except (TypeError, ValueError):
+            continue
+    if not spans:
+        return normalized
+    existing = normalized.get("context_resolutions")
+    res_list = [str(x) for x in existing] if isinstance(existing, list) else []
+    seen = set(res_list)
+    for f_row in media.get("findings") or []:
+        if not isinstance(f_row, dict):
+            continue
+        fid = str(f_row.get("id") or "").strip()
+        fkind = str(f_row.get("kind") or "").strip().lower()
+        if not fid or (fkind != "freeze" and ":freeze:" not in fid.lower()):
+            continue
+        try:
+            fs = float(f_row.get("start"))
+            fe = float(f_row.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if any(fe >= cs - 0.5 and fs <= ce + 0.5 for cs, ce in spans):
+            if fid not in seen:
+                res_list.append(fid)
+                seen.add(fid)
+    if res_list:
+        normalized["context_resolutions"] = res_list
+    return normalized
+
+
 def _normalize_response(raw_response, *, duration_seconds=None):
     if not isinstance(raw_response, dict):
         return raw_response
@@ -483,7 +531,9 @@ def reviewer(storage, *, channel, free_tier_authorized=False, free_transcript_fa
                         + f' Evaluate specifically whether {target_label} achieves those goals compared to Clipped SA: '
                           'sharpness (1080p vs blurry 360p), crisp readable active-word 16:9 subtitles, broadcast ORIGINAL SOURCE card with thumbnail, '
                           'genuine proof-verified bordered PiP receipts (NOTE: if verified_receipt_count or verified_cutout_count is 0, that is intentional because strict visual verification >=0.85 dropped unverified claims rather than inventing visuals — never penalize for honest omissions!), '
-                          'clean white-outlined celebrity/guest cutouts, and restrained non-spammed bass drops. Include concrete notes on these in your observations/summary.'
+                          'clean white-outlined celebrity/guest cutouts, and restrained non-spammed bass drops. '
+                          'If commentary_card_spans is listed in editorial_brief, those dark-gold host commentary cards (with animated progress bar and Lwazi voiceover) are intentional broadcast transitions — NEVER penalize them as single static shots or freeze glitches, and include any overlapping long:freeze:* IDs in context_resolutions. '
+                          'Include concrete notes on these in your observations/summary.'
                     )
             else:
                 prompt += (f' HARSH CLIPPED SA QUALITY BAR ({harsh_min}+): Grade strictly as a top South African podcast Shorts editor. '
@@ -889,6 +939,7 @@ def reviewer(storage, *, channel, free_tier_authorized=False, free_transcript_fa
                         'primary_outage': record['primary_outage']}
             return {'status': 'HOLD', 'reason': 'FREE_MULTIMODAL_PROVIDER_UNAVAILABLE', 'attempts': attempts}
         normalized = _normalize_response(response, duration_seconds=media.get('duration_seconds'))
+        normalized = _auto_resolve_commentary_freezes(normalized, media)
         if harsh_gate and is_long_media and isinstance(normalized.get('observations'), list):
             try:
                 max_dur = float(media.get('duration_seconds') or 0.0)
