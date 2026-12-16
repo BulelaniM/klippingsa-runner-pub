@@ -1231,9 +1231,12 @@ def _build_short_editorial_framing(
     else:
         thesis_cand = f"{subj_up} • {lens}"
 
+    callout_src = focus_up or subj_up
+    short_mid_callout = _trim_phrase_cap(f"KEY TAKEAWAY: {callout_src}", 44)
     return {
         "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 46),
         "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
+        "short_mid_callout": short_mid_callout,
     }
 
 
@@ -1265,11 +1268,12 @@ def _append_short_verdict_outro_card(
             keys = klippingsa_gemini_pool.get_api_keys(api_key)
             if keys:
                 prompt = (
-                    "Write ONE crisp, neutral, engaging 1-sentence South African pop-culture Reality Check / Verdict "
-                    "(12 to 20 words, max 135 chars) responding specifically to this Short clip's claim or debate.\n"
+                    "Write ONE entertaining, conversational 1-sentence South African podcast commentator Reality Check / Verdict "
+                    "(18 to 26 words, max 190 chars) reacting with real personality to this Short clip.\n"
                     f"Headline: {clean_head[:100]}\nSource Title: {str(source_title or '')[:120]}\n"
                     f"Transcript Excerpt: {str(segment_text or '')[:600]}\n"
-                    "Keep it punchy, factual to what was said, with no fake claims, no hashtags, and no emojis."
+                    "Sound like a lively SA host wrapping up a viral debate — NEVER dry corporate stock like "
+                    "'weigh both sides' or 'analysts note'. Keep it grounded in what was said, no hashtags, no emojis."
                 )
                 schema = {
                     "type": "object",
@@ -1279,7 +1283,7 @@ def _append_short_verdict_outro_card(
                 payload = {
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {
-                        "temperature": 0.2,
+                        "temperature": 0.25,
                         "maxOutputTokens": 256,
                         "responseMimeType": "application/json",
                         "responseJsonSchema": schema,
@@ -1290,14 +1294,16 @@ def _append_short_verdict_outro_card(
                 txt = klippingsa_gemini_pool.extract_text(raw)
                 parsed = json.loads(txt) if txt else {}
                 cand_v = re.sub(r"\s+", " ", str(parsed.get("verdict_sentence") or "")).strip()
-                if 32 <= len(cand_v) <= 165:
+                if 45 <= len(cand_v) <= 210:
                     verdict_line = cand_v
         except Exception:
             verdict_line = ""
 
     if not verdict_line:
         topic_short = _trim_phrase_cap(clean_head, 56) or "this studio claim"
-        verdict_line = f"Reality check on {topic_short}: weigh both sides of what was said and drop your verdict."
+        verdict_line = (
+            f"Wait — after hearing that take on {topic_short}, would you actually defend it or call cap right away? Tell us below."
+        )
 
     try:
         import edge_tts
@@ -1313,7 +1319,7 @@ def _append_short_verdict_outro_card(
     try:
         async def _speak() -> None:
             await asyncio.wait_for(
-                edge_tts.Communicate(spoken_verdict, voice="en-ZA-LukeNeural").save(str(mp3_path)),
+                edge_tts.Communicate(spoken_verdict, voice="en-ZA-LukeNeural", rate="+12%", pitch="+4Hz").save(str(mp3_path)),
                 timeout=35.0,
             )
 
@@ -1428,22 +1434,78 @@ def _append_short_verdict_outro_card(
         )
         if p_seg.returncode != 0 or not card_mp4.is_file():
             return media_path, _file_sha(media_path), None, False
-        ffconcat_p.write_text(
-            f"ffconcat version 1.0\nfile '{media_path.resolve().as_posix()}'\nfile '{card_mp4.resolve().as_posix()}'\n",
-            encoding="utf-8",
-        )
-        p_cat = subprocess.run(
-            [
-                ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", str(ffconcat_p),
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
-                str(final_mp4),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=90,
-        )
+
+        body_dur_s = 0.0
+        try:
+            from style_fingerprint import probe_media as _probe_m
+            pr_b = _probe_m(media_path)
+            if isinstance(pr_b, dict):
+                body_dur_s = float(pr_b.get("duration_s") or 0.0)
+        except Exception:
+            body_dur_s = 0.0
+
+        p_cat = None
+        if body_dur_s >= 2.0:
+            import array as _arr
+            import math as _math
+
+            whoosh_wav = out_dir / f"whoosh_{txt_sha}.wav"
+            w_rate = 48000
+            w_n = int(w_rate * 0.28)
+            w_samples = _arr.array("h")
+            for wi in range(w_n):
+                wt = wi / float(w_rate)
+                env = _math.sin(_math.pi * (wi / float(max(1, w_n - 1)))) ** 1.4
+                freq = 150.0 + 760.0 * (wi / float(max(1, w_n - 1)))
+                val = 0.28 * env * (_math.sin(2.0 * _math.pi * freq * wt) + 0.35 * _math.sin(2.0 * _math.pi * (freq * 1.9) * wt))
+                iv = int(max(-32767, min(32767, val * 32767.0)))
+                w_samples.append(iv)
+                w_samples.append(iv)
+            with wave.open(str(whoosh_wav), "wb") as wf_w:
+                wf_w.setparams((2, 2, w_rate, 0, "NONE", "not compressed"))
+                wf_w.writeframes(w_samples.tobytes())
+            xf_off = round(max(0.2, body_dur_s - 0.25), 3)
+            p_cat = subprocess.run(
+                [
+                    ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+                    "-i", str(media_path),
+                    "-i", str(card_mp4),
+                    "-i", str(whoosh_wav),
+                    "-filter_complex",
+                    (
+                        f"[0:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[bv];"
+                        f"[1:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[cv];"
+                        f"[bv][cv]xfade=transition=fade:duration=0.25:offset={xf_off:.3f},format=yuv420p[vfin];"
+                        f"[1:a][2:a]amix=inputs=2:duration=first:normalize=0[ca];"
+                        f"[0:a][ca]acrossfade=d=0.25:c1=tri:c2=tri[afin]"
+                    ),
+                    "-map", "[vfin]", "-map", "[afin]",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                    str(final_mp4),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+
+        if p_cat is None or p_cat.returncode != 0 or not final_mp4.is_file():
+            ffconcat_p.write_text(
+                f"ffconcat version 1.0\nfile '{media_path.resolve().as_posix()}'\nfile '{card_mp4.resolve().as_posix()}'\n",
+                encoding="utf-8",
+            )
+            p_cat = subprocess.run(
+                [
+                    ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
+                    "-f", "concat", "-safe", "0", "-i", str(ffconcat_p),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                    str(final_mp4),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
         if p_cat.returncode == 0 and final_mp4.is_file() and final_mp4.stat().st_size > media_path.stat().st_size * 0.5:
             tot_d = 0.0
             try:
@@ -2343,6 +2405,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                             )
                             p.setdefault("short_editorial_thesis", framing["short_editorial_thesis"])
                             p.setdefault("short_debate_prompt", framing["short_debate_prompt"])
+                            p.setdefault("short_mid_callout", framing["short_mid_callout"])
                             segs_p = p.get("segments") or []
                             if isinstance(tr_words_raw, list) and segs_p and isinstance(segs_p[0], dict):
                                 s0 = float(segs_p[0].get("source_start", 0.0) or 0.0)

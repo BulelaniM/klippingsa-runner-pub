@@ -30,6 +30,14 @@ _SA_TTS_PRONUNCIATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bMaphorisa\b", re.I), "Mah-po-ree-sah"),
     (re.compile(r"\bNota\b", re.I), "Noh-tah"),
     (re.compile(r"\bPenuel\b", re.I), "Peh-nyoo-el"),
+    (re.compile(r"\bEuphonik\b", re.I), "Yoo-fon-ik"),
+    (re.compile(r"\bSonwabile\b", re.I), "Sohn-wah-bee-leh"),
+    (re.compile(r"\bBonita\b", re.I), "Boh-nee-tah"),
+    (re.compile(r"\bNota\s+Baloyi\b", re.I), "Noh-tah Bah-loh-yee"),
+    (re.compile(r"\bSol\s+Phenduka\b", re.I), "Sohl Pen-doo-kah"),
+    (re.compile(r"\bSomizi\b", re.I), "Soh-mee-zee"),
+    (re.compile(r"\bTakkie\b", re.I), "Tah-kee"),
+    (re.compile(r"\bKasi\b", re.I), "Kah-see"),
     (re.compile(r"\bShabba\b", re.I), "Shah-bah"),
     (re.compile(r"\bKabza\b", re.I), "Kahb-zah"),
     (re.compile(r"\bMzansi\b", re.I), "Em-zahn-zee"),
@@ -698,7 +706,15 @@ def proofread_sa_transcript_words(
     def _apply_tok(idx: int, replacement: str) -> bool:
         nonlocal fixes
         rep = re.sub(r"\s+", " ", str(replacement or "")).strip()
-        if not rep or len(rep.split()) > 3 or len(rep) > 36 or not re.search(r"[\w']", rep):
+        if (
+            not rep
+            or len(rep.split()) > 3
+            or len(rep) > 36
+            or "[" in rep
+            or "]" in rep
+            or "speaking vernac" in rep.casefold()
+            or not re.search(r"[\w']", rep)
+        ):
             return False
         row = words[idx]
         old = str(row.get("word") or row.get("text") or "").strip()
@@ -741,6 +757,60 @@ def proofread_sa_transcript_words(
             if has_sa_ctx or win.intersection({"le", "hola", "ke", "ntwana", "outie", "mfethu", "daar"}):
                 _apply_tok(i, "le outie")
 
+    # Deterministic joined-token glitch splits + stray mid-clause comma cleanup (runs before LLM step too)
+    _MERGED_TOKEN_SPLITS = {
+        "himfat": "him at",
+        "herfat": "her at",
+        "themall": "them all",
+        "dropit": "drop it",
+        "inthe": "in the",
+        "onthe": "on the",
+        "tothe": "to the",
+        "atthe": "at the",
+        "ofthe": "of the",
+    }
+    _TIGHT_NEXT_OBJ = frozenset({
+        "him", "her", "them", "me", "us", "you", "it", "this", "that", "at", "to", "in", "on", "for", "with",
+    })
+
+    def _cleanup_tokens() -> None:
+        nonlocal fixes
+        for i_c, r_c in enumerate(words):
+            raw_c = str(r_c.get("word") or r_c.get("text") or "").strip()
+            if not raw_c:
+                continue
+            lead_c = re.match(r"^[^\w*]*", raw_c).group(0)
+            trail_c = re.search(r"[^\w*]*$", raw_c).group(0)
+            core_c = raw_c[len(lead_c):len(raw_c) - len(trail_c) if trail_c else len(raw_c)]
+            if core_c.casefold() in _MERGED_TOKEN_SPLITS:
+                sp = _MERGED_TOKEN_SPLITS[core_c.casefold()]
+                if core_c.isupper():
+                    sp_out = sp.upper()
+                elif core_c[:1].isupper():
+                    parts_sp = sp.split()
+                    sp_out = " ".join([parts_sp[0].capitalize(), *parts_sp[1:]])
+                else:
+                    sp_out = sp
+                cand_c = f"{lead_c}{sp_out}{trail_c}"
+                if cand_c != raw_c:
+                    r_c["word"] = cand_c
+                    r_c["text"] = cand_c
+                    fixes += 1
+                    raw_c = cand_c
+            # Strip stray mid-clause comma right before a tight object/preposition (<0.14s gap)
+            if raw_c.endswith(",") and i_c + 1 < len(words):
+                nxt_r = words[i_c + 1]
+                nxt_core = re.sub(r"[^a-z0-9]+", "", str(nxt_r.get("word") or nxt_r.get("text") or "").casefold())
+                gap_s = float(nxt_r.get("start", 0.0)) - float(r_c.get("end", 0.0))
+                if gap_s < 0.14 and any(nxt_core == o or nxt_core.startswith(o) for o in _TIGHT_NEXT_OBJ if len(o) >= 2):
+                    stripped = raw_c.rstrip(",").strip()
+                    if stripped and stripped != raw_c:
+                        r_c["word"] = stripped
+                        r_c["text"] = stripped
+                        fixes += 1
+
+    _cleanup_tokens()
+
     if len(words) < 4:
         return fixes
 
@@ -768,7 +838,7 @@ def proofread_sa_transcript_words(
         "1) Fix SA slang/isiZulu/proper nouns & brands when misheard in English ASR: e.g. 'ke' (NEVER 'gay'!), "
         "'le outie' (NEVER 'L-Tido' unless actually discussing rapper L-Tido!), 'hola', 'ukuthi', \"As'phuze\", "
         "'Umbilo', 'Lamontville', 'uSykes', 'Moët', 'LVMH', 'iPlan', 'Dlala Thukzin'.\n"
-        "2) Replace completely untranscribable non-English Whisper gibberish tokens with '[speaking Vernac]'.\n"
+        "2) Keep non-English South African phrases as natural transliterated words or skip them cleanly — NEVER insert '[speaking Vernac]' or bracketed placeholder tags.\n"
         "3) Do NOT rewrite normal spoken English grammar or invent new words — only fix actual ASR errors.\n\n"
         f"TOKENS:\n{numbered[:18000]}"
     )
@@ -824,4 +894,5 @@ def proofread_sa_transcript_words(
                     _apply_tok(idx, str(item.get("word") or ""))
     except Exception:
         pass
+    _cleanup_tokens()
     return fixes

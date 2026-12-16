@@ -148,6 +148,7 @@ jobs:
 
       - name: Alert on Queue Empty / YouTube Bot Check
         if: ${{ failure() && steps.preflight.outputs.should_run == 'true' }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -171,6 +172,7 @@ jobs:
 
       - name: Auto-close resolved Queue/Bot Check Alert
         if: ${{ success() && steps.preflight.outputs.should_run == 'true' }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

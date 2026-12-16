@@ -1109,6 +1109,8 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
             video_label = rhythm_label
         elif (kind == "long" and project.get("source_dialogue_profile") is True
                 and not seg.get("cold_open_rms") and seg.get("beat_type") != "receipt"
+                and not (layout_enabled and visual_layout.get("mode") == "commentary_card")
+                and not seg.get("narration_path")
                 and os.environ.get("SA_BOT_KLIPPINGSA_LONG_VISUAL_RHYTHM") == "1"):
             rhythm_label = f"segrhythm{idx}"
             if use_v3:
@@ -1572,6 +1574,27 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
                             f"enable='between(t,{s:.3f},{e:.3f})':eof_action=pass:shortest=0[vrbo{r_idx}]"
                         )
                     video_input_label = f"vrbo{r_idx}"
+            if vr.get("source_watermark_path") and use_v3:
+                wm_p = _inside(root, vr["source_watermark_path"])
+                if wm_p.is_file():
+                    wm_idx = next_in
+                    next_in += 1
+                    concat_input += ["-loop", "1", "-t", f"{total_duration:.3f}", "-threads", "1", "-i", str(wm_p)]
+                    wm_w = max(220, int(round(width * 0.20)))
+                    wm_h = max(32, int(round(wm_w * 38 / 280)))
+                    wm_w -= wm_w % 2
+                    wm_h -= wm_h % 2
+                    fade_d = 0.24
+                    fade_out_fl = max(s + 0.25, e - fade_d)
+                    filters.append(
+                        f"[{wm_idx}:v]format=rgba,scale={wm_w}:{wm_h},"
+                        f"fade=t=in:st={s:.3f}:d={fade_d:.2f}:alpha=1,fade=t=out:st={fade_out_fl:.3f}:d={fade_d:.2f}:alpha=1[vrwm{r_idx}]"
+                    )
+                    filters.append(
+                        f"[{video_input_label}][vrwm{r_idx}]overlay=x={max(24, width - wm_w - 42)}:y={max(24, height - wm_h - 36)}:"
+                        f"enable='between(t,{s:.3f},{e:.3f})':eof_action=pass:shortest=0[vrwmo{r_idx}]"
+                    )
+                    video_input_label = f"vrwmo{r_idx}"
     if use_v3 and isinstance(project.get("viral_sfx"), list):
         bass_times = [
             round(float(sfx["time"]), 3)
@@ -2287,6 +2310,21 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                     edl_project["viral_sfx"] = sfx_list
             except Exception:
                 pass
+        if project["kind"] == "long":
+            card_suppress = [
+                [round(float(s.get("output_start", 0.0)), 3), round(float(s.get("output_end", 0.0)), 3)]
+                for s in enriched
+                if (
+                    s.get("narration_path")
+                    or (isinstance(s.get("visual_layout"), dict) and s["visual_layout"].get("mode") == "commentary_card")
+                )
+                and float(s.get("output_end", 0.0)) > float(s.get("output_start", 0.0))
+            ]
+            if card_suppress:
+                edl_project["suppress_caption_ranges"] = [
+                    *(edl_project.get("suppress_caption_ranges") or []),
+                    *card_suppress,
+                ]
         edl_projects.append(edl_project)
     clean_sources = []
     for source_id, item in source_catalog.items():

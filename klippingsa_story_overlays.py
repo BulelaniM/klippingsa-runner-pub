@@ -772,8 +772,15 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         if smart_captions:
                             clean_label = re.sub(r"\s*\|\s*\d{4}-\d{2}-\d{2}\s*$", "", label).strip() or label
                             label_end = min(output_end, output_start + 4.5)
-                            lbl_y = max(116, int(h * .062)) if thesis_raw else max(160, int(h * .105))
-                            text = f"{{\\an7\\fs{max(26, int(h * .015))}\\bord3\\pos({max(54, int(w * .055))},{lbl_y})}}{clean_label}"
+                            if thesis_raw:
+                                lbl_y = max(124, int(h * .068))
+                                text = (
+                                    f"{{\\an7\\fs{max(26, int(h * .015))}\\1c&H00FFFFFF&\\3c&HC4090D18&\\4c&HC4090D18&"
+                                    f"\\bord10\\shad0\\pos({max(54, int(w * .055))},{lbl_y})}}{clean_label}"
+                                )
+                            else:
+                                lbl_y = max(160, int(h * .105))
+                                text = f"{{\\an7\\fs{max(26, int(h * .015))}\\bord3\\pos({max(54, int(w * .055))},{lbl_y})}}{clean_label}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(label_end)},Label,,0,0,0,,{text}"))
                         else:
                             label_end = min(output_end, output_start + 4)
@@ -782,7 +789,7 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                     if smart_captions:
                         if thesis_raw:
                             thesis_end = min(output_end, output_start + 3.6)
-                            thesis_y = max(172, int(h * 0.095))
+                            thesis_y = max(210, int(h * 0.118))
                             thesis_sz = max(30, int(h * 0.017))
                             thesis_txt = f"{{\\an8\\fs{thesis_sz}\\1c&H0047D0FF&\\pos({w // 2},{thesis_y})\\fad(100,220)}}{thesis_raw.upper()}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(thesis_end)},Hook,,0,0,0,,{thesis_txt}"))
@@ -794,10 +801,24 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         )
                         if headline and (not thesis_raw or headline.replace("\n", " ").casefold() not in thesis_raw.casefold()):
                             head_end = min(output_end, output_start + (2.4 if viral_style else 3.5))
-                            head_y = max(238, int(h * .145)) if thesis_raw else int(h * (.132 if viral_style else .125))
+                            head_y = max(276, int(h * .165)) if thesis_raw else int(h * (.132 if viral_style else .125))
                             fade_tag = "\\fad(100,220)" if viral_style else ""
                             head_text = f"{{\\an8\\pos({w // 2},{head_y}){fade_tag}}}{headline}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(head_end)},Hook,,0,0,0,,{head_text}"))
+                        mid_callout_raw = _safe_text(project.get("short_mid_callout"), 44)
+                        if mid_callout_raw and output_end - output_start >= 8.0:
+                            mc_dur = min(2.0, max(1.5, (output_end - output_start) * 0.07))
+                            mc_start = round(output_start + (output_end - output_start) * 0.46, 3)
+                            mc_end = min(round(output_end - 3.3, 3), round(mc_start + mc_dur, 3))
+                            if mc_end >= mc_start + 1.4:
+                                mc_wrap = _wrap_headline(mid_callout_raw.upper(), max_line=24, max_total=44)
+                                mc_y = int(h * 0.215)
+                                mc_sz = max(30, int(h * 0.017))
+                                mc_txt = (
+                                    f"{{\\an8\\fs{mc_sz}\\1c&H0047D0FF&\\3c&H00090D18&\\4c&HD8090D18&\\bord11\\shad0"
+                                    f"\\pos({w // 2},{mc_y})\\fad(120,160)}}{mc_wrap}"
+                                )
+                                events.append((mc_start, 1, f"Dialogue: 1,{_time(mc_start)},{_time(mc_end)},Hook,,0,0,0,,{mc_txt}"))
                         debate_raw = _safe_text(project.get("short_debate_prompt"), 52)
                         if debate_raw and output_end - output_start >= 6.0:
                             deb_start = max(output_start + 3.8, round(output_end - 3.2, 3))
@@ -867,6 +888,11 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                             for sp in (project.get("suppress_caption_ranges") or [])
                             if isinstance(sp, (list, tuple)) and len(sp) >= 2 and float(sp[1]) > float(sp[0])
                         ]
+                        for c_seg, c_s, c_e in timed:
+                            c_lay = c_seg.get("visual_layout") if isinstance(c_seg.get("visual_layout"), dict) else {}
+                            if c_seg.get("narration_path") or c_lay.get("mode") == "commentary_card":
+                                if c_e > c_s:
+                                    suppress_spans.append((c_s - 0.05, c_e + 0.05))
                         for vr in (project.get("video_receipts") or []):
                             if isinstance(vr, dict) and vr.get("start") is not None and vr.get("end") is not None:
                                 vs, ve = float(vr["start"]), float(vr["end"])
@@ -889,8 +915,10 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         ls_extra = tuple(project.get("audio_dip_extra_terms") or ())
                         ls_groups = _word_groups(ls_words, max_chars=34, smart=True)
                         for g_i, group in enumerate(ls_groups):
-                            g_mid_abs = (float(group[0]["start"]) + float(group[-1]["end"])) * 0.5
-                            if any(ss_r <= g_mid_abs <= se_r for ss_r, se_r in suppress_spans):
+                            g_start_abs = float(group[0]["start"])
+                            g_end_abs = float(group[-1]["end"])
+                            g_mid_abs = (g_start_abs + g_end_abs) * 0.5
+                            if any((ss_r <= g_mid_abs <= se_r) or (ss_r < g_end_abs and se_r > g_start_abs) for ss_r, se_r in suppress_spans):
                                 continue
                             g_mid = g_mid_abs - start
                             in_dodge = any((sp_s - 0.35) <= g_mid <= (sp_e + 0.35) for sp_s, sp_e in dodge_spans)
@@ -909,7 +937,7 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                             if cap_evs:
                                 next_lim = (float(ls_groups[g_i + 1][0]["start"]) - 0.04) if (g_i + 1 < len(ls_groups)) else (end - 0.04)
                                 last_s, last_e, last_t = cap_evs[-1]
-                                hold_e = min(next_lim, round(last_e + 0.30, 3))
+                                hold_e = min(next_lim, round(end - 0.04, 3), round(last_e + 0.30, 3))
                                 if hold_e > last_e:
                                     cap_evs[-1] = (last_s, hold_e, last_t)
                             for a, b, cap_txt in cap_evs:

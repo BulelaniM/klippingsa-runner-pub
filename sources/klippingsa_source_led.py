@@ -859,8 +859,13 @@ def _recover_supporting_quotes_selection(
         return None
 
 
+_INCOMPLETE_ENDING_CONNECTORS = frozenset({
+    "and", "so", "but", "because", "like", "that", "or", "which", "when", "if",
+})
+
+
 def _trailing_breath_and_punct_ok(rows: list[dict], start: float, end: float) -> bool:
-    """True when candidate ends on terminal punctuation (.!?) with >= 0.20s trailing breath before the next word."""
+    """True when candidate ends on terminal punctuation (.!?), complete clause, and >= 0.35s trailing breath."""
     if not rows:
         return True
     ordered = sorted(rows, key=lambda r: (float(r["start"]), float(r["end"])))
@@ -871,10 +876,22 @@ def _trailing_breath_and_punct_ok(rows: list[dict], start: float, end: float) ->
     last_tok = str(last_row.get("word") or last_row.get("text") or "").strip().rstrip("\"'”’")
     if not last_tok.endswith((".", "!", "?")):
         return False
+    last_core = re.sub(r"[^a-z]+", "", last_tok.casefold())
+    if last_core in _INCOMPLETE_ENDING_CONNECTORS:
+        return False
+    if len(inside) >= 2:
+        prev_tok = str(inside[-2].get("word") or inside[-2].get("text") or "").strip().rstrip("\"'”’")
+        prev_core = re.sub(r"[^a-z]+", "", prev_tok.casefold())
+        if prev_tok.endswith(",") and last_core in _INCOMPLETE_ENDING_CONNECTORS:
+            return False
+        if prev_core in _INCOMPLETE_ENDING_CONNECTORS and len(last_core) <= 3:
+            # Guard against abrupt 2-word fragments like "so it." or "and yeah."
+            if len(inside) >= 3 and str(inside[-3].get("word") or inside[-3].get("text") or "").strip().endswith(","):
+                return False
     last_end = float(last_row["end"])
     nxt_starts = [float(r["start"]) for r in ordered if float(r["start"]) >= last_end - 0.001]
     if nxt_starts:
-        return (min(nxt_starts) - last_end) >= 0.20 or (end - last_end) >= 0.20
+        return (min(nxt_starts) - last_end) >= 0.35 or (end - last_end) >= 0.35
     return True
 
 

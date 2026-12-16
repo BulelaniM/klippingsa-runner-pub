@@ -671,11 +671,11 @@ def _apply_solo_punch_ins(shots, observations, width, height, word_edges, source
                and (len(breaks) - 1) < budget_left):
             possible = [
                 edge for edge in rel_edges
-                if 1.8 <= edge - breaks[-1] <= 2.7 and float(shot["end"]) - edge >= 1.35
+                if 1.8 <= edge - breaks[-1] <= 2.7 and float(shot["end"]) - edge >= 1.40
             ]
             if not possible:
                 fallback = round(breaks[-1] + 2.2, 3)
-                if float(shot["end"]) - fallback >= 1.35:
+                if float(shot["end"]) - fallback >= 1.40:
                     breaks.append(fallback)
                     continue
                 break
@@ -933,8 +933,8 @@ def _cap_shots_to_limit(shots, *, max_shots=24):
     return result
 
 
-def _smooth_micro_shots(shots, *, min_duration=0.75):
-    """Absorb <0.75s non-stack micro-flicker shots into the longer adjacent neighbor."""
+def _smooth_micro_shots(shots, *, min_duration=1.4):
+    """Absorb <1.4s non-stack micro-flicker shots into the longer adjacent neighbor."""
     result = _coalesce_contiguous_shots(shots)
     while len(result) > 1:
         micro = [
@@ -957,6 +957,34 @@ def _smooth_micro_shots(shots, *, min_duration=0.75):
         result.pop(shortest_idx)
         result = _coalesce_contiguous_shots(result)
     return result
+
+
+def _lead_speaker_switch_cuts(shots, width, *, lead_s=0.20, min_duration=1.4):
+    """Lead solo active-speaker switch cuts by 0.20s so cuts feel anticipated without shrinking below min_duration."""
+    if not shots or len(shots) < 2 or lead_s <= 0:
+        return shots
+    adjusted = [dict(s) for s in shots]
+    for idx in range(1, len(adjusted)):
+        prev_s = adjusted[idx - 1]
+        cur_s = adjusted[idx]
+        if prev_s.get("pane_crops") or cur_s.get("pane_crops"):
+            continue
+        pc = prev_s.get("crop_pixels")
+        cc = cur_s.get("crop_pixels")
+        if not pc or not cc or abs(float(prev_s["end"]) - float(cur_s["start"])) > 0.002:
+            continue
+        prev_cx = float(pc[0]) + float(pc[2]) * 0.5
+        cur_cx = float(cc[0]) + float(cc[2]) * 0.5
+        if abs(cur_cx - prev_cx) < float(width) * 0.12:
+            continue
+        new_boundary = round(float(cur_s["start"]) - float(lead_s), 3)
+        if (
+            new_boundary > float(prev_s["start"]) + float(min_duration)
+            and float(cur_s["end"]) - new_boundary >= float(min_duration)
+        ):
+            prev_s["end"] = new_boundary
+            cur_s["start"] = new_boundary
+    return adjusted
 
 
 def _coalesce_solo_shots(shots):
@@ -1729,7 +1757,8 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
         shots = [{"start": shots[0]["start"], "end": shots[-1]["end"],
                   "crop_pixels": [0, 0, width, height]}]
     elif active_framing and shots:
-        shots = _smooth_micro_shots(_cap_shots_to_limit(_coalesce_contiguous_shots(shots), max_shots=24), min_duration=0.75)
+        shots = _smooth_micro_shots(_cap_shots_to_limit(_coalesce_contiguous_shots(shots), max_shots=24), min_duration=1.4)
+        shots = _lead_speaker_switch_cuts(shots, width, lead_s=0.20, min_duration=1.4)
         clip_span = max(0.0, float(shots[-1]["end"]) - float(shots[0]["start"]))
         has_desk_free = any(row.get("recovery") == "NATIVE_PORTRAIT_DESK_FREE" for row in observations)
         pre_has_stack = any(shot.get("pane_crops") for shot in shots)

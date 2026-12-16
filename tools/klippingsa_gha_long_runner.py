@@ -1553,7 +1553,7 @@ def _sanitize_sa_transcript_words_and_text(
         if _SLUR_VARIANT_RE.match(core):
             new_core = "niggas" if core_low.endswith(("s", "z")) else "nigga"
         elif core_low in {"nagas", "naga"}:
-            new_core = "[speaking Vernac]"
+            new_core = "ntwana"
         elif core_low in {"shabba", "mohau", "zille", "yanda", "naqueeda"}:
             new_core = core.title() if core.islower() else core
         elif re.fullmatch(r"notatzia(?:'?s)?", core_low):
@@ -1749,7 +1749,7 @@ def _synthesize_edge_commentary_bridge_pair(
             if not wav_path.is_file() or not rec_path.is_file():
                 async def _speak() -> None:
                     await asyncio.wait_for(
-                        edge_tts.Communicate(spoken_tts, voice="en-ZA-LukeNeural").save(str(mp3_path)),
+                        edge_tts.Communicate(spoken_tts, voice="en-ZA-LukeNeural", rate="+10%", pitch="+3Hz").save(str(mp3_path)),
                         timeout=45.0,
                     )
 
@@ -2049,7 +2049,9 @@ def _generate_four_bridge_scripts_and_tone(
             "3) chapter_titles: array of 3 crisp chapter titles (3-6 words each) matching Act 1, Act 2, and Act 3.\n"
             "4) bridges: array of EXACTLY 4 host commentary bridge objects in order: role='intro', role='mid1', role='mid2', role='verdict'.\n"
             "   - Each bridge MUST have card_heading (2-5 uppercase words, <= 30 chars) AND script (18-26 spoken words = ~8-11s read time).\n"
-            "   - Every script MUST provide original editorial framing/insight reacting specifically to what happened or comes next in those acts — NO generic fluff, NO fake drama.\n\n"
+            "   - Write punchy, conversational South African host commentary adding real perspective and reacting specifically to what happens next.\n"
+            "   - STRICTLY BANNED robotic phrasing: NEVER start or write 'Notice how the key claims around...', 'Analysts break down the danger of...', "
+            "'That wraps the...', or 'weigh both sides'. Sound like a real sharp SA podcast analyst, NOT a dry AI summary!\n\n"
             + act_snips
         )
         schema = {
@@ -2138,24 +2140,24 @@ def _generate_four_bridge_scripts_and_tone(
         safe_title = re.sub(r"\b(?:CLASHES\s+WITH|CLASH)\b", "Speaks On", safe_title, flags=re.I)
     if default_tone == "music_breakdown":
         fb_bridges = [
-            {"role": "intro", "beat_type": "context", "card_heading": "STUDIO BREAKDOWN", "script": f"On {clean_pub}, we unpack the real studio story behind {clean_topic}. Notice the details shared in this opening chapter."},
-            {"role": "mid1", "beat_type": "escalation", "card_heading": "BEHIND THE RECORD", "script": f"That opening setup puts the creative process in focus. Next, listen closely to how the beat and vocal layers came together."},
-            {"role": "mid2", "beat_type": "escalation", "card_heading": "KEY PRODUCTION DETAIL", "script": f"Here is the turning point that separates an ordinary demo from a timeless South African hit record on {clean_pub}."},
-            {"role": "verdict", "beat_type": "resolution", "card_heading": "FINAL VERDICT", "script": f"That wraps the inside story of {clean_topic} on {clean_pub}. What stands out most to you — drop your verdict below."},
+            {"role": "intro", "beat_type": "context", "card_heading": "STUDIO BREAKDOWN", "script": f"Here is the real studio backstory behind {clean_topic} on {clean_pub} — listen closely to how this moment actually started."},
+            {"role": "mid1", "beat_type": "escalation", "card_heading": "BEHIND THE RECORD", "script": f"That opening detail changes how you hear the record — up next, hear how the beat and vocals actually locked in."},
+            {"role": "mid2", "beat_type": "escalation", "card_heading": "KEY PRODUCTION DETAIL", "script": f"Right here is the turning point where a rough studio idea turns into a proper South African anthem on {clean_pub}."},
+            {"role": "verdict", "beat_type": "resolution", "card_heading": "FINAL VERDICT", "script": f"Hearing the full creative process behind {clean_topic} puts everything in perspective — what moment stood out most to you?"},
         ]
     elif default_tone == "inside_story":
         fb_bridges = [
-            {"role": "intro", "beat_type": "context", "card_heading": "THE INSIDE STORY", "script": f"On {clean_pub}, things get candid around {clean_topic}. Here is the full timeline and what this conversation really reveals."},
-            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE TURNING POINT", "script": f"Now watch how the conversation shifts in chapter two as the real context behind {clean_topic} comes straight out."},
-            {"role": "mid2", "beat_type": "escalation", "card_heading": "CLOSER LOOK", "script": f"Pay close attention to this closing stretch — these final remarks frame everything we heard earlier on {clean_pub}."},
-            {"role": "verdict", "beat_type": "resolution", "card_heading": "THE VERDICT", "script": f"That breaks down {clean_topic} from {clean_pub}. Do you see it the same way? Drop your take in the comments."},
+            {"role": "intro", "beat_type": "context", "card_heading": "THE INSIDE STORY", "script": f"Everyone has an opinion on {clean_topic}, so let's play back the exact timeline straight from {clean_pub}."},
+            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE TURNING POINT", "script": f"Wait until you hear what comes next — chapter two brings out the real context everyone missed around {clean_topic}."},
+            {"role": "mid2", "beat_type": "escalation", "card_heading": "CLOSER LOOK", "script": f"Catch the shift in tone right here — these closing remarks tie the entire conversation on {clean_pub} together."},
+            {"role": "verdict", "beat_type": "resolution", "card_heading": "THE VERDICT", "script": f"Once you hear all three parts of {clean_topic}, it hits differently — do you back how this played out?"},
         ]
     else:
         fb_bridges = [
-            {"role": "intro", "beat_type": "context", "card_heading": "SETTING THE STAGE", "script": f"On {clean_pub}, a sharp debate breaks out over {clean_topic}. Watch the opening claims carefully before deciding who has proof."},
-            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE COUNTERCLAIM", "script": f"Notice that opening claim — in chapter two, the pushback sharpens and new details test whether that story holds up."},
-            {"role": "mid2", "beat_type": "escalation", "card_heading": "THE RECEIPTS TEST", "script": f"Now we reach the decisive exchange on {clean_pub}. Compare what gets stated here against what came right before."},
-            {"role": "verdict", "beat_type": "resolution", "card_heading": "YOUR VERDICT", "script": f"That closes the {clean_topic} breakdown on {clean_pub}. Who walked away with the stronger point — comment your verdict."},
+            {"role": "intro", "beat_type": "context", "card_heading": "SETTING THE STAGE", "script": f"Tension is already building on {clean_pub} over {clean_topic} — listen carefully to this opening claim before judging."},
+            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE COUNTERCLAIM", "script": f"Hold on to that opening claim, because chapter two brings sharp pushback and new details that complicate the story."},
+            {"role": "mid2", "beat_type": "escalation", "card_heading": "THE RECEIPTS TEST", "script": f"Now watch this decisive exchange on {clean_pub} and test whether the numbers and timeline actually add up."},
+            {"role": "verdict", "beat_type": "resolution", "card_heading": "YOUR VERDICT", "script": f"You just heard both sides on {clean_topic} — who actually made the stronger case here? Tell us in the comments."},
         ]
     return {
         "tone_profile": default_tone,
@@ -2167,6 +2169,25 @@ def _generate_four_bridge_scripts_and_tone(
         ],
         "bridges": fb_bridges,
     }
+
+
+def _card_punchy_summary(script_text: str, *, max_words: int = 16) -> str:
+    """Distill a commentary bridge script into at most 16 punchy words (~2 card lines)."""
+    clean = re.sub(r"\s+", " ", str(script_text or "")).strip()
+    if not clean:
+        return ""
+    toks = clean.split()
+    if len(toks) <= max_words:
+        return clean
+    first_clause = re.split(r"(?<=[.!?—])\s+", clean, maxsplit=1)[0].strip()
+    fc_toks = first_clause.split()
+    if 6 <= len(fc_toks) <= max_words:
+        return first_clause
+    clipped = toks[:max_words]
+    while len(clipped) > 6 and clipped[-1].casefold().rstrip(".,;:") in {"and", "or", "but", "to", "for", "of", "the", "a", "with", "in", "on"}:
+        clipped.pop()
+    res = " ".join(clipped).rstrip(",;:-—")
+    return res if res.endswith((".", "!", "?")) else f"{res}."
 
 
 def _render_host_commentary_card_png(
@@ -2181,7 +2202,7 @@ def _render_host_commentary_card_png(
     width: int = 1920,
     height: int = 1080,
 ) -> dict[str, Any]:
-    """Render a 16:9 obsidian-gold KlippingSA host commentary card PNG and compliant visual_layout spec."""
+    """Render a 16:9 obsidian-gold KlippingSA host commentary card PNG with >= 80px safe margins on all edges."""
     from PIL import Image, ImageDraw, ImageFont
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -2190,17 +2211,28 @@ def _render_host_commentary_card_png(
     for y_band in range(0, height, 8):
         tone = int(9 + 11 * (y_band / max(1, height)))
         draw.rectangle([0, y_band, width, min(height, y_band + 8)], fill=(tone, tone + 4, tone + 16))
-    sx = max(24, int(round(width * 0.025)))
-    sy = max(90, int(round(height * 0.16)))
-    sw = int(round(width * 0.56))
+    pad_x = max(80, int(round(width * 0.045)))
+    pad_y = max(80, int(round(height * 0.080)))
+    gap_mid = max(24, int(round(width * 0.022)))
+    avail_w = width - (2 * pad_x) - gap_mid
+    sw = int(round(avail_w * 0.56))
     sh = int(round(sw * 9.0 / 16.0))
-    sx -= sx % 2
-    sy -= sy % 2
+    hdr_h = max(56, int(height * 0.082))
+    foot_h = max(36, int(height * 0.046))
+    max_body_h = height - (2 * pad_y) - hdr_h - foot_h - 36
+    if sh > max_body_h:
+        sh = max(180, max_body_h)
+        sw = int(round(sh * 16.0 / 9.0))
+    sx = pad_x - (pad_x % 2)
     sw -= sw % 2
     sh -= sh % 2
-    cx = sx + sw + max(24, int(round(width * 0.02)))
+    sy = pad_y + hdr_h + max(16, int(round(height * 0.02)))
+    sy -= sy % 2
+    cx = sx + sw + gap_mid
+    cx += cx % 2
     cy = sy
-    cw = max(240, width - cx - sx)
+    cw = max(240, (width - pad_x) - cx)
+    cw -= cw % 2
     ch = sh
 
     def _fnt(sz: int, bold: bool = True):
@@ -2213,48 +2245,53 @@ def _render_host_commentary_card_png(
         return ImageFont.load_default(size=sz)
 
     draw.rectangle([0, 0, width, max(8, int(height * 0.008))], fill="#FFD047")
-    hdr_h = max(68, int(height * 0.105))
-    draw.polygon([(0, 0), (int(width * 0.24), 0), (int(width * 0.22), hdr_h), (0, hdr_h)], fill="#FFD047")
-    draw.text((int(width * 0.018), int(hdr_h * 0.22)), "KLIPPING SA", font=_fnt(int(height * 0.046), True), fill="#090D18")
+    badge_w = int(round(width * 0.22))
+    draw.rounded_rectangle([sx, pad_y, sx + badge_w, pad_y + hdr_h], radius=12, fill="#FFD047")
+    draw.text((sx + int(badge_w * 0.08), pad_y + int(hdr_h * 0.22)), "KLIPPING SA", font=_fnt(max(22, int(height * 0.036)), True), fill="#090D18")
     role_badge = {
         "intro": "HOST INTRO",
         "mid1": "CHAPTER 2 BREAK",
         "mid2": "CHAPTER 3 BREAK",
         "verdict": "FINAL VERDICT",
     }.get(role_tag, "HOST ANALYSIS")
-    draw.text((int(width * 0.26), int(hdr_h * 0.20)), f"{role_badge}  •  {str(publisher or 'Mzansi')[:34]}", font=_fnt(int(height * 0.032), True), fill="#FFFFFF")
-    draw.text((int(width * 0.26), int(hdr_h * 0.62)), str(topic_anchor or "")[:64], font=_fnt(int(height * 0.022), False), fill="#A7B5CE")
+    hdr_tx = sx + badge_w + max(22, int(width * 0.02))
+    draw.text((hdr_tx, pad_y + int(hdr_h * 0.14)), f"{role_badge}  •  {str(publisher or 'Mzansi')[:34]}", font=_fnt(max(18, int(height * 0.028)), True), fill="#FFFFFF")
+    draw.text((hdr_tx, pad_y + int(hdr_h * 0.58)), str(topic_anchor or "")[:64], font=_fnt(max(14, int(height * 0.020)), False), fill="#A7B5CE")
 
     draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=22, fill="#111829", outline="#FFD047", width=4)
     draw.rounded_rectangle([sx - 3, sy - 3, sx + sw + 3, sy + sh + 3], radius=12, fill="#0D1422", outline="#32415E", width=3)
 
-    in_x = cx + int(cw * 0.06)
-    in_w = int(cw * 0.88)
-    y_cur = cy + int(ch * 0.07)
-    f_pill = _fnt(max(18, int(height * 0.022)), True)
+    in_x = cx + int(cw * 0.07)
+    in_w = int(cw * 0.86)
+    y_cur = cy + int(ch * 0.10)
+    f_pill = _fnt(max(16, int(height * 0.021)), True)
     pill_w = min(in_w, int(draw.textlength(card_heading, font=f_pill) + 34))
-    pill_h = max(36, int(height * 0.044))
+    pill_h = max(34, int(height * 0.042))
     draw.rounded_rectangle([in_x, y_cur, in_x + pill_w, y_cur + pill_h], radius=10, fill="#FFD047")
     draw.text((in_x + 16, y_cur + int(pill_h * 0.20)), card_heading, font=f_pill, fill="#090D18")
-    y_cur += pill_h + int(ch * 0.06)
+    y_cur += pill_h + int(ch * 0.08)
 
+    card_copy = _card_punchy_summary(script_text, max_words=16)
     f_body = _fnt(max(22, int(height * 0.032)), False)
-    line_h = int(height * 0.046)
+    line_h = int(height * 0.048)
+    wrapped_lines: list[str] = []
     line_buf = ""
-    for tok in str(script_text or "").split():
+    for tok in card_copy.split():
         trial = f"{line_buf} {tok}".strip()
         if line_buf and draw.textlength(trial, font=f_body) > in_w:
-            draw.text((in_x, y_cur), line_buf, font=f_body, fill="#F3F6FC")
-            y_cur += line_h
+            wrapped_lines.append(line_buf)
             line_buf = tok
         else:
             line_buf = trial
     if line_buf:
-        draw.text((in_x, y_cur), line_buf, font=f_body, fill="#F3F6FC")
+        wrapped_lines.append(line_buf)
+    for ln in wrapped_lines[:2]:
+        draw.text((in_x, y_cur), ln, font=f_body, fill="#F3F6FC")
+        y_cur += line_h
 
-    foot_y = sy + sh + max(24, int(height * 0.04))
-    draw.text((sx, foot_y), "KLIPPING SA ANALYST DESK", font=_fnt(max(20, int(height * 0.028)), True), fill="#FFD047")
-    draw.text((cx, foot_y), "WHAT IS YOUR VERDICT? DROP A COMMENT", font=_fnt(max(18, int(height * 0.024)), True), fill="#47D0FF")
+    foot_y = min(height - pad_y - foot_h, sy + sh + max(18, int(height * 0.025)))
+    draw.text((sx, foot_y), "KLIPPING SA ANALYST DESK", font=_fnt(max(18, int(height * 0.025)), True), fill="#FFD047")
+    draw.text((cx, foot_y), "YOUR VERDICT? COMMENT BELOW", font=_fnt(max(16, int(height * 0.022)), True), fill="#47D0FF")
     canvas.save(out_png, "PNG")
     return {
         "enabled": True,
@@ -2322,7 +2359,7 @@ def _synthesize_four_bridge_segments(
             if not wav_path.is_file() or not rec_path.is_file():
                 async def _speak() -> None:
                     await asyncio.wait_for(
-                        edge_tts.Communicate(spoken_tts, voice="en-ZA-LukeNeural").save(str(mp3_path)),
+                        edge_tts.Communicate(spoken_tts, voice="en-ZA-LukeNeural", rate="+10%", pitch="+3Hz").save(str(mp3_path)),
                         timeout=45.0,
                     )
 

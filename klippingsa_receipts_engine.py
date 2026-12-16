@@ -1599,6 +1599,35 @@ def render_receipt_badge_png(label: str, sublabel: str, cache_dir: Path) -> Path
     return out
 
 
+def render_flashback_source_watermark_png(attribution: str, cache_dir: Path) -> Path:
+    """Render a crisp bottom-right attribution pill ('SOURCE: <Publisher/Platform>') for flashback graphics."""
+    raw_attr = re.sub(r"\s+", " ", str(attribution or "")).strip(" •|-:")
+    if not raw_attr:
+        raw_attr = "PUBLIC ARCHIVE"
+    src_txt = f"SOURCE: {_clean_text(raw_attr, 26).upper()}"
+    key = f"v1_fb_src_wm|{src_txt}"
+    out = Path(cache_dir) / "receipts" / f"fb_wm_{abs(hash(key)) & 0xFFFFFFFF:08x}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists() and out.stat().st_size > 0:
+        return out
+
+    w, h = 280, 38
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    f_wm = _load_font(15, bold=True)
+    while int(draw.textlength(src_txt, font=f_wm)) > (w - 28):
+        src_txt = src_txt[:-2].rstrip()
+        if len(src_txt) <= 10:
+            break
+    tw = int(draw.textlength(src_txt, font=f_wm))
+    pill_w = min(w - 4, tw + 24)
+    x0 = w - pill_w - 2
+    draw.rounded_rectangle([x0, 4, x0 + pill_w, h - 4], radius=10, fill=(10, 12, 20, 212), outline=(245, 196, 66, 175), width=2)
+    draw.text((x0 + pill_w // 2, h // 2), src_txt, font=f_wm, fill=(246, 238, 214, 245), anchor="mm")
+    canvas.save(out, "PNG")
+    return out
+
+
 def _trim_pip_clip(
     src_mp4: Path,
     out_mp4: Path,
@@ -1958,11 +1987,16 @@ def _try_verify_video_candidate(
         badge_sub,
         work_dir,
     )
+    wm_attr = str(cand.get("channel") or "").strip() or plat_lbl
+    if plat_lbl and plat_lbl.lower() not in wm_attr.lower():
+        wm_attr = f"{wm_attr} • {plat_lbl}" if wm_attr != plat_lbl else plat_lbl
+    wm_png = render_flashback_source_watermark_png(wm_attr, work_dir)
     return {
         "trigger_time_s": float(req["trigger_time_s"]),
         "duration_s": pip_duration,
         "clip_path": str(final_pip),
         "badge_path": str(badge_png),
+        "source_watermark_path": str(wm_png),
         "display_label": str(req.get("display_label") or "STORY"),
         "is_person": bool(req.get("is_person", False)),
         "source_video_id": cid,
@@ -2279,6 +2313,9 @@ def discover_and_verify_video_receipts(
                         main_frame_hashes=ref_hashes,
                     )
                     if photo_receipt is not None:
+                        p_attr = str(photo_receipt.get("source_channel") or photo_receipt.get("platform") or req.get("display_label") or "WEB ARCHIVE").strip()
+                        if not photo_receipt.get("source_watermark_path"):
+                            photo_receipt["source_watermark_path"] = str(render_flashback_source_watermark_png(p_attr, work_dir))
                         verified.append(photo_receipt)
                         matched_receipt = photo_receipt
 
@@ -2813,6 +2850,35 @@ def render_branded_person_card_png(
     return out
 
 
+def render_flashback_source_watermark_png(attribution: str, cache_dir: Path) -> Path:
+    """Render a crisp bottom-right attribution pill ('SOURCE: <Publisher/Platform>') for flashback graphics."""
+    raw_attr = re.sub(r"\s+", " ", str(attribution or "")).strip(" •|-:")
+    if not raw_attr:
+        raw_attr = "PUBLIC ARCHIVE"
+    src_txt = f"SOURCE: {_clean_text(raw_attr, 26).upper()}"
+    key = f"v1_fb_src_wm|{src_txt}"
+    out = Path(cache_dir) / "receipts" / f"fb_wm_{abs(hash(key)) & 0xFFFFFFFF:08x}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists() and out.stat().st_size > 0:
+        return out
+
+    w, h = 280, 38
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    f_wm = _load_font(15, bold=True)
+    while int(draw.textlength(src_txt, font=f_wm)) > (w - 28):
+        src_txt = src_txt[:-2].rstrip()
+        if len(src_txt) <= 10:
+            break
+    tw = int(draw.textlength(src_txt, font=f_wm))
+    pill_w = min(w - 4, tw + 24)
+    x0 = w - pill_w - 2
+    draw.rounded_rectangle([x0, 4, x0 + pill_w, h - 4], radius=10, fill=(10, 12, 20, 212), outline=(245, 196, 66, 175), width=2)
+    draw.text((x0 + pill_w // 2, h // 2), src_txt, font=f_wm, fill=(246, 238, 214, 245), anchor="mm")
+    canvas.save(out, "PNG")
+    return out
+
+
 def _is_boxy_cutout_alpha(png_path: Path) -> bool:
     """Return True if a sticker cutout PNG has opaque corners or boxy non-transparent silhouette."""
     try:
@@ -2904,6 +2970,35 @@ def render_floating_person_sticker_png(
         width=1,
     )
     draw.text((px0 + pill_w // 2, py0 + pill_h // 2), clean_name, font=f_name, fill=(255, 214, 92, 255), anchor="mm")
+    canvas.save(out, "PNG")
+    return out
+
+
+def render_flashback_source_watermark_png(attribution: str, cache_dir: Path) -> Path:
+    """Render a crisp bottom-right attribution pill ('SOURCE: <Publisher/Platform>') for flashback graphics."""
+    raw_attr = re.sub(r"\s+", " ", str(attribution or "")).strip(" •|-:")
+    if not raw_attr:
+        raw_attr = "PUBLIC ARCHIVE"
+    src_txt = f"SOURCE: {_clean_text(raw_attr, 26).upper()}"
+    key = f"v1_fb_src_wm|{src_txt}"
+    out = Path(cache_dir) / "receipts" / f"fb_wm_{abs(hash(key)) & 0xFFFFFFFF:08x}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists() and out.stat().st_size > 0:
+        return out
+
+    w, h = 280, 38
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    f_wm = _load_font(15, bold=True)
+    while int(draw.textlength(src_txt, font=f_wm)) > (w - 28):
+        src_txt = src_txt[:-2].rstrip()
+        if len(src_txt) <= 10:
+            break
+    tw = int(draw.textlength(src_txt, font=f_wm))
+    pill_w = min(w - 4, tw + 24)
+    x0 = w - pill_w - 2
+    draw.rounded_rectangle([x0, 4, x0 + pill_w, h - 4], radius=10, fill=(10, 12, 20, 212), outline=(245, 196, 66, 175), width=2)
+    draw.text((x0 + pill_w // 2, h // 2), src_txt, font=f_wm, fill=(246, 238, 214, 245), anchor="mm")
     canvas.save(out, "PNG")
     return out
 
