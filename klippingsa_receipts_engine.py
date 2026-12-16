@@ -249,7 +249,7 @@ def _clamp_editorial_plan(
         claim = _clean_text(item.get("claim_summary", ""), 140)
         if not query or not claim:
             continue
-        clean_label = _clean_receipt_display_label(str(item.get("display_label") or "RECEIPT"))
+        clean_label = _clean_receipt_display_label(expand_sa_celeb_aliases(str(item.get("display_label") or "RECEIPT")))
         lbl_key = re.sub(r"[^a-z0-9]+", " ", clean_label.casefold()).strip()
         if lbl_key and lbl_key in seen_labels:
             continue
@@ -257,7 +257,8 @@ def _clamp_editorial_plan(
             t += 18.0
         if t > max_t:
             continue
-        alt_q = _clean_text(item.get("alt_search_query", ""), 96)
+        query = expand_sa_celeb_aliases(query)
+        alt_q = _clean_text(expand_sa_celeb_aliases(item.get("alt_search_query", "")), 96)
         combined_norm = " ".join([clean_label.lower(), alt_q.lower(), query.lower()])
         if any(bad in combined_norm for bad in _TRIVIAL_RECEIPT_BLOCKLIST):
             continue
@@ -292,13 +293,13 @@ def _clamp_editorial_plan(
             continue
         if t < min_t or t > max_t:
             continue
-        person = _clean_text(item.get("person_name", ""), 48)
+        person = _clean_text(expand_sa_celeb_aliases(item.get("person_name", "")), 48)
         norm_person = re.sub(r"[^a-z0-9]+", " ", person.lower()).strip()
         if not norm_person or norm_person in seen_people:
             continue
         if any(abs(t - float(prev["trigger_time_s"])) < 14.0 for prev in cutouts):
             continue
-        query = _clean_text(item.get("search_query") or f"{person} South Africa interview", 96)
+        query = _clean_text(expand_sa_celeb_aliases(item.get("search_query") or f"{person} South Africa interview"), 96)
         dur = max(2.6, min(4.0, float(item.get("duration_s", 3.2) or 3.2)))
         seen_people.add(norm_person)
         cutouts.append(
@@ -469,6 +470,35 @@ _KNOWN_SA_ENTITIES: tuple[str, ...] = (
     "Somizi", "Don Design", "AKA", "Sfiso Ndlovu", "K.O", "Thakgi",
 )
 
+_SA_CELEB_ALIASES: dict[str, str] = {
+    "phori": "DJ Maphorisa",
+    "porry": "DJ Maphorisa",
+    "kabza": "Kabza De Small",
+    "sol": "Sol Phenduka",
+    "thukzin": "Dlala Thukzin",
+    "shebe": "Shebeshxt",
+    "cassper": "Cassper Nyovest",
+    "cyan": "Cyan Boujee",
+    "bonang": "Bonang Matheba",
+    "zinhle": "DJ Zinhle",
+    "tido": "L-Tido",
+    "musa": "Musa Khawula",
+}
+
+
+def expand_sa_celeb_aliases(text: str) -> str:
+    """Expand short SA artist/podcast nicknames (e.g. Phori -> DJ Maphorisa) for image/web discovery."""
+    out = str(text or "").strip()
+    if not out:
+        return ""
+    low = out.casefold()
+    for alias, full in _SA_CELEB_ALIASES.items():
+        if re.search(rf"\b{re.escape(alias)}\b", low) and full.casefold() not in low:
+            out = re.sub(rf"\b{re.escape(alias)}\b", full, out, count=1, flags=re.I)
+            low = out.casefold()
+    return out
+
+
 _NON_ENTITY_PROPER_WORDS = frozenset({
     "the", "this", "that", "how", "why", "when", "what", "with", "from",
     "leads", "explosive", "prison", "behind", "scenes", "podcast", "chill",
@@ -482,6 +512,8 @@ _NON_ENTITY_PROPER_WORDS = frozenset({
     "exposes", "exposed", "breakup", "breaks", "shares", "explains", "reacts",
     "denies", "addresses", "slams", "calls", "clears", "admits", "reveals",
     "confirms", "drops", "truth", "split", "airing", "blasts",
+    "single", "silence", "fridge", "meme", "broken", "heartbreak", "opens",
+    "part", "viral", "exclusive", "rumor", "rumours", "story",
 })
 
 
@@ -804,7 +836,8 @@ def plan_long_editorial_enhancements(
                 for tok in tokens
             ):
                 sent_hits += 1
-        if use_strict_mentions and len(sent_texts) >= 2 and not title_hit and sent_hits < 2:
+        is_investigative_req = str(rr.get("angle_type") or "").strip().lower() in {"contradiction", "backstory", "lore_callback"}
+        if use_strict_mentions and len(sent_texts) >= 2 and not title_hit and sent_hits < 2 and not is_investigative_req:
             print(
                 f"[receipt_gate] dropped_single_mention label={raw_dlbl!r} sent_hits={sent_hits} trig={trig:.1f}s",
                 flush=True,
@@ -820,6 +853,21 @@ def plan_long_editorial_enhancements(
             if any(tok == wclean or (len(tok) >= 4 and tok in wclean) for tok in tokens):
                 if best_spoken is None or abs(float(wt) - trig) < abs(best_spoken - trig):
                     best_spoken = float(wt)
+        if best_spoken is None and (title_hit or is_investigative_req):
+            kw_toks = {
+                t for t in re.findall(r"[a-z0-9]{4,}", f"{rr.get('claim_summary', '')} {rr.get('badge_context', '')} {rr.get('verification_question', '')}".lower())
+                if t not in {"when", "with", "that", "this", "what", "about", "after", "before", "clip", "does", "show", "said", "claim"}
+            } | tokens
+            for wt, ww in timeline:
+                if abs(float(wt) - trig) > 18.0:
+                    continue
+                wclean = re.sub(r"[^a-z0-9]+", "", str(ww).lower())
+                if wclean and any(tok == wclean or (len(tok) >= 4 and tok in wclean) for tok in kw_toks):
+                    if best_spoken is None or abs(float(wt) - trig) < abs(best_spoken - trig):
+                        best_spoken = float(wt)
+            if best_spoken is None:
+                best_spoken = max(4.0, min(max(4.0, safe_dur - 4.0), trig))
+                rr["trigger_time_s"] = round(best_spoken, 2)
         if best_spoken is None:
             if v3_mode:
                 print(
@@ -1950,6 +1998,9 @@ def _try_verify_video_candidate(
     downloader: Callable[[dict[str, Any], Path], Path | None],
     verifier: Callable[[Path, dict[str, Any], dict[str, Any]], dict[str, Any]],
     strict_live: bool = False,
+    allow_yt_thumb_fallback: bool = False,
+    api_key: str = "",
+    photo_verifier: Callable[[Path, dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     if _is_blocked_corporate_candidate(cand):
         return None
@@ -1977,6 +2028,67 @@ def _try_verify_video_candidate(
     slice_path = base_dir / f"cand_{tag}_{idx}_{c_idx}.mp4"
     dl_path = downloader(cand, slice_path)
     if dl_path is None or not Path(dl_path).exists():
+        yt_thumb_allowed = (
+            bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", cid))
+            and (allow_yt_thumb_fallback or os.environ.get("SA_BOT_KLIPPINGSA_YT_THUMB_FALLBACK") == "1")
+        )
+        if yt_thumb_allowed:
+            from klippingsa_web_receipts import encode_photo_receipt_clip
+
+            thumb_img_p: Path | None = None
+            for t_name in ("maxresdefault.jpg", "hqdefault.jpg", "1.jpg", "2.jpg"):
+                t_url = f"https://i.ytimg.com/vi/{cid}/{t_name}"
+                cand_img = _default_fetch_image(t_url, base_dir / f"yt_thumb_{idx}_{cid}_{t_name}")
+                if cand_img is not None and cand_img.is_file():
+                    if main_frame_hashes and is_perceptually_duplicate_media(cand_img, main_frame_hashes):
+                        continue
+                    thumb_img_p = cand_img
+                    break
+            if thumb_img_p is not None:
+                if photo_verifier is not None:
+                    tv_verdict = photo_verifier(thumb_img_p, req, cand) or {}
+                elif strict_live:
+                    tv_verdict = _default_verify_person_image(
+                        thumb_img_p,
+                        str(req.get("display_label") or "STORY"),
+                        str(req.get("verification_question") or req.get("claim_summary") or ""),
+                        api_key=api_key,
+                    )
+                else:
+                    tv_verdict = verifier(thumb_img_p, req, cand) or {}
+                t_match = bool(tv_verdict.get("verified_match", False)) and tv_verdict.get("topic_relevant") is not False
+                try:
+                    t_conf = float(tv_verdict.get("confidence", 0.0) or 0.0)
+                except Exception:
+                    t_conf = 0.0
+                if t_match and t_conf >= max(float(min_confidence or 0.0), 0.80):
+                    pip_dur = max(3.5, min(6.0, float(req.get("duration_s", 4.6) or 4.6)))
+                    kb_mp4 = base_dir / f"yt_kb_{tag}_{idx}_{cid}.mp4"
+                    encoded_kb = encode_photo_receipt_clip(thumb_img_p, kb_mp4, duration_s=pip_dur)
+                    if encoded_kb is not None and Path(encoded_kb).is_file():
+                        raw_sub_k = _clean_badge_sublabel(req, str(cand.get("channel") or cand.get("title") or ""))
+                        badge_png_k = render_receipt_badge_png(str(req.get("display_label") or "STORY"), _clean_text(raw_sub_k, 72), work_dir)
+                        wm_attr_k = f"{str(cand.get('channel') or 'YouTube').strip()} • YOUTUBE"
+                        wm_png_k = render_flashback_source_watermark_png(wm_attr_k, work_dir)
+                        print(f"[receipt_dbg] req={idx} cid={cid} yt_thumb_kb_ok conf={t_conf:.2f}", flush=True)
+                        return {
+                            "trigger_time_s": float(req["trigger_time_s"]),
+                            "duration_s": pip_dur,
+                            "clip_path": str(encoded_kb),
+                            "badge_path": str(badge_png_k),
+                            "source_watermark_path": str(wm_png_k),
+                            "raw_photo_path": str(thumb_img_p),
+                            "display_label": str(req.get("display_label") or "STORY"),
+                            "is_person": bool(req.get("is_person", False)),
+                            "source_video_id": cid,
+                            "source_title": _clean_text(cand.get("title", ""), 80),
+                            "source_channel": _clean_text(cand.get("channel", ""), 48),
+                            "platform": "youtube",
+                            "media_type": "photo_ken_burns",
+                            "confidence": round(t_conf, 3),
+                            "reason": _clean_text(tv_verdict.get("reason", ""), 140),
+                            "verified_match": True,
+                        }
         print(f"[receipt_dbg] req={idx} cid={cid} dl=NONE dur={dur}", flush=True)
         return None
 
@@ -2133,6 +2245,10 @@ def discover_and_verify_video_receipts(
     verifier = verify_fn or (
         lambda sheet, req, cand: _default_verify_receipt(sheet, req, cand, api_key=api_key)
     )
+    use_yt_thumb_fb = (
+        (download_slice_fn is None and not os.environ.get("PYTEST_CURRENT_TEST"))
+        or os.environ.get("SA_BOT_KLIPPINGSA_YT_THUMB_FALLBACK") == "1"
+    )
 
     web_mod = None
     if enable_web_bridge:
@@ -2196,6 +2312,9 @@ def discover_and_verify_video_receipts(
                     downloader=downloader,
                     verifier=verifier,
                     strict_live=(verify_fn is None),
+                    allow_yt_thumb_fallback=use_yt_thumb_fb,
+                    api_key=api_key,
+                    photo_verifier=verify_photo_fn,
                 )
                 if matched_receipt is not None:
                     if req.get("angle_type"):
@@ -2338,6 +2457,9 @@ def discover_and_verify_video_receipts(
                     downloader=downloader,
                     verifier=verifier,
                     strict_live=(verify_fn is None),
+                    allow_yt_thumb_fallback=use_yt_thumb_fb,
+                    api_key=api_key,
+                    photo_verifier=verify_photo_fn,
                 )
                 if matched_receipt is not None:
                     if req.get("angle_type"):
@@ -2598,6 +2720,19 @@ def ensure_transformative_pacing_coverage(
             body_s = _clean_text(ang.get("question") or ang.get("claim_in_clip") or "", 155)
             if head_s and body_s:
                 inv_pool.append((a_t, head_s, body_s))
+            lore_c = _clean_text(ang.get("lore_caption") or "", 120)
+            claim_c = _clean_text(ang.get("claim_in_clip") or "", 155)
+            if lore_c and lore_c.casefold() != body_s.casefold():
+                inv_pool.append(("LORE CALLBACK", head_s, lore_c))
+            elif claim_c and claim_c.casefold() != body_s.casefold():
+                inv_pool.append(("CLAIM VS RECEIPT", head_s, claim_c))
+        for tw in (investigative_dossier.get("verified_tweets") or [])[:3]:
+            if not isinstance(tw, dict):
+                continue
+            tw_auth = _clean_text(tw.get("author") or "SOCIAL REACTION", 24).upper()
+            tw_txt = _clean_text(tw.get("text") or "", 155)
+            if tw_txt:
+                inv_pool.append(("X RECEIPT", tw_auth, tw_txt))
 
     pub_label = ", ".join(str(p).strip() for p in (publishers or []) if str(p).strip()) or "the creators"
     clean_topic = _clean_text(topic_anchor or "the public feud", 64)
@@ -2613,8 +2748,6 @@ def ensure_transformative_pacing_coverage(
 
     def _make_callout(trig_t: float, idx: int) -> dict[str, Any] | None:
         if inv_pool:
-            if idx >= len(inv_pool) and not allow_generic_callouts:
-                return None
             badge, head, body = inv_pool[idx % len(inv_pool)]
             is_inv = True
         elif allow_generic_callouts:

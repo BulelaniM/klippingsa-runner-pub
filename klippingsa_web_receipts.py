@@ -753,14 +753,26 @@ def discover_sa_web_sources(
         query = f"{query} {show_ctx} South Africa".strip()
     claim = str(req.get("claim_summary") or "").strip()
     if not query:
-        return {"video_urls": [], "tweet_urls": [], "photo_urls": []}
+        return {"video_urls": [], "tweet_urls": [], "photo_urls": [], "news_snippets": []}
 
-    social_q = _clean_text(raw_srch_q or query, 64)
-    if lbl_title and lbl_title.casefold() not in social_q.casefold():
-        social_q = _clean_text(f"{lbl_title} {social_q}", 64)
+    _Q_NOISE_RE = re.compile(
+        r"\b(?:single|silence|opens|breaks|broken|heartbreak|fridge|meme|live|drama|truth|story|podcast|chill|episode|exclusive|reacts|explains)\b",
+        re.I,
+    )
+
+    def _de_noise_q(q_txt: str) -> str:
+        cleaned = _Q_NOISE_RE.sub(" ", str(q_txt or ""))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return cleaned if len(cleaned) >= 3 else str(q_txt or "").strip()
+
+    query = _de_noise_q(query)
+    lbl_clean_q = _de_noise_q(lbl_title)
+    social_q = _clean_text(_de_noise_q(raw_srch_q or query), 64)
+    if lbl_clean_q and lbl_clean_q.casefold() not in social_q.casefold():
+        social_q = _clean_text(f"{lbl_clean_q} {social_q}", 64)
     if "south africa" not in social_q.casefold() and "mzansi" not in social_q.casefold() and len(social_q.split()) <= 3:
         social_q = _clean_text(f"{social_q} {show_ctx or 'podcast'} South Africa", 64)
-    wp_q = _clean_text(lbl_title or social_q, 64)
+    wp_q = _clean_text(lbl_clean_q or social_q, 64)
 
     live_defaults = grounded_fn is None and rss_fn is None
     wp_res = (
@@ -875,7 +887,7 @@ def discover_sa_web_sources(
                 html_txt,
                 re.I,
             )
-            desc_txt = html.unescape(m_desc.group(1)) if m_desc else ""
+            desc_txt = html_lib.unescape(m_desc.group(1)) if m_desc else ""
             if desc_txt:
                 _add_snippet(title, source or pub_host, final_url or link, desc_txt, kind_s="article_meta")
             _absorb(

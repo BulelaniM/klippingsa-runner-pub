@@ -738,6 +738,7 @@ def proofread_sa_transcript_words(
     # Deterministic baseline SA spelling & homophone guardrails
     title_low = f"{title} {topic}".casefold()
     protect_ltido = bool(re.search(r"\b(?:l[\s-]*tido|tido|nota|hip[\s-]*hop)\b", title_low))
+    _MALE_SA_ARTISTS = frozenset({"maphorisa", "phori", "porry", "kabza", "zaba", "macg", "sonwabile", "phenduka", "thukzin"})
     for i, row in enumerate(words):
         old = str(row.get("word") or row.get("text") or "").strip()
         if not old:
@@ -747,15 +748,22 @@ def proofread_sa_transcript_words(
             if pat.fullmatch(core):
                 _apply_tok(i, canon)
                 break
+        prev_t = raw_lows[i - 1] if i > 0 else ""
+        nxt_t = raw_lows[i + 1] if i + 1 < len(raw_lows) else ""
         if core.casefold() == "gay" and has_sa_ctx:
-            prev_t = raw_lows[i - 1] if i > 0 else ""
-            nxt_t = raw_lows[i + 1] if i + 1 < len(raw_lows) else ""
             if prev_t in {"ne", "mo", "ya", "hola", "bro", "ntwana", "le", "so"} or nxt_t in {"le", "mo", "wena", "bro", "ntwana", "manje"}:
                 _apply_tok(i, "ke")
         elif not protect_ltido and re.fullmatch(r"l[\s-]*tido", core.casefold()):
             win = set(raw_lows[max(0, i - 6) : min(len(raw_lows), i + 7)])
             if has_sa_ctx or win.intersection({"le", "hola", "ke", "ntwana", "outie", "mfethu", "daar"}):
                 _apply_tok(i, "le outie")
+        elif core.casefold() in {"chai", "chayi"} and nxt_t not in {"tea", "latte", "spiced"}:
+            if has_sa_ctx or prev_t in {"no", "ah", "ey", "eish", "bro", "ya", "ne"} or nxt_t in {"manje", "bro", "mfethu", "wena", "no"}:
+                _apply_tok(i, "hayi")
+        elif core.casefold() == "ibed" and (old.isupper() or has_sa_ctx):
+            _apply_tok(i, "I bet")
+        elif core.casefold() == "she" and prev_t in _MALE_SA_ARTISTS:
+            _apply_tok(i, "he")
 
     # Deterministic joined-token glitch splits + stray mid-clause comma cleanup (runs before LLM step too)
     _MERGED_TOKEN_SPLITS = {
@@ -836,10 +844,12 @@ def proofread_sa_transcript_words(
         f"Title: {title[:120]}\nTopic: {topic[:90]}\n\n"
         "Inspect the indexed Whisper tokens below and return ONLY genuine ASR mishearings to fix:\n"
         "1) Fix SA slang/isiZulu/proper nouns & brands when misheard in English ASR: e.g. 'ke' (NEVER 'gay'!), "
-        "'le outie' (NEVER 'L-Tido' unless actually discussing rapper L-Tido!), 'hola', 'ukuthi', \"As'phuze\", "
-        "'Umbilo', 'Lamontville', 'uSykes', 'Moët', 'LVMH', 'iPlan', 'Dlala Thukzin'.\n"
-        "2) Keep non-English South African phrases as natural transliterated words or skip them cleanly — NEVER insert '[speaking Vernac]' or bracketed placeholder tags.\n"
-        "3) Do NOT rewrite normal spoken English grammar or invent new words — only fix actual ASR errors.\n\n"
+        "'le outie' (NEVER 'L-Tido' unless actually discussing rapper L-Tido!), 'hayi'/'sharp' (NEVER 'chai'!), "
+        "'I bet'/'ebheda' (NEVER 'IBED'!), 'hola', 'ukuthi', \"As'phuze\", "
+        "'Umbilo', 'Lamontville', 'uSykes', 'Moët', 'LVMH', 'iPlan', 'Dlala Thukzin', 'DJ Maphorisa' ('Phori'/'Porry').\n"
+        "2) Male artist pronoun guard: DJ Maphorisa / Phori, Kabza, Zaba, MacG, Sol Phenduka, and Sonwabile are male — fix ASR 'she'/'her' errors back to 'he'/'him'/'his' when directly referring to them.\n"
+        "3) Keep non-English South African phrases as natural transliterated words or skip them cleanly — NEVER insert '[speaking Vernac]' or bracketed placeholder tags.\n"
+        "4) Do NOT rewrite normal spoken English grammar or invent new words — only fix actual ASR errors.\n\n"
         f"TOKENS:\n{numbered[:18000]}"
     )
     schema = {

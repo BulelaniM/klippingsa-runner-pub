@@ -420,6 +420,7 @@ def evaluate_ypp_structural_compliance(
     intervals: list[tuple[float, float]] = []
 
     spoken_commentary = bool(has_spoken_commentary)
+    seg_cursor = 0.0
     for seg in (segments or ()):
         if not isinstance(seg, dict):
             continue
@@ -428,10 +429,30 @@ def evaluate_ypp_structural_compliance(
         os_t = seg.get("output_start")
         oe_t = seg.get("output_end")
         if isinstance(os_t, (int, float)) and isinstance(oe_t, (int, float)) and float(oe_t) > float(os_t):
+            s_cur, e_cur = float(os_t), float(oe_t)
+            seg_cursor = max(seg_cursor, e_cur)
+        else:
+            seg_d = 0.0
+            n_p = seg.get("narration_path")
+            if n_p and Path(str(n_p)).is_file():
+                try:
+                    import wave
+                    with wave.open(str(n_p), "rb") as _wf:
+                        seg_d = float(_wf.getnframes()) / max(1.0, float(_wf.getframerate()))
+                except Exception:
+                    seg_d = 0.0
+            if seg_d <= 0.1:
+                try:
+                    seg_d = max(0.0, float(seg.get("source_end") or 0.0) - float(seg.get("source_start") or 0.0))
+                except (TypeError, ValueError):
+                    seg_d = 0.0
+            s_cur, e_cur = seg_cursor, min(dur, seg_cursor + seg_d)
+            seg_cursor = e_cur
+        if e_cur > s_cur:
             # Boundary transitions (cold open / act switches) act as structural visual breaks
-            intervals.append((max(0.0, float(os_t)), min(dur, float(os_t) + 2.0)))
-            if seg.get("narration_path"):
-                intervals.append((max(0.0, float(os_t)), min(dur, float(oe_t))))
+            intervals.append((max(0.0, s_cur), min(dur, s_cur + 2.0)))
+            if seg.get("narration_path") or seg.get("is_commentary_bridge"):
+                intervals.append((max(0.0, s_cur), min(dur, e_cur)))
 
     for vr in (video_receipts or ()):
         if not isinstance(vr, dict):

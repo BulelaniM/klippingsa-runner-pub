@@ -787,11 +787,13 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                             text = f"{{\\an8\\fs{int(h * .025)}\\bord4\\pos({w // 2},{int(h * .09)})}}{label}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(label_end)},Label,,0,0,0,,{text}"))
                     if smart_captions:
+                        thesis_wrapped = ""
                         if thesis_raw:
                             thesis_end = min(output_end, output_start + 3.6)
                             thesis_y = max(210, int(h * 0.118))
                             thesis_sz = max(30, int(h * 0.017))
-                            thesis_txt = f"{{\\an8\\fs{thesis_sz}\\1c&H0047D0FF&\\pos({w // 2},{thesis_y})\\fad(100,220)}}{thesis_raw.upper()}"
+                            thesis_wrapped = _wrap_headline(thesis_raw.upper(), max_line=40, max_total=52)
+                            thesis_txt = f"{{\\an8\\fs{thesis_sz}\\1c&H0047D0FF&\\pos({w // 2},{thesis_y})\\fad(100,220)}}{thesis_wrapped}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(thesis_end)},Hook,,0,0,0,,{thesis_txt}"))
                         raw_headline = str(project.get("clip_headline") or "")
                         headline = _wrap_headline(
@@ -801,7 +803,11 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                         )
                         if headline and (not thesis_raw or headline.replace("\n", " ").casefold() not in thesis_raw.casefold()):
                             head_end = min(output_end, output_start + (2.4 if viral_style else 3.5))
-                            head_y = max(276, int(h * .165)) if thesis_raw else int(h * (.132 if viral_style else .125))
+                            head_y = (
+                                (max(304, int(h * .182)) if "\\N" in thesis_wrapped else max(276, int(h * .165)))
+                                if thesis_raw
+                                else int(h * (.132 if viral_style else .125))
+                            )
                             fade_tag = "\\fad(100,220)" if viral_style else ""
                             head_text = f"{{\\an8\\pos({w // 2},{head_y}){fade_tag}}}{headline}"
                             events.append((output_start, 1, f"Dialogue: 1,{_time(output_start)},{_time(head_end)},Hook,,0,0,0,,{head_text}"))

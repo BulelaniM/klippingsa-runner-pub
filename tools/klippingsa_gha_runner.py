@@ -1138,6 +1138,10 @@ def _resolve_short_display_publisher(publisher: str, title_ctx: str = "") -> str
     pub = re.sub(r"\s+", " ", str(publisher or "")).strip() or "KlippingSA"
     if pub.casefold() in {"macg", "podcast and chill", "podcast and chill with macg", "podcast and chill network"}:
         low = str(title_ctx or "").casefold()
+        if re.search(r"\b(?:music\s+pulse|zaba|dlala\s+thukzin)\b", low) and "music pulse" in low:
+            return "Music Pulse"
+        if re.search(r"\b(?:chillers\s+punch)\b", low):
+            return "Chillers Punch"
         if re.search(r"\b(?:spreading\s+humours|seemo|yanda|mohau|kelvin\s+shayi|shabba)\b", low):
             return "Spreading Humours"
         if re.search(r"\b(?:read\s+the\s+room|somizi)\b", low):
@@ -1393,7 +1397,7 @@ def _append_short_verdict_outro_card(
 
         p_cat = None
         if body_dur_s >= 2.0:
-            xf_off = round(max(0.2, body_dur_s - 0.18), 3)
+            xf_off = round(body_dur_s + 0.17, 3)
             p_cat = subprocess.run(
                 [
                     ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
@@ -1401,10 +1405,11 @@ def _append_short_verdict_outro_card(
                     "-i", str(card_mp4),
                     "-filter_complex",
                     (
-                        f"[0:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[bv];"
+                        f"[0:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=0.35[bv];"
                         f"[1:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[cv];"
+                        f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=pad_dur=0.35[ba];"
                         f"[bv][cv]xfade=transition=fade:duration=0.18:offset={xf_off:.3f},format=yuv420p[vfin];"
-                        f"[0:a][1:a]acrossfade=d=0.18:c1=tri:c2=tri[afin]"
+                        f"[ba][1:a]acrossfade=d=0.18:c1=tri:c2=tri[afin]"
                     ),
                     "-map", "[vfin]", "-map", "[afin]",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
@@ -2206,8 +2211,27 @@ def _attach_short_investigative_receipts(
         max_receipts_override=2,
         max_cutouts_override=2,
     ) or {}
-    reqs = [{**r, "show_context": r.get("show_context") or publisher} for r in (ed.get("receipt_requests") or []) if isinstance(r, dict)]
-    p_reqs = [{**p, "show_context": p.get("show_context") or publisher} for p in (ed.get("person_requests") or []) if isinstance(p, dict)]
+    reqs = [
+        {
+            **r,
+            "display_label": re_eng.expand_sa_celeb_aliases(str(r.get("display_label") or "")).upper() or r.get("display_label"),
+            "search_query": re_eng.expand_sa_celeb_aliases(str(r.get("search_query") or "")),
+            "alt_search_query": re_eng.expand_sa_celeb_aliases(str(r.get("alt_search_query") or "")),
+            "show_context": r.get("show_context") or publisher,
+        }
+        for r in (ed.get("receipt_requests") or [])
+        if isinstance(r, dict)
+    ]
+    p_reqs = [
+        {
+            **p,
+            "person_name": re_eng.expand_sa_celeb_aliases(str(p.get("person_name") or p.get("name") or "")),
+            "search_query": re_eng.expand_sa_celeb_aliases(str(p.get("search_query") or "")),
+            "show_context": p.get("show_context") or publisher,
+        }
+        for p in (ed.get("person_requests") or [])
+        if isinstance(p, dict)
+    ]
 
     cards_out: list[dict[str, Any]] = []
     discoverer = discover_fn or (
@@ -2457,7 +2481,10 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                 source_title=str(src0.get("public_title") or ""),
                             )
                             p.setdefault("short_editorial_thesis", framing["short_editorial_thesis"])
-                            p.setdefault("short_debate_prompt", framing["short_debate_prompt"])
+                            if os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") == "1":
+                                p.pop("short_debate_prompt", None)
+                            else:
+                                p.setdefault("short_debate_prompt", framing["short_debate_prompt"])
                             p.setdefault("short_mid_callout", framing["short_mid_callout"])
                             segs_p = p.get("segments") or []
                             if isinstance(tr_words_raw, list) and segs_p and isinstance(segs_p[0], dict):
@@ -2509,7 +2536,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                     api_key=gem_key_boot,
                                 )
                             except Exception as sr_exc:
-                                print(f"[cloud] short_receipts_skip vid={vid} err={type(sr_exc).__name__}", flush=True)
+                                print(f"[cloud] short_receipts_skip vid={vid} err={type(sr_exc).__name__}: {str(sr_exc)[:180]}", flush=True)
                 return story_first.run(
                     root,
                     manifest=manifest,

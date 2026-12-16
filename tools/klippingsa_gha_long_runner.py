@@ -1731,6 +1731,8 @@ def _synthesize_lwazi_voice_wav(
     import wave
     from klippingsa_source_dialogue import apply_sa_tts_pronunciation
 
+    nar_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
     txt_sha = hashlib.sha256(text_line.encode("utf-8")).hexdigest()
     wav_path = nar_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.lwazi.wav"
     rec_path = wav_path.with_suffix(".receipt.json")
@@ -1768,7 +1770,7 @@ def _synthesize_lwazi_voice_wav(
                 }
                 raw_tts, _m_tts, _k_tts = klippingsa_gemini_pool.generate_content(
                     payload,
-                    model="gemini-2.5-flash-preview-tts",
+                    models=("gemini-2.5-flash-preview-tts",),
                     primary_key=keys[0],
                     timeout=45.0,
                 )
@@ -1919,6 +1921,7 @@ def _synthesize_lwazi_voice_wav(
             "duration_seconds": round(dur_s, 4),
         }
     rec_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    print(f"[cloud-long] lwazi_tts_ok role={role_tag} stage1={stage1_engine} final={final_engine} dur={dur_s:.2f}s", flush=True)
     return wav_path, wav_sha, rec_path, base._file_sha(rec_path), receipt, dur_s
 
 
@@ -2304,13 +2307,13 @@ def _generate_four_bridge_scripts_and_tone(
             "   STRICT TONE ACCURACY: NEVER label a respectful studio story or music breakdown as 'clash' or 'EXPOSES' when the speaker is complimentary!\n"
             "2) tone_accurate_title: sharp third-person KlippingSA title (<= 74 chars, NO #Shorts, NO '| ShowName' suffix). "
             "Match actual tone (e.g. if complimentary music story: `Zaba Opens Up On Dlala Thukzin's Hit 'iPlan'`, NEVER fake 'EXPOSES'!).\n"
-            "3) chapter_titles: array of 3 crisp chapter titles (3-6 words each) matching Act 1, Act 2, and Act 3.\n"
+            "3) chapter_titles: array of 3 sharp, investigative chapter titles (3-6 words each) tied to specific people, contradictions, or lore moments in Act 1, Act 2, and Act 3 (NEVER generic 'Inside The Story' or 'The Closing Takeaway').\n"
             "4) bridges: array of EXACTLY 4 Lwazi commentary bridge objects in order: role='intro', role='mid1', role='mid2', role='verdict'.\n"
             "   - Each bridge MUST have card_heading (2-5 uppercase words, <= 30 chars) AND script (20-30 spoken words = ~8-12s read time).\n"
             "   - INVESTIGATIVE JOURNALISM MANDATE: Do NOT write passive clip summaries! Expose contradictions, investigate WHY the breakup/drama happened, "
             "and explicitly tie verified lore callbacks/receipts/tweets from the Investigative Dossier straight into Lwazi's narration (e.g., calling back a past 'Rizz Master' clip or X post).\n"
             "   - STRICTLY BANNED robotic phrasing: NEVER write 'Notice how the key claims around...', 'Analysts break down the danger of...', "
-            "'That wraps the...', or 'weigh both sides'. Sound like Lwazi talking straight to SA YouTube viewers!\n\n"
+            "'The guy makes it clear...', 'LOVE RELATIONSHIPS ARE TOUGH', 'That wraps the...', or 'weigh both sides'. Sound like Lwazi talking straight to SA YouTube viewers!\n\n"
             + act_snips
             + dossier_block
         )
@@ -2398,6 +2401,9 @@ def _generate_four_bridge_scripts_and_tone(
     if default_tone in {"inside_story", "music_breakdown"} and re.search(r"\b(?:exposes?|clash(?:es)?|destroys?|attacks?)\b", safe_title, re.I):
         safe_title = re.sub(r"\b(?:EXPOSES|exposes)\b", "Opens Up On", safe_title)
         safe_title = re.sub(r"\b(?:CLASHES\s+WITH|CLASH)\b", "Speaks On", safe_title, flags=re.I)
+    inv_ang0 = (investigative_dossier.get("angles") or [{}])[0] if isinstance(investigative_dossier, dict) else {}
+    inv_q0 = str(inv_ang0.get("question") or "").strip() if isinstance(inv_ang0, dict) else ""
+    inv_lore0 = str(inv_ang0.get("lore_caption") or "").strip() if isinstance(inv_ang0, dict) else ""
     if default_tone == "music_breakdown":
         fb_bridges = [
             {"role": "intro", "beat_type": "context", "card_heading": "STUDIO BREAKDOWN", "script": f"Here is the real studio backstory behind {clean_topic} on {clean_pub} — listen closely to how this moment actually started."},
@@ -2406,26 +2412,36 @@ def _generate_four_bridge_scripts_and_tone(
             {"role": "verdict", "beat_type": "resolution", "card_heading": "FINAL VERDICT", "script": f"Hearing the full creative process behind {clean_topic} puts everything in perspective — what moment stood out most to you?"},
         ]
     elif default_tone == "inside_story":
+        mid1_script = (
+            f"Wait until you hear what comes next — {inv_q0}"
+            if inv_q0
+            else f"Wait until you hear what comes next — chapter two brings out the real context everyone missed around {clean_topic}."
+        )
+        mid2_script = (
+            f"Hold that thought against {inv_lore0} — listen to how the timeline shifts in these closing remarks on {clean_pub}."
+            if inv_lore0
+            else f"Catch the shift in tone right here — these closing remarks tie the entire conversation on {clean_pub} together."
+        )
         fb_bridges = [
-            {"role": "intro", "beat_type": "context", "card_heading": "THE INSIDE STORY", "script": f"Everyone has an opinion on {clean_topic}, so let's play back the exact timeline straight from {clean_pub}."},
-            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE TURNING POINT", "script": f"Wait until you hear what comes next — chapter two brings out the real context everyone missed around {clean_topic}."},
-            {"role": "mid2", "beat_type": "escalation", "card_heading": "CLOSER LOOK", "script": f"Catch the shift in tone right here — these closing remarks tie the entire conversation on {clean_pub} together."},
+            {"role": "intro", "beat_type": "context", "card_heading": "THE REAL TIMELINE", "script": f"Everyone has an opinion on {clean_topic}, so let's play back the exact timeline straight from {clean_pub}."},
+            {"role": "mid1", "beat_type": "escalation", "card_heading": "UNANSWERED QUESTION", "script": mid1_script},
+            {"role": "mid2", "beat_type": "escalation", "card_heading": "RECEIPTS CHECK", "script": mid2_script},
             {"role": "verdict", "beat_type": "resolution", "card_heading": "THE VERDICT", "script": f"Once you hear all three parts of {clean_topic}, it hits differently — do you back how this played out?"},
         ]
     else:
         fb_bridges = [
             {"role": "intro", "beat_type": "context", "card_heading": "SETTING THE STAGE", "script": f"Tension is already building on {clean_pub} over {clean_topic} — listen carefully to this opening claim before judging."},
-            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE COUNTERCLAIM", "script": f"Hold on to that opening claim, because chapter two brings sharp pushback and new details that complicate the story."},
-            {"role": "mid2", "beat_type": "escalation", "card_heading": "THE RECEIPTS TEST", "script": f"Now watch this decisive exchange on {clean_pub} and test whether the numbers and timeline actually add up."},
+            {"role": "mid1", "beat_type": "escalation", "card_heading": "THE COUNTERCLAIM", "script": inv_q0 or "Hold on to that opening claim, because chapter two brings sharp pushback and new details that complicate the story."},
+            {"role": "mid2", "beat_type": "escalation", "card_heading": "THE RECEIPTS TEST", "script": f"Now watch this decisive exchange on {clean_pub} and test whether the timeline and receipts actually add up."},
             {"role": "verdict", "beat_type": "resolution", "card_heading": "YOUR VERDICT", "script": f"You just heard both sides on {clean_topic} — who actually made the stronger case here? Tell us in the comments."},
         ]
     return {
         "tone_profile": default_tone,
         "tone_accurate_title": safe_title or video_title,
         "chapter_titles": [
-            f"Act 1: {clean_topic[:26]} Setup",
-            f"Act 2: Inside The Story",
-            f"Act 3: The Closing Takeaway",
+            f"1. {clean_topic[:28]}: The Claim",
+            f"2. {(inv_lore0 or clean_topic)[:28]} Check",
+            f"3. The Unanswered Question",
         ],
         "bridges": fb_bridges,
     }
@@ -3929,7 +3945,7 @@ def _select_long_passage(
             "   - end_sentence_idx MUST finish on a clean, decisive completed thought or punchline ending with '.', '!', or '?' (NEVER 'I mean, I have the—' or dangling unfinished sentences!).\n"
             "2) cold_open_sentence_indices: select 1 to 3 CONSECUTIVE sentences (4.8s to 7.4s) strictly from the CLIMAX REACTION zone (60%-88% of the clip, NEVER the very first 5s opening line or final 15s punchline) picking the SINGLE loudest, highest-stakes accusation, argument, or confrontational clash ending at a clean vocal pause (>=0.14s clean lead and tail breathing room so words never clip). STRICTLY FORBIDDEN: mild conversational meta-talk ('No, but I\\'m just saying...', 'you are framing the fact...'), stuttering false starts ('I- I\\'m...', 'The- the...'), mid-laugh cuts, filler openers ('Um...', 'Like...', 'Yeah...'), calm setup questions ('dating in our lobby', 'What\\'s the age of younger?', 'What\\'s a ...?', 'How do you spell ...?'), or spoiling the closing punchline.\n"
             "3) emphasis_quotes: 3 or 4 short VERBATIM 3 to 6 word peak-drama quotes copied word-for-word from inside [start_sentence_idx .. end_sentence_idx] for bold mid-episode emphasis subtitles.\n"
-            "4) thumbnail_quote: ONE ultra-punchy 2 to 4 word VERBATIM or tight shock hook copied word-for-word from inside [start_sentence_idx .. end_sentence_idx] MATCHING THE ACTUAL SPEAKERS AND MAIN FEUD ON CAMERA WITH SPECIFIC STAKES, NUMBERS, OR SHOCK (prefer 3 words, preserve `?` or `!`; e.g., 'YOU\\'RE JUST 36?!', 'NO MYZTRO MONEY!') — NEVER generic advice like 'SORT YOUR LIFE OUT' or 'FIGURE IT OUT'! Also provide thumbnail_badge: 2 uppercase words (optional metadata).\n"
+            "4) thumbnail_quote: ONE ultra-punchy 2 to 4 word VERBATIM or tight shock hook copied word-for-word from inside [start_sentence_idx .. end_sentence_idx] MATCHING THE ACTUAL SPEAKERS AND MAIN FEUD ON CAMERA WITH SPECIFIC STAKES, NUMBERS, OR SHOCK (prefer 3 words, preserve `?` or `!`; e.g., 'YOU\\'RE JUST 36?!', 'NO MYZTRO MONEY!') — NEVER generic relationship clichés or advice like 'SORT YOUR LIFE OUT', 'FIGURE IT OUT', 'LOVE RELATIONSHIPS ARE TOUGH', or 'THE GUY MAKES IT CLEAR'! Also provide thumbnail_badge: 2 uppercase words (optional metadata).\n"
             "5) video_title: PROVEN KLIPPINGSA / CLIPPED-SA FORMULA ONLY — ALWAYS structure as `<Named SA Star/Show A> <ALL-CAPS ACTION VERB: EXPOSES / CALLS OUT / RESPONDS TO / CLAPS BACK AT / GRILLS / VS> <Person B / Scandal> | \"SHORT QUOTE\"` (e.g., `Naqueeda EXPOSES Cyan Boujee | \"I Was Attacked\"`, `Domingos EXPOSES SASMA Awards | \"CAMPAIGN STRATEGY\"`, `L-Tido CALLS OUT Fake Blessers | \"36 & BROKE\"`). SPEAKER-ROLE DIRECTION CHECK: NEVER invert who is grilling whom — only write `<A> GRILLS <B>` if A is actively interrogating/accusing B (if B/hosts grill A, write `<B> GRILLS <A>` or `Hosts CONFRONT <A>`!). STRICTLY FORBIDDEN: first-person pronouns (`Why I Have...`, `My Story...`), essay/lecture headers (`Why You Pay...`, `Why Spoiling...`, `How To...`), and unknown clip-channel suffixes (`| Rewind Streams RSA`); ALSO FORBIDDEN: writing '(ft. <Celebrity>)' or 'with <Celebrity>' unless that celebrity is physically an in-studio guest on camera, and NEVER mention MacG unless MacG is on screen or speaking — credit sub-show (`Spreading Humours`, `Read The Room`) when visible!; ONLY mask genuine profanity like F*CK/B*TCH — NEVER put `*` inside SA slang like Gudzumela or popayi; max 74 chars, NEVER cut mid-word, NO #Shorts tag).\n"
             "6) on_screen_show_name: exact show/podcast name visibly shown on the set banner/logo in keyframes (e.g. 'New Gen Podcast'), or '' if same as publisher.\n"
             f"7) context_cards: {card_rule}, ONLY for genuine SA Vernacular / Township Slang (e.g., Gudzumela, Mkhaba, Popayi, NSFAS) using `badge_tag='SLANG GUIDE'`, `headline`, ONE crisp 10-18 word `body`, `trigger_sentence_idx`. STRICTLY FORBIDDEN: explaining self-explanatory English jokes or puns (NEVER emit cards for 'STARTUP GUDZUMELA', 'FAKE BLESSER', etc.)! Define slang STRICTLY from how the speakers explain/use it.\n"
@@ -6435,7 +6451,7 @@ def execute_long_cloud_cycle(
                         topic_anchor=str(passage.get("topic_anchor") or ""),
                         publishers=[display_publisher],
                         work_dir=rc_dir,
-                        max_gap_s=30.0,
+                        max_gap_s=26.0,
                         investigative_dossier=investigative_dossier,
                         allow_generic_callouts=not v3_masterclass,
                     )
@@ -6615,7 +6631,7 @@ def execute_long_cloud_cycle(
                     emphasis_zoom_windows=manifest.get("emphasis_zoom_windows") or [],
                     segments=project_cfg.get("segments") or [],
                     has_spoken_commentary=has_spoken_commentary,
-                    max_uninterrupted_s=38.0,
+                    max_uninterrupted_s=30.0 if v3_masterclass else 38.0,
                     min_transformative_overlays=2,
                 )
                 print(
