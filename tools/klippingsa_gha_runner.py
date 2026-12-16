@@ -656,11 +656,12 @@ def _discover_queued_candidates(
         title = str(meta.get("public_title") or "").strip()
         pub_cid = str(meta.get("channel_id") or meta.get("publisher_id") or "").strip()
         pub_name = str(meta.get("publisher") or "").strip()
+        is_seed = bool(seed_video_id and vid == seed_video_id)
         if (
             not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
             or not mp4_path.is_file()
             or vid in seen_vids
-            or url in seen_urls
+            or (not is_seed and url in seen_urls)
             or pub_cid in BLOCKED_CHANNEL_IDS
             or pub_name.casefold() in BLOCKED_PUBLISHERS
             or is_corporate_copyright_source(pub_name, title, pub_cid)
@@ -668,11 +669,11 @@ def _discover_queued_candidates(
             or (title and is_ypp_unsafe_topic(title))
             or (title and _is_off_niche_title(title))
             or (title and _NON_CLIP_TRENDING_RE.search(title))
-            or (title and title.casefold() in seen_titles)
+            or (not is_seed and title and title.casefold() in seen_titles)
         ):
             continue
         pub_at_q = str(meta.get("published_at") or "").strip()
-        if pub_at_q:
+        if pub_at_q and not is_seed:
             try:
                 q_age_days = (dt.datetime.now(dt.timezone.utc).timestamp() - dt.datetime.fromisoformat(pub_at_q.replace("Z", "+00:00")).timestamp()) / 86400.0
                 if q_age_days > 10.0:
@@ -2370,6 +2371,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
         seen_titles=seen_titles,
         seed_video_id=seed_video_id,
     )
+    need_seed_fresh = bool(seed_video_id and not any(c["vid"] == seed_video_id for c in queued))
     live = (
         _discover_fresh_candidates(
             yt,
@@ -2378,7 +2380,7 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
             seed_video_id=seed_video_id,
             max_candidates=18,
         )
-        if has_cookies or not queued
+        if has_cookies or not queued or need_seed_fresh
         else []
     )
     primary, backup = (live, queued) if has_cookies else (queued, live)
