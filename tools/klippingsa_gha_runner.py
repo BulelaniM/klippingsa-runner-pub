@@ -318,6 +318,234 @@ class _CloudStorage:
         return self
 
 
+def _resolve_kaggle_auth_headers() -> dict[str, str]:
+    import base64
+
+    token = str(os.environ.get("KAGGLE_API_TOKEN") or "").strip()
+    user = str(os.environ.get("KAGGLE_USERNAME") or "").strip()
+    key = str(os.environ.get("KAGGLE_KEY") or "").strip()
+    cfg_dir = Path(os.environ.get("KAGGLE_CONFIG_DIR") or (Path.home() / ".kaggle"))
+    if not token:
+        tok_file = cfg_dir / "access_token"
+        if tok_file.is_file():
+            try:
+                token = tok_file.read_text(encoding="utf-8").strip()
+            except Exception:
+                token = ""
+    if not token and not (user and key):
+        cfg_file = cfg_dir / "kaggle.json"
+        if cfg_file.is_file():
+            try:
+                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict):
+                    user = str(raw_cfg.get("username") or "").strip()
+                    key = str(raw_cfg.get("key") or "").strip()
+            except Exception:
+                pass
+    if token and (token.startswith("KGAT_") or not user):
+        return {"Authorization": f"Bearer {token}"}
+    if user and (key or token):
+        cred = base64.b64encode(f"{user}:{key or token}".encode("utf-8")).decode("ascii")
+        return {"Authorization": f"Basic {cred}"}
+    return {}
+
+
+def _list_kaggle_dataset_files(dataset_id: str, kaggle_bin: str) -> list[str]:
+    import csv
+    import io
+    import urllib.parse
+    import urllib.request
+
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add_path(raw: str) -> None:
+        clean = str(raw or "").strip().lstrip("/").replace("\\", "/")
+        if clean and clean not in seen and ".." not in Path(clean).parts:
+            seen.add(clean)
+            files.append(clean)
+
+    if "/" in dataset_id:
+        owner, slug = dataset_id.split("/", 1)
+        headers = _resolve_kaggle_auth_headers()
+        page_token = ""
+        try:
+            for _ in range(50):
+                url = f"https://www.kaggle.com/api/v1/datasets/list/{urllib.parse.quote(owner)}/{urllib.parse.quote(slug)}?page_size=200"
+                if page_token:
+                    url += f"&page_token={urllib.parse.quote(page_token)}"
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(payload, list):
+                    for item in payload:
+                        if isinstance(item, dict):
+                            _add_path(str(item.get("ref") or item.get("name") or item.get("fileName") or ""))
+                        elif isinstance(item, str):
+                            _add_path(item)
+                    break
+                if isinstance(payload, dict):
+                    rows = payload.get("datasetFiles") or payload.get("files") or []
+                    for item in rows:
+                        if isinstance(item, dict):
+                            _add_path(str(item.get("ref") or item.get("name") or item.get("fileName") or ""))
+                    page_token = str(payload.get("nextPageToken") or "").strip()
+                    if not page_token:
+                        break
+                else:
+                    break
+            if files:
+                return files
+        except Exception as list_exc:
+            print(f"[cloud] kaggle REST file list fallback to CLI ({type(list_exc).__name__})", flush=True)
+
+    cli_page_token = ""
+    for _ in range(50):
+        cmd = [kaggle_bin, "datasets", "files", "-v", "--page-size", "200"]
+        if cli_page_token:
+            cmd.extend(["--page-token", cli_page_token])
+        cmd.append(dataset_id)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            err_f = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError(f"Kaggle dataset file listing failed (rc={proc.returncode}): {err_f}")
+        next_tok_found = ""
+        raw_lines: list[str] = []
+        for ln in (proc.stdout or "").splitlines():
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            m_npt = re.match(r"^Next\s+Page\s+Token\s*[=:]\s*(\S+)", s_ln, re.I)
+            if m_npt:
+                cand_tok = m_npt.group(1).strip()
+                if cand_tok.lower() not in {"none", "null"}:
+                    next_tok_found = cand_tok
+                continue
+            raw_lines.append(ln)
+        if raw_lines and "," in raw_lines[0]:
+            reader = csv.DictReader(io.StringIO("\n".join(raw_lines)))
+            for row in reader:
+                _add_path(str(row.get("name") or row.get("ref") or ""))
+        else:
+            for ln in raw_lines:
+                parts = ln.strip().split()
+                if not parts:
+                    continue
+                cand = parts[0].strip()
+                if cand.lower() in {"name", "ref"} or set(cand) <= {"-", "="}:
+                    continue
+                _add_path(cand)
+        if not next_tok_found or next_tok_found == cli_page_token:
+            break
+        cli_page_token = next_tok_found
+    return files
+
+
+def _download_kaggle_dataset_per_file(dataset_id: str, persist: Path, kaggle_bin: str) -> int:
+    import concurrent.futures
+    import zipfile
+
+    file_list = _list_kaggle_dataset_files(dataset_id, kaggle_bin)
+    if not file_list:
+        raise RuntimeError(f"Kaggle dataset {dataset_id} returned 0 files during per-file fallback")
+
+    persist_res = persist.resolve()
+    for rel_path in file_list:
+        dp = (persist / rel_path).resolve()
+        if persist_res in dp.parents:
+            dp.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_root = persist / ".kaggle_tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    failed_details: list[str] = []
+
+    def _dl_one(idx: int, rel_path: str) -> tuple[bool, str]:
+        dest_path = (persist / rel_path).resolve()
+        if persist_res not in dest_path.parents:
+            return False, f"{rel_path}: outside persist root"
+        tmp_fdir = tmp_root / f"f_{idx}"
+        try:
+            proc_f = None
+            last_err = ""
+            backoffs = (2, 5)
+            for tries in range(3):
+                shutil.rmtree(tmp_fdir, ignore_errors=True)
+                tmp_fdir.mkdir(parents=True, exist_ok=True)
+                proc_f = subprocess.run(
+                    [kaggle_bin, "datasets", "download", "-d", dataset_id, "-f", rel_path, "-p", str(tmp_fdir), "--force"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if proc_f.returncode == 0:
+                    break
+                last_err = f"rc={proc_f.returncode} {(proc_f.stderr or proc_f.stdout or '').strip()[:240]}"
+                if tries < 2:
+                    time.sleep(backoffs[tries])
+            if proc_f is None or proc_f.returncode != 0:
+                return False, f"{rel_path}: {last_err or 'subprocess_failed'}"
+            dl_candidates = [p for p in tmp_fdir.rglob("*") if p.is_file()]
+            if not dl_candidates:
+                return False, f"{rel_path}: rc=0 no_downloaded_file"
+            base_name = Path(rel_path).name
+            dl_file = next(
+                (p for p in dl_candidates if p.name in {base_name, f"{base_name}.zip"}),
+                dl_candidates[0],
+            )
+            if not rel_path.lower().endswith(".zip") and dl_file.suffix.lower() == ".zip" and zipfile.is_zipfile(dl_file):
+                with zipfile.ZipFile(dl_file, "r") as zf:
+                    members = [m for m in zf.infolist() if not m.is_dir()]
+                    if not members:
+                        return False, f"{rel_path}: empty_zip"
+                    picked = next(
+                        (m for m in members if m.filename.replace("\\", "/").lstrip("/") in {rel_path, base_name}),
+                        members[0],
+                    )
+                    with zf.open(picked, "r") as src_f, open(dest_path, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+            else:
+                if dest_path.exists():
+                    dest_path.unlink()
+                shutil.move(str(dl_file), str(dest_path))
+            if not dest_path.is_file():
+                return False, f"{rel_path}: dest_missing_after_move"
+            return True, ""
+        except Exception as exc:
+            return False, f"{rel_path}: {type(exc).__name__}: {exc}"
+        finally:
+            shutil.rmtree(tmp_fdir, ignore_errors=True)
+
+    downloaded = 0
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {pool.submit(_dl_one, idx, rp): rp for idx, rp in enumerate(file_list)}
+            for fut in concurrent.futures.as_completed(futs):
+                rp = futs[fut]
+                try:
+                    ok, err_detail = fut.result()
+                except Exception as fut_exc:
+                    ok, err_detail = False, f"{rp}: {type(fut_exc).__name__}: {fut_exc}"
+                if ok:
+                    downloaded += 1
+                else:
+                    failed_details.append(err_detail)
+                    print(f"[cloud] kaggle per-file error: {err_detail}", flush=True)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    if failed_details or downloaded <= 0:
+        raise RuntimeError(
+            f"Kaggle per-file sync incomplete downloaded={downloaded}/{len(file_list)} failed={failed_details[:3]}"
+        )
+    print(f"[cloud] kaggle per-file sync complete files={downloaded} dataset={dataset_id}", flush=True)
+    return downloaded
+
+
 def _ensure_kaggle_queue_synced(persist: Path) -> None:
     import zipfile
 
@@ -341,7 +569,8 @@ def _ensure_kaggle_queue_synced(persist: Path) -> None:
     persist.mkdir(parents=True, exist_ok=True)
     kaggle_bin = shutil.which("kaggle") or "kaggle"
     proc = None
-    for attempt_k in range(1, 12):
+    err_k = ""
+    for attempt_k in range(1, 3):
         proc = subprocess.run(
             [kaggle_bin, "datasets", "download", "-d", dataset_id, "-p", str(persist), "--unzip"],
             capture_output=True,
@@ -351,14 +580,22 @@ def _ensure_kaggle_queue_synced(persist: Path) -> None:
         if proc.returncode == 0:
             break
         err_k = (proc.stderr or proc.stdout or "").strip()[-400:]
-        if attempt_k < 11 and "404" in err_k:
-            print(f"[cloud] kaggle sync retry {attempt_k}/10 after 404 (dataset building?)", flush=True)
-            time.sleep(30)
+        if attempt_k < 2 and "404" in err_k:
+            print(f"[cloud] kaggle sync retry {attempt_k}/2 after 404 (dataset building?)", flush=True)
+            time.sleep(10)
             continue
         break
     if proc is None or proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[-400:] if proc is not None else "no_proc"
-        raise RuntimeError(f"Kaggle dataset sync failed (rc={proc.returncode if proc is not None else -1}): {err}")
+        mono_err = err_k or ((proc.stderr or proc.stdout or "").strip()[-400:] if proc is not None else "no_proc")
+        print(f"[cloud] kaggle monolithic sync failed (rc={proc.returncode if proc is not None else -1}: {mono_err}); switching to per-file sync", flush=True)
+        try:
+            dl_cnt = _download_kaggle_dataset_per_file(dataset_id, persist, kaggle_bin)
+        except Exception as per_exc:
+            raise RuntimeError(
+                f"Kaggle dataset sync failed (mono_rc={proc.returncode if proc is not None else -1}: {mono_err}; per_file={per_exc})"
+            ) from per_exc
+        if dl_cnt <= 0:
+            raise RuntimeError(f"Kaggle dataset sync failed (mono_rc={proc.returncode if proc is not None else -1}: {mono_err}; per_file=0)")
     for sub in ("queue", "long_queue", "story_bundles", "models", "reports"):
         nested_zip = persist / f"{sub}.zip"
         if nested_zip.is_file():
