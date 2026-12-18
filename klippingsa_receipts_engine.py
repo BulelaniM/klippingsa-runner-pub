@@ -222,6 +222,97 @@ _TRIVIAL_RECEIPT_BLOCKLIST = frozenset({
 })
 
 
+_CIRCULAR_QUESTION_RE = re.compile(
+    r"\b(?:"
+    r"what\s+(?:happened|did\s+[a-z0-9']+\s+(?:say|do|mean))\s+(?:next|here|in\s+this\s+clip|right\s+here)|"
+    r"did\s+you\s+(?:catch|hear|see)\s+what|"
+    r"watch\s+(?:what|how)\s+happens\s+next|"
+    r"what\s+will\s+happen\s+next|"
+    r"let'?s\s+see\s+what\s+happens|"
+    r"stay\s+tuned|"
+    r"can\s+you\s+believe\s+what|"
+    r"notice\s+how\s+the\s+key\s+claims"
+    r")\b",
+    re.IGNORECASE,
+)
+_EXTERNAL_EVIDENCE_CUE_RE = re.compile(
+    r"\b(?:contradict|receipt|proof|tweet|flyer|video|photo|statement|deni|admit|before|actually|"
+    r"court|arrest|bail|invoice|record|contract|year|month|19\d{2}|20\d{2}|january|february|"
+    r"march|april|may|june|july|august|september|october|november|december)\b",
+    re.IGNORECASE,
+)
+_OFFTOPIC_SNIPPET_RE = re.compile(
+    r"\b(?:chillers\s+lager|namibia\s+(?:launch|beer|tour)|alcohol\s+brand\s+launch)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_circular_callout_question(text: str, *, topic_anchor: str = "", claim: str = "") -> bool:
+    """Reject circular questions merely asking what the clip just showed or echoing the topic anchor."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    if _CIRCULAR_QUESTION_RE.search(raw):
+        return True
+    if "?" not in raw or _EXTERNAL_EVIDENCE_CUE_RE.search(raw):
+        return False
+    anchor_blob = re.sub(r"\s+", " ", f"{topic_anchor} {claim}".strip()).casefold()
+    if not anchor_blob:
+        return False
+    _Q_STOP = frozenset({
+        "what", "why", "how", "did", "does", "was", "were", "will", "when", "where",
+        "this", "that", "here", "really", "actually", "about", "after", "with", "from",
+        "their", "they", "them", "clip", "story", "just", "said", "show", "told", "happen",
+    })
+    q_toks = {t for t in re.findall(r"[a-z0-9]{4,}", raw.casefold()) if t not in _Q_STOP}
+    a_toks = {t for t in re.findall(r"[a-z0-9]{4,}", anchor_blob) if t not in _Q_STOP}
+    if len(q_toks) >= 2 and a_toks and (len(q_toks & a_toks) / float(len(q_toks))) >= 0.70:
+        return True
+    return False
+
+
+def _is_callout_topic_relevant(
+    text: str,
+    *,
+    entity: str = "",
+    topic_anchor: str = "",
+    transcript_text: str = "",
+) -> bool:
+    """Ensure snippets and callouts share entity + topic context with topic_anchor/transcript."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    raw_low = raw.casefold()
+    ctx_blob = f"{topic_anchor} {transcript_text}".strip()
+    ctx_low = ctx_blob.casefold()
+    if _OFFTOPIC_SNIPPET_RE.search(raw_low) and not _OFFTOPIC_SNIPPET_RE.search(ctx_low):
+        return False
+    if re.search(r"\b(?:shabba\s+ranks|dancehall|reggae)\b", raw_low) and "shabba ranks" not in ctx_low:
+        return False
+    if not (entity or ctx_blob):
+        return True
+    _STOP_REL = frozenset({
+        "this", "that", "with", "from", "what", "when", "where", "which", "about",
+        "podcast", "chill", "macg", "south", "africa", "mzansi", "episode", "show",
+        "video", "clip", "story", "drama", "live", "single", "update", "news",
+        "breaks", "opens", "silence", "reacts", "speaks", "over", "after",
+    })
+    allowed_ctx_low = f"{entity} {ctx_blob}".casefold()
+    for known in _KNOWN_SA_ENTITIES:
+        k_low = known.casefold()
+        if len(k_low) >= 4 and re.search(rf"\b{re.escape(k_low)}\b", raw_low) and k_low not in allowed_ctx_low:
+            return False
+    ent_toks = [t for t in re.findall(r"[a-z0-9]{3,}", str(entity or "").casefold()) if t not in _STOP_REL]
+    ctx_toks = {t for t in re.findall(r"[a-z0-9]{4,}", ctx_low) if t not in _STOP_REL and t not in ent_toks}
+    ent_hit = (not ent_toks) or any(re.search(rf"\b{re.escape(t)}\b", raw_low) for t in ent_toks)
+    topic_hits = sum(
+        1 for ct in ctx_toks if re.search(rf"\b{re.escape(ct[:5] if len(ct) >= 6 else ct)}", raw_low)
+    )
+    if ent_hit:
+        return (not ctx_toks) or topic_hits >= 1
+    return bool(ctx_toks) and topic_hits >= min(2, len(ctx_toks))
+
+
 def _clamp_editorial_plan(
     raw: dict[str, Any],
     duration: float,
@@ -230,6 +321,7 @@ def _clamp_editorial_plan(
     max_cutouts: int = MAX_CUTOUTS_PER_EPISODE,
     max_bass_drops: int = MAX_BASS_DROPS_PER_EPISODE,
     min_bass_drop_gap_s: float = MIN_BASS_DROP_GAP_S,
+    topic_anchor: str = "",
 ) -> dict[str, Any]:
     """Normalize, deduplicate, space, and cap planned receipts, cutouts, and bass drops."""
     safe_dur = max(12.0, float(duration or 0.0))
@@ -351,6 +443,8 @@ def _clamp_editorial_plan(
         body_c = _clean_text(item.get("body") or "", 165)
         if len(headline_c) < 3 or len(body_c) < 12:
             continue
+        if _is_circular_callout_question(body_c, topic_anchor=topic_anchor, claim=headline_c):
+            continue
         h_key = re.sub(r"[^a-z0-9]+", " ", headline_c.lower()).strip()
         if h_key in seen_ed_heads:
             continue
@@ -384,6 +478,10 @@ def _clamp_editorial_plan(
         lore_c = _clean_text(item.get("lore_caption") or "", 64)
         if not (tgt_p and sq_c and (claim_c or q_c)):
             continue
+        if q_c and _is_circular_callout_question(q_c, topic_anchor=topic_anchor, claim=claim_c):
+            q_c = ""
+            if not claim_c:
+                continue
         qk = re.sub(r"[^a-z0-9]+", " ", sq_c.casefold()).strip()
         if not qk or qk in seen_inv_q:
             continue
@@ -784,6 +882,7 @@ def plan_long_editorial_enhancements(
         duration,
         max_receipts=r_cap,
         max_cutouts=p_cap,
+        topic_anchor=str(meta.get("topic_anchor") or meta.get("title") or ""),
     )
     safe_dur = max(12.0, float(duration or 0.0))
     # Build sentence buckets from timeline to enforce >= 2 distinct sentence mentions (or title/topic grounding)
@@ -1594,8 +1693,8 @@ def _default_verify_receipt(
         f"Candidate URL: {cand_meta.get('url', '')}\n\n"
         "Inspect this 6-frame contact sheet (tiles 0..5, top-left=0 to bottom-right=5) from the candidate video.\n"
         "Set verified_match=true, topic_relevant=true, and confidence>=0.88 ONLY if you visually verify BOTH:\n"
-        "  (a) This footage unambiguously shows the EXACT South African public figure/creator (NEVER a namesake overseas artist like Jamaican musician Shabba Ranks or an unrelated person with the same first name/nickname),\n"
-        "  (b) The footage/post EXPLICITLY relates to the specific spoken claim above.\n"
+        "  (a) This footage unambiguously shows the EXACT South African public figure/creator (NEVER a namesake overseas artist like Jamaican musician Shabba Ranks, 'Prince Kaybee' for 'Prince Akeem', a random man in a suit/tie labeled 'Eddie Murphy', or an unrelated person with the same nickname),\n"
+        "  (b) The footage/post EXPLICITLY relates to the specific spoken claim above (NEVER generic unverified stock protest/crowd clips).\n"
         "CONCERT / STAGE / MUSIC VIDEO GATE: STRICTLY REJECT (verified_match=false, topic_relevant=false, confidence<=0.10) any live music concert, stage performance, artist holding a concert microphone on stage, festival performance, DJ set, or music video — UNLESS the Referenced claim explicitly asks about a live concert.\n"
         "UNRELATED TIKTOK / REPOST GATE: STRICTLY REJECT (verified_match=false, topic_relevant=false, confidence<=0.10) unrelated gossip/commentary TikTok reposts (e.g. random BBL/cosmetic/unrelated creator clips or channels like @tido_network) that do NOT directly depict the exact named subject and referenced incident.\n"
         "COPYRIGHT / TV DRAMA GATE: STRICTLY REJECT (verified_match=false, confidence<=0.10) any copyrighted South African or international TV drama / soap opera / telenovela (e.g., e.tv, Isitha - The Enemy, Skeem Saam, Generations, Mzansi Magic, DStv, Showmax, Netflix, SABC scripted drama). Accept ONLY authentic podcast interviews, creator clips, social media videos, press/event appearances, or live streams unmistakably showing the exact named person AND topic.\n"
@@ -2223,6 +2322,8 @@ def discover_and_verify_video_receipts(
     collected_tweets_out: list[dict[str, Any]] | None = None,
     investigative_dossier_out: dict[str, Any] | None = None,
     investigative_angles: list[dict[str, Any]] | None = None,
+    topic_anchor: str = "",
+    transcript_text: str = "",
 ) -> list[dict[str, Any]]:
     """Search YouTube + Tier-2 SA News/X/TikTok/IG/FB/Kick/Photo/Social Post bridge, verify with Gemini, and package flashbacks.
 
@@ -2349,10 +2450,15 @@ def discover_and_verify_video_receipts(
             continue
 
         # Upgraded V3 Multi-Platform Social/Web Bridge: run on every request for videos, photos & quoted X tweets
+        web_req = {
+            **req,
+            **({"topic_anchor": topic_anchor} if topic_anchor and not req.get("topic_anchor") else {}),
+            **({"transcript_excerpt": transcript_text[:400]} if transcript_text and not req.get("transcript_excerpt") else {}),
+        }
         web_res = (
-            web_discover_fn(req)
+            web_discover_fn(web_req)
             if web_discover_fn is not None
-            else web_mod.discover_sa_web_sources(req, api_key=api_key)
+            else web_mod.discover_sa_web_sources(web_req, api_key=api_key)
         ) or {}
 
         fetcher_oembed = oembed_fn or getattr(web_mod, "fetch_social_post_metadata", None) or web_mod.fetch_twitter_oembed
@@ -2363,7 +2469,16 @@ def discover_and_verify_video_receipts(
         photo_pool: list[dict[str, Any]] = list(web_res.get("photo_urls") or [])
         if investigative_dossier_out is not None:
             for ns in (web_res.get("news_snippets") or []):
-                if isinstance(ns, dict) and ns not in investigative_dossier_out["news_snippets"]:
+                if not isinstance(ns, dict):
+                    continue
+                if not _is_callout_topic_relevant(
+                    f"{ns.get('title', '')} {ns.get('snippet', '')}",
+                    entity=str(req.get("display_label") or ""),
+                    topic_anchor=topic_anchor or str(req.get("claim_summary") or ""),
+                    transcript_text=transcript_text,
+                ):
+                    continue
+                if ns not in investigative_dossier_out["news_snippets"]:
                     investigative_dossier_out["news_snippets"].append({
                         **ns,
                         "entity": str(req.get("display_label") or ""),
@@ -2696,6 +2811,7 @@ def ensure_transformative_pacing_coverage(
     max_gap_s: float = 30.0,
     investigative_dossier: dict[str, Any] | None = None,
     allow_generic_callouts: bool = True,
+    transcript_text: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Ensure no continuous stretch > max_gap_s lacks a visual/editorial transformation (receipt, investigative card, or cutout)."""
     dur = max(0.0, float(duration or 0.0))
@@ -2715,7 +2831,18 @@ def ensure_transformative_pacing_coverage(
         overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 3.0) or 3.0))))
 
     overlay_spans.sort(key=lambda pair: (pair[0], pair[1]))
-    out_cards = list(social_cards or ())
+    out_cards = [
+        c
+        for c in (social_cards or ())
+        if not (
+            str(c.get("card_kind") or "") == "editorial_callout"
+            and _is_circular_callout_question(
+                str(c.get("body") or ""),
+                topic_anchor=topic_anchor,
+                claim=str(c.get("headline") or ""),
+            )
+        )
+    ]
     out_zooms = list(zoom_windows or ())
 
     inv_pool: list[tuple[str, str, str]] = []
@@ -2727,6 +2854,15 @@ def ensure_transformative_pacing_coverage(
             head_s = _clean_text(sn.get("title") or "BACKSTORY", 32).upper()
             body_s = _clean_text(sn.get("snippet") or sn.get("title") or "", 155)
             if head_s and body_s:
+                if not _is_callout_topic_relevant(
+                    f"{head_s} {body_s}",
+                    entity=str(sn.get("entity") or ""),
+                    topic_anchor=topic_anchor,
+                    transcript_text=transcript_text,
+                ):
+                    continue
+                if _is_circular_callout_question(body_s, topic_anchor=topic_anchor, claim=head_s):
+                    continue
                 inv_pool.append((src_lbl or "PRESS RECEIPT", head_s, body_s))
         for ang in (investigative_dossier.get("angles") or [])[:4]:
             if not isinstance(ang, dict):
@@ -2734,11 +2870,18 @@ def ensure_transformative_pacing_coverage(
             a_t = str(ang.get("angle_type") or "backstory").upper().replace("_", " ")
             head_s = _clean_text(ang.get("target_person") or "STORY CHECK", 32).upper()
             body_s = _clean_text(ang.get("question") or ang.get("claim_in_clip") or "", 155)
-            if head_s and body_s:
+            claim_c = _clean_text(ang.get("claim_in_clip") or "", 155)
+            if body_s and _is_circular_callout_question(body_s, topic_anchor=topic_anchor, claim=claim_c):
+                body_s = claim_c
+            if head_s and body_s and _is_callout_topic_relevant(
+                f"{head_s} {body_s}",
+                entity=str(ang.get("target_person") or ""),
+                topic_anchor=topic_anchor,
+                transcript_text=transcript_text,
+            ):
                 inv_pool.append((a_t, head_s, body_s))
             lore_c = _clean_text(ang.get("lore_caption") or "", 120)
-            claim_c = _clean_text(ang.get("claim_in_clip") or "", 155)
-            if lore_c and lore_c.casefold() != body_s.casefold():
+            if lore_c and lore_c.casefold() != body_s.casefold() and not _is_circular_callout_question(lore_c, topic_anchor=topic_anchor, claim=claim_c):
                 inv_pool.append(("LORE CALLBACK", head_s, lore_c))
             elif claim_c and claim_c.casefold() != body_s.casefold():
                 inv_pool.append(("CLAIM VS RECEIPT", head_s, claim_c))
@@ -2861,10 +3004,12 @@ def _default_verify_person_image(
         "STRICT IDENTITY & PORTRAIT GATE.\n"
         f"Target person: {person_name}\n"
         f"Context: {context_note}\n\n"
-        "Set verified_match=true and confidence>=0.85 ONLY if the image clearly depicts "
+        "Set verified_match=true and confidence>=0.85 ONLY if the image unambiguously depicts the EXACT named celebrity/public figure "
         f"{person_name} with a clean visible face suitable for a portrait sticker cutout. "
         f"Accept clean authentic studio, event, interview, or lifestyle portraits unmistakably showing {person_name}.\n"
-        "Reject random people, text-covered thumbnails, blurry crowds, or unrelated subjects."
+        "STRICTLY REJECT overseas namesakes (e.g., Jamaican musician Shabba Ranks for SA 'Shabba', 'Prince Kaybee' for 'Prince Akeem'), "
+        "random unidentified bystanders (e.g., an unknown man in a suit/yellow tie labeled 'Eddie Murphy'), generic stock protest/crowd images, "
+        "text-covered thumbnails, blurry crowds, or unrelated subjects (set verified_match=false, confidence<=0.15)."
     )
     return _gemini_json_call(
         [_inline_jpeg_part(img_path), {"text": prompt}],
@@ -2887,7 +3032,8 @@ def _default_verify_cutout_identity(
         f"Context: {context_note}\n\n"
         f"You are inspecting the EXACT cropped sticker cutout that will pop up on screen when {person_name} is mentioned. "
         f"Set verified_match=true and confidence>=0.80 ONLY IF you are confident this cropped face is ACTUALLY {person_name} — "
-        "NOT a different podcast host, reaction YouTuber, or unrelated bystander, "
+        "NOT a different podcast host, reaction YouTuber, overseas namesake (Shabba Ranks / Prince Kaybee mismatch), "
+        "random suit-and-tie bystander mislabeled as Eddie Murphy, or unrelated crowd figure, "
         "NOT a badly clipped or half-face crop, and NOT polluted with large floating thumbnail text/letters attached to the bottom or sides. "
         "If there is ANY doubt whatsoever, set verified_match=false."
     )
@@ -3348,6 +3494,14 @@ def build_verified_person_cutouts(
         detections: list[tuple[tuple[float, float, float, float], float]] = []
         if strict_identity:
             try:
+                import klippingsa_web_receipts as web_mod
+
+                if web_mod.is_ambiguous_sa_nickname_query(person):
+                    print(f"[cutout_dbg] person={person!r} drop=ambiguous_single_nickname", flush=True)
+                    return None
+            except Exception:
+                pass
+            try:
                 with Image.open(raw_img) as det_im:
                     detections = _detect_all(det_im.convert("RGB"), (0.0, 0.0, 1.0, 1.0))
                     detections.sort(key=lambda item: float(item[1]), reverse=True)
@@ -3539,11 +3693,12 @@ def build_verified_person_cutouts(
             try:
                 import klippingsa_web_receipts as web_mod
 
-                for wp in web_mod.search_wikipedia_entity_photos(person, max_items=3) or []:
-                    u = str(wp.get("url") or "").strip()
-                    if u and u not in seen_wurls:
-                        seen_wurls.add(u)
-                        web_photos.append(u)
+                if not web_mod.is_ambiguous_sa_nickname_query(person):
+                    for wp in web_mod.search_wikipedia_entity_photos(person, max_items=3, context_text=note, expected_entity=person) or []:
+                        u = str(wp.get("url") or "").strip()
+                        if u and u not in seen_wurls:
+                            seen_wurls.add(u)
+                            web_photos.append(u)
                 bundle = web_mod.discover_sa_web_sources(
                     {
                         "display_label": person,

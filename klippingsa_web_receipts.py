@@ -25,6 +25,7 @@ from klippingsa_viral_inserts import (
     _draw_rounded_card_base,
     _load_font,
     _sha256_file,
+    _strip_unsupported_emoji,
     _word_timeline,
 )
 
@@ -684,15 +685,166 @@ def extract_embedded_receipts_from_html(
     return {"video_urls": videos, "tweet_urls": tweets, "photo_urls": photos}
 
 
-def search_wikipedia_entity_photos(query: str, max_items: int = 3) -> list[dict[str, Any]]:
-    """Query Wikipedia's public API (bot-check-free) for verified entity photography."""
+_AMBIGUOUS_SA_SINGLE_NICKNAMES = frozenset({
+    "shabba", "sol", "ghost", "zille", "yanda", "mohau", "seemo", "bonita",
+})
+
+_WIKI_FILLER_TOKENS = frozenset({
+    "south", "africa", "african", "mzansi", "za", "sa", "podcast", "chill",
+    "interview", "amapiano", "macg", "roast", "dj", "mc", "dr", "mr", "ms",
+    "mrs", "miss", "artist", "producer", "singer", "rapper", "youtuber",
+    "streamer", "celebrity", "the", "and", "with", "for", "from", "episode",
+})
+
+_FOREIGN_NAMESAKE_RE = re.compile(
+    r"\b(?:shabba\s+ranks|jamaican|dancehall|reggae|kingston|bob\s+marley|"
+    r"american\s+(?:politician|congressman|senator)|british\s+mp|premier\s+league|"
+    r"nfl|nba|mlb|nhl)\b",
+    re.IGNORECASE,
+)
+
+_OFFTOPIC_PRESS_PROMO_RE = re.compile(
+    r"\b(?:chillers\s+lager|namibia\s+(?:launch|beer|tour)|alcohol\s+brand\s+launch)\b",
+    re.IGNORECASE,
+)
+
+_STOCK_PROTEST_RE = re.compile(
+    r"\b(?:stock\s+(?:photo|protest|crowd|image)|getty\s*images?|shutterstock|istock|alamy|123rf|"
+    r"protest(?:er|ing|ors)?|demonstrat(?:or|ion|ors)|picket(?:ing)?|unidentified\s+man|yellow\s+tie)\b",
+    re.IGNORECASE,
+)
+
+
+def is_ambiguous_sa_nickname_query(query: str) -> bool:
+    """Block ambiguous single-token SA nicknames from Wikipedia image search unless paired with a full name/surname."""
+    raw = re.sub(r"\s+", " ", str(query or "")).strip().casefold()
+    if not raw:
+        return False
+    tokens = [t for t in re.findall(r"[a-z0-9]+", raw) if len(t) >= 2 and t not in _WIKI_FILLER_TOKENS]
+    return len(tokens) == 1 and tokens[0] in _AMBIGUOUS_SA_SINGLE_NICKNAMES
+
+
+def _wikipedia_candidate_matches_context(
+    title: str,
+    extract: str,
+    query: str,
+    *,
+    expected_entity: str = "",
+    context_text: str = "",
+) -> bool:
+    """Reject overseas namesakes, cross-entity collisions, disambiguations, and non-matching bios."""
+    t_str = str(title or "").strip()
+    ex_str = str(extract or "").strip()
+    if not t_str:
+        return False
+    comb_low = f"{t_str} {ex_str}".casefold()
+    if "may refer to:" in comb_low or t_str.casefold().startswith("list of ") or "(disambiguation)" in comb_low:
+        return False
+    target_src = str(expected_entity or query or "").strip()
+    target_low = target_src.casefold()
+    ctx_low = f"{target_low} {str(context_text or '').casefold()}".strip()
+
+    # Hard namesake rejections
+    if _FOREIGN_NAMESAKE_RE.search(comb_low):
+        m_for = _FOREIGN_NAMESAKE_RE.search(comb_low)
+        if m_for and m_for.group(0).casefold() not in ctx_low:
+            return False
+    if "akeem" in target_low and "kaybee" not in ctx_low:
+        if "prince kaybee" in comb_low or "kabelo motsamai" in comb_low:
+            return False
+    if "kaybee" in target_low and "akeem" not in ctx_low:
+        if "prince akeem" in comb_low or "coming to america" in comb_low:
+            return False
+
+    # Require multi-token named entities to match ALL distinctive name tokens cleanly in title+extract
+    name_toks = [
+        t
+        for t in re.findall(r"[a-z0-9]+", target_low)
+        if len(t) >= 3 and t not in _WIKI_FILLER_TOKENS and t not in _GENERIC_NAME_PREFIXES
+    ]
+    if len(name_toks) >= 2:
+        if not all(re.search(rf"\b{re.escape(nt)}\b", comb_low) for nt in name_toks):
+            return False
+    elif len(name_toks) == 1:
+        if name_toks[0] in _AMBIGUOUS_SA_SINGLE_NICKNAMES:
+            return False
+        if not re.search(rf"\b{re.escape(name_toks[0])}\b", comb_low):
+            return False
+    return True
+
+
+def _is_web_snippet_relevant(
+    title_s: str,
+    snippet_s: str,
+    *,
+    entity_q: str,
+    topic_blob: str,
+) -> bool:
+    """Require press/web snippets to match entity AND topic context (rejecting off-topic promo or unrelated people)."""
+    comb = re.sub(r"\s+", " ", f"{title_s or ''} {snippet_s or ''}").strip()
+    if not comb:
+        return False
+    comb_low = comb.casefold()
+    topic_low = str(topic_blob or "").casefold()
+    if _OFFTOPIC_PRESS_PROMO_RE.search(comb_low) and not _OFFTOPIC_PRESS_PROMO_RE.search(topic_low):
+        return False
+    if _FOREIGN_NAMESAKE_RE.search(comb_low) and not _FOREIGN_NAMESAKE_RE.search(f"{entity_q} {topic_low}"):
+        return False
+
+    ent_str = str(entity_q or "").strip()
+    ent_toks = [
+        t
+        for t in re.findall(r"[a-z0-9]+", ent_str.casefold())
+        if len(t) >= 3 and t not in _WIKI_FILLER_TOKENS and t not in _GENERIC_NAME_PREFIXES
+    ]
+    _SNIP_STOP = frozenset({
+        "this", "that", "what", "when", "where", "which", "with", "from", "about",
+        "story", "drama", "clip", "video", "episode", "show", "podcast", "chill",
+        "macg", "south", "africa", "mzansi", "live", "single", "update", "news",
+        "opens", "breaks", "reacts", "explains", "truth", "exclusive",
+    }) | set(ent_toks)
+    topic_toks = [
+        t
+        for t in re.findall(r"[a-z0-9]{4,}", topic_low)
+        if t not in _SNIP_STOP
+    ]
+    if ent_toks:
+        if topic_toks:
+            ent_hit = _wp_post_matches_entity(comb, ent_str) or any(
+                re.search(rf"\b{re.escape(t)}\b", comb_low) for t in ent_toks
+            )
+        else:
+            ent_hit = _wp_post_matches_entity(comb, ent_str) or all(
+                re.search(rf"\b{re.escape(t)}\b", comb_low) for t in ent_toks[:2]
+            )
+        if not ent_hit:
+            return False
+    if topic_toks:
+        has_topic = any(
+            re.search(rf"\b{re.escape(tt[:5] if len(tt) >= 6 else tt)}", comb_low)
+            for tt in topic_toks
+        )
+        if not has_topic:
+            return False
+    return True
+
+
+def search_wikipedia_entity_photos(
+    query: str,
+    max_items: int = 3,
+    *,
+    context_text: str = "",
+    expected_entity: str = "",
+) -> list[dict[str, Any]]:
+    """Query Wikipedia's public API (bot-check-free) with extract/bio context validation."""
     clean_q = re.sub(r"\s+", " ", str(query or "")).strip()
-    if not clean_q:
+    if not clean_q or is_ambiguous_sa_nickname_query(expected_entity or clean_q):
         return []
     url = (
         "https://en.wikipedia.org/w/api.php?action=query&generator=search"
         f"&gsrsearch={urllib.parse.quote_plus(clean_q)}&gsrlimit={max(1, min(6, int(max_items)))}"
-        "&prop=pageimages|info&piprop=original|thumbnail&pithumbsize=1000&format=json"
+        "&prop=pageimages|info|extracts&exintro=1&explaintext=1&exsentences=2"
+        "&piprop=original|thumbnail&pithumbsize=1000&format=json"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "KlippingSA/1.0 (+https://klippingsa.co.za)"})
     try:
@@ -712,9 +864,19 @@ def search_wikipedia_entity_photos(query: str, max_items: int = 3) -> list[dict[
         if not img_url or _BAD_IMG_RE.search(img_url):
             continue
         title = _clean_text(str(pg.get("title") or clean_q), 80)
+        extract = _clean_text(str(pg.get("extract") or ""), 400)
+        if not _wikipedia_candidate_matches_context(
+            title,
+            extract,
+            clean_q,
+            expected_entity=expected_entity,
+            context_text=context_text,
+        ):
+            continue
         out.append({
             "url": img_url,
             "article_title": title,
+            "extract": extract,
             "publisher": "Wikipedia",
             "alt": title,
             "meta_priority": True,
@@ -809,10 +971,20 @@ def discover_sa_web_sources(
     seen_snips: set[str] = set()
     fetched_articles = 0
 
+    snippet_topic_blob = f"{claim} {req.get('topic_anchor') or ''} {req.get('transcript_excerpt') or ''} {raw_srch_q}".strip()
+    snippet_ent_q = lbl_clean_q or query
+
     def _add_snippet(title_s: str, source_s: str, url_s: str, snippet_s: str, kind_s: str = "article") -> None:
         clean_t = _clean_text(title_s, 120)
         clean_body = _clean_text(snippet_s, 220)
         if not (clean_t or clean_body):
+            return
+        if not _is_web_snippet_relevant(
+            clean_t,
+            clean_body,
+            entity_q=snippet_ent_q,
+            topic_blob=snippet_topic_blob,
+        ):
             return
         dedup_k = re.sub(r"[^a-z0-9]+", " ", f"{clean_t} {clean_body[:60]}".casefold()).strip()
         if not dedup_k or dedup_k in seen_snips:
@@ -913,36 +1085,44 @@ def discover_sa_web_sources(
 
     if (grounded_fn is None or rss_fn is None) and not any(p.get("is_wikipedia") for p in agg_photos):
         lbl_clean = lbl_title or re.sub(r"\s+", " ", str(req.get("display_label") or "")).strip().title()
-        alt_q = raw_alt_q
-        srch_q = raw_srch_q
-        wiki_queries: list[str] = []
-        seen_wq: set[str] = set()
-        extra_wqs = (f"{lbl_clean} amapiano", f"{lbl_clean} South Africa") if lbl_clean else ()
-        for raw_wq in (query, lbl_clean, *extra_wqs, alt_q, srch_q):
-            for cand_wq in (
-                raw_wq,
-                re.sub(
-                    r"\b(?:dj|south\s+africa|producer|artist|influencer|official|trailer|screenshot)\b",
-                    " ",
+        if not is_ambiguous_sa_nickname_query(lbl_clean or query):
+            alt_q = raw_alt_q
+            srch_q = raw_srch_q
+            wiki_queries: list[str] = []
+            seen_wq: set[str] = set()
+            extra_wqs = (f"{lbl_clean} amapiano", f"{lbl_clean} South Africa") if lbl_clean else ()
+            for raw_wq in (query, lbl_clean, *extra_wqs, alt_q, srch_q):
+                for cand_wq in (
                     raw_wq,
-                    flags=re.I,
-                ),
-            ):
-                c_norm = re.sub(r"\s+", " ", str(cand_wq or "")).strip()
-                if len(c_norm) >= 3 and c_norm.casefold() not in seen_wq:
-                    seen_wq.add(c_norm.casefold())
-                    wiki_queries.append(c_norm)
-        wiki_added = 0
-        for wq in wiki_queries:
-            if wiki_added >= 4:
-                break
-            wiki_rows = [
-                {**row, "is_wikipedia": True, "meta_priority": False}
-                for row in search_wikipedia_entity_photos(wq, max_items=3)
-                if not lbl_clean or _wp_post_matches_entity(str(row.get("article_title") or ""), lbl_clean)
-            ]
-            wiki_added += len(wiki_rows)
-            _absorb({"photo_urls": wiki_rows})
+                    re.sub(
+                        r"\b(?:dj|south\s+africa|producer|artist|influencer|official|trailer|screenshot)\b",
+                        " ",
+                        raw_wq,
+                        flags=re.I,
+                    ),
+                ):
+                    c_norm = re.sub(r"\s+", " ", str(cand_wq or "")).strip()
+                    if len(c_norm) >= 3 and c_norm.casefold() not in seen_wq and not is_ambiguous_sa_nickname_query(c_norm):
+                        seen_wq.add(c_norm.casefold())
+                        wiki_queries.append(c_norm)
+            wiki_added = 0
+            for wq in wiki_queries:
+                if wiki_added >= 4:
+                    break
+                wiki_rows = [
+                    {**row, "is_wikipedia": True, "meta_priority": False}
+                    for row in search_wikipedia_entity_photos(wq, max_items=3)
+                    if (not lbl_clean or _wp_post_matches_entity(str(row.get("article_title") or ""), lbl_clean))
+                    and _wikipedia_candidate_matches_context(
+                        str(row.get("article_title") or ""),
+                        str(row.get("extract") or ""),
+                        wq,
+                        expected_entity=lbl_clean,
+                        context_text=f"{claim} {req.get('topic_anchor') or ''} {show_ctx}",
+                    )
+                ]
+                wiki_added += len(wiki_rows)
+                _absorb({"photo_urls": wiki_rows})
 
     return {
         "video_urls": agg_videos,
@@ -957,6 +1137,9 @@ def _verify_schema() -> dict[str, Any]:
         "type": "OBJECT",
         "properties": {
             "verified_match": {"type": "BOOLEAN"},
+            "topic_relevant": {"type": "BOOLEAN"},
+            "is_generic_stock": {"type": "BOOLEAN"},
+            "detected_subject": {"type": "STRING"},
             "confidence": {"type": "NUMBER"},
             "reason": {"type": "STRING"},
         },
@@ -985,11 +1168,11 @@ def _verify_photo_receipt(
             if req.get("is_person") is not False
             else ""
         )
-        + "STRICT PERSON IDENTITY & GENDER CHECK: If Card Display Label is a named person (e.g., 'SFISO NDLOVU', 'NOTA BALOYI', 'L-TIDO', 'DON DESIGN', 'SOMIZI'), verify BOTH the exact person AND their gender/known public identity. NEVER confuse two different people who only share a surname (e.g., late SA actress Lindiwe Ndlovu vs Sfiso Ndlovu, or a female portrait for a male celebrity). If you are not >=90% certain the pictured face is the exact named person, set verified_match=false and confidence<=0.20.\n"
-        "STRICT SA-ONLY & PODCAST/SHOW ENTITY RULE: NEVER accept foreign non-South-African musicians, politicians, researchers, or WIPO/global conference photos for a South African topic. If Card Display Label is a podcast, show, or brand (e.g., 'MUSIC PULSE', 'READ THE ROOM', 'PODCAST AND CHILL'), REJECT random single-person portraits or foreign musicians — accept ONLY unmistakable show branding, logo, studio banner, or the exact named SA host/show. Also STRICTLY REJECT official music video stills or TV soap-opera stills unless explicitly requested.\n"
+        + "STRICT PERSON IDENTITY & GENDER CHECK: If Card Display Label is a named person (e.g., 'EDDIE MURPHY', 'SFISO NDLOVU', 'NOTA BALOYI', 'L-TIDO', 'DON DESIGN', 'SOMIZI'), verify BOTH the exact famous person AND their gender/known public identity. NEVER accept a random unidentified man in a suit/tie, lookalike, or someone who merely shares a surname (set verified_match=false, topic_relevant=false, confidence<=0.15, detected_subject='unknown').\n"
+        "STRICT SA-ONLY & PODCAST/SHOW ENTITY RULE: NEVER accept foreign non-South-African namesakes (e.g., Jamaican dancehall musician Shabba Ranks for SA 'Shabba'; 'Prince Kaybee' for 'Prince Akeem'), politicians, researchers, or WIPO/global conference photos for a South African topic. If Card Display Label is a podcast, show, or brand (e.g., 'MUSIC PULSE', 'READ THE ROOM', 'PODCAST AND CHILL'), REJECT random single-person portraits or foreign musicians — accept ONLY unmistakable show branding, logo, studio banner, or the exact named SA host/show. Also STRICTLY REJECT official music video stills or TV soap-opera stills unless explicitly requested.\n"
         "NON-PERSON ENTITY RULE: If Card Display Label or Verification question refers to a video game, software/app, console, brand, car, movie/TV show, or institution (e.g., GTA 6, PS5, NSFAS, Apple), STRICTLY REJECT any photo showing random human selfies, podcast hosts, bloggers, influencers, or tabloid side-by-side headshots — accept ONLY official box art, official trailer/gameplay stills, or unmistakable official logos/buildings.\n"
         "STRICTLY REJECT any split-screen comparison graphic, side-by-side celebrity/meme collage, or tabloid thumbnail bearing a news-site corner badge (such as a green 'BRIEFLY' badge, 'SAVANNA', or viral blog banner). Accept ONLY a clean, unwatermarked single-subject photograph or official media artwork.\n"
-        "STRICTLY REJECT generic stock photos (e.g., anonymous hands holding a credit/Mastercard/debit card, generic office laptops, abstract icons, or unrelated crowd/lifestyle stock photos).\n"
+        "STRICTLY REJECT generic stock photos (set is_generic_stock=true, verified_match=false, confidence<=0.15) including anonymous hands holding credit/debit cards, stock protest/crowd/placard photos, generic office laptops, abstract icons, or unrelated crowd/lifestyle stock photos.\n"
         "If the request asks for a boyfriend/man/male partner (e.g., 'Cyan Boujee's boyfriend'), REJECT photos showing only women or a group of unrelated people.\n"
         "REJECT split-screen reaction collages, YouTube thumbnail collages, random lifestyle/news author portraits, low-authority unrelated blog graphics, website logos, heavy text watermarks, blurry low-res thumbnails, or images with baked-in black/white/blurred letterbox or pillarbox bars."
     )
@@ -1169,6 +1352,18 @@ def build_verified_photo_receipt(
                 rf"\b{re.escape(name_toks[0])}\b", cand_meta_low
             ):
                 continue
+        req_blob_pre = f"{req.get('claim_summary', '')} {req.get('display_label', '')} {req.get('verification_question', '')}".casefold()
+        if cand.get("extract") or cand.get("is_wikipedia"):
+            if not _wikipedia_candidate_matches_context(
+                str(cand.get("article_title") or ""),
+                str(cand.get("extract") or ""),
+                str(req.get("search_query") or ""),
+                expected_entity=str(req.get("display_label") or ""),
+                context_text=req_blob_pre,
+            ):
+                continue
+        if _STOCK_PROTEST_RE.search(f"{url} {cand.get('article_title', '')} {cand.get('alt', '')}") and not _STOCK_PROTEST_RE.search(req_blob_pre):
+            continue
         raw_p = fetcher(url, base_dir / f"photo_raw_{abs(hash(url)) & 0xFFFF:04x}_{idx}.jpg")
         if raw_p is None or not Path(raw_p).is_file():
             continue
@@ -1189,14 +1384,28 @@ def build_verified_photo_receipt(
                 continue
 
         verdict = verifier(Path(raw_p), req, cand) or {}
-        is_match = bool(verdict.get("verified_match", False))
+        is_match = (
+            bool(verdict.get("verified_match", False))
+            and verdict.get("topic_relevant") is not False
+            and verdict.get("is_generic_stock") is not True
+        )
         try:
             conf = float(verdict.get("confidence", 0.0) or 0.0)
         except Exception:
             conf = 0.0
         reason_str = str(verdict.get("reason") or "")
         reason_low = reason_str.casefold()
+        det_subj_low = re.sub(r"\s+", " ", str(verdict.get("detected_subject") or "")).strip().casefold()
         lbl_low = re.sub(r"\s+", " ", str(req.get("display_label") or "")).strip().casefold()
+        req_blob = f"{req.get('claim_summary', '')} {req.get('display_label', '')} {req.get('verification_question', '')}".casefold()
+        if is_match and det_subj_low and det_subj_low not in {"unknown", "none", "n/a"}:
+            lbl_toks_ds = [t for t in re.findall(r"[a-z0-9]{3,}", lbl_low) if t not in _GENERIC_NAME_PREFIXES]
+            if lbl_toks_ds and not any(re.search(rf"\b{re.escape(t)}\b", det_subj_low) for t in lbl_toks_ds):
+                is_match = False
+        if is_match and _STOCK_PROTEST_RE.search(reason_low) and not _STOCK_PROTEST_RE.search(req_blob):
+            is_match = False
+        if is_match and _FOREIGN_NAMESAKE_RE.search(reason_low) and not _FOREIGN_NAMESAKE_RE.search(req_blob):
+            is_match = False
         if is_match and lbl_low and reason_low:
             lbl_toks = [re.escape(t) for t in re.findall(r"[a-z0-9]+", lbl_low) if len(t) >= 3]
             tok_alt = "|".join([re.escape(lbl_low)] + lbl_toks)
@@ -1210,7 +1419,6 @@ def build_verified_photo_receipt(
             r"nigerian|kenyan|ghanaian|ugandan|american\s+researcher|wipo|soap\s+opera|"
             r"television\s+drama|tv\s+drama|e\.?tv|isitha|official\s+music\s+video|music\s+video)\b"
         )
-        req_blob = f"{req.get('claim_summary', '')} {req.get('display_label', '')} {req.get('verification_question', '')}".casefold()
         cand_art_low = str(cand.get("article_title") or "").casefold()
         if is_match and reason_low:
             m_off = re.search(_OFFDOMAIN_PAT, reason_low)
@@ -1539,9 +1747,9 @@ def render_tweet_receipt_card_png(
         retweets = int(tweet_obj.get("retweets") or 0)
     except Exception:
         retweets = 0
-    text_body = _clean_text(tweet_obj.get("text") or "", 240)
+    text_body = _strip_unsupported_emoji(_clean_text(tweet_obj.get("text") or "", 240))
     clean_tag = re.sub(r"\b(?:tweet\s+)?receipt\b", "", str(label or ""), flags=re.I).strip(" •-:")
-    tag_str = _clean_text(clean_tag.upper() if clean_tag else "LIVE POST", 24)
+    tag_str = _strip_unsupported_emoji(_clean_text(clean_tag.upper() if clean_tag else "LIVE POST", 24))
 
     tmp_img = Image.new("RGBA", (w, 10), (0, 0, 0, 0))
     tmp_draw = ImageDraw.Draw(tmp_img)
@@ -1851,16 +2059,19 @@ def pick_face_safe_card_slot(
     canvas_w: int,
     canvas_h: int,
     detect_fn: Callable[[Image.Image, tuple[float, float, float, float]], list[tuple[tuple[float, float, float, float], float]]] | None = None,
+    sample_frame_fn: Callable[[float], Image.Image | None] | None = None,
     allow_center: bool = False,
     prefer_order: tuple[str, ...] | None = None,
     fallback_min_overlap: bool = False,
+    avoid_busy_regions: bool = True,
 ) -> dict[str, Any] | None:
-    """Choose a top-corner card slot strictly clear of speaker faces and the bottom 28% subtitle band."""
+    """Choose a top-corner card slot strictly clear of speaker faces, embedded tweets/busy regions, and the bottom 28% subtitle band."""
     import cv2
     import numpy as np
 
     y_max = int(canvas_h * 0.72)
     face_boxes_px: list[tuple[float, float, float, float]] = []
+    sampled_grays: list[np.ndarray] = []
     yunet_cache: dict[str, Any] = {"det": None, "tried": False}
 
     def _default_yunet_or_haar(pil_im: Image.Image, safe_box: tuple[float, float, float, float]):
@@ -1899,7 +2110,26 @@ def pick_face_safe_card_slot(
         from klippingsa_thumbnail import _detect_all
         return _detect_all(pil_im, safe_box) or []
 
-    if video_path is not None and Path(video_path).is_file():
+    if sample_frame_fn is not None:
+        detector = detect_fn or _default_yunet_or_haar
+        sample_times = [
+            max(0.0, float(source_time_s) + float(duration_s) * frac)
+            for frac in (0.0, 0.25, 0.50, 0.75, 0.95)
+        ]
+        for st in sample_times:
+            pil_f = sample_frame_fn(st)
+            if pil_f is None:
+                continue
+            if avoid_busy_regions:
+                sampled_grays.append(cv2.cvtColor(np.asarray(pil_f.convert("RGB")), cv2.COLOR_RGB2GRAY))
+            dets = detector(pil_f, (0.0, 0.0, 1.0, 1.0)) or []
+            for (fx, fy, fw, fh), _ in dets:
+                x0 = max(0.0, (float(fx) - 0.14 * float(fw)) * canvas_w)
+                y0 = max(0.0, (float(fy) - 0.20 * float(fh)) * canvas_h)
+                x1 = min(float(canvas_w), (float(fx) + 1.14 * float(fw)) * canvas_w)
+                y1 = min(float(canvas_h), (float(fy) + 1.12 * float(fh)) * canvas_h)
+                face_boxes_px.append((x0, y0, x1, y1))
+    elif video_path is not None and Path(video_path).is_file():
         detector = detect_fn or _default_yunet_or_haar
 
         cap = cv2.VideoCapture(str(video_path))
@@ -1915,6 +2145,8 @@ def pick_face_safe_card_slot(
                     if not ok or frame is None:
                         continue
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    if avoid_busy_regions:
+                        sampled_grays.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
                     pil_f = Image.fromarray(rgb)
                     dets = detector(pil_f, (0.0, 0.0, 1.0, 1.0)) or []
                     for (fx, fy, fw, fh), _ in dets:
@@ -1943,6 +2175,30 @@ def pick_face_safe_card_slot(
                 area += ix * iy
         return area
 
+    def _slot_busy_score(rx0: int, ry0: int, rx1: int, ry1: int, side_name: str = "") -> float:
+        if not (avoid_busy_regions and sampled_grays):
+            return 0.0
+        scores: list[float] = []
+        for gray in sampled_grays[:3]:
+            gh, gw = gray.shape[:2]
+            if gh < 16 or gw < 16:
+                continue
+            x0_f = max(0, min(gw - 2, int(round(rx0 * gw / max(1, canvas_w)))))
+            x1_f = max(x0_f + 2, min(gw, int(round(rx1 * gw / max(1, canvas_w)))))
+            y0_f = max(0, min(gh - 2, int(round(ry0 * gh / max(1, canvas_h)))))
+            y1_f = max(y0_f + 2, min(gh, int(round(ry1 * gh / max(1, canvas_h)))))
+            crop = gray[y0_f:y1_f, x0_f:x1_f]
+            edges = cv2.Canny(crop, 75, 175)
+            slot_edge = float(np.mean(edges > 0))
+            if side_name in ("left", "right"):
+                hx0, hx1 = (0, gw // 2) if side_name == "left" else (gw // 2, gw)
+                half_crop = gray[: max(4, int(gh * 0.72)), hx0:hx1]
+                half_edge = float(np.mean(cv2.Canny(half_crop, 75, 175) > 0))
+                scores.append(max(slot_edge, 0.75 * half_edge + 0.25 * slot_edge))
+            else:
+                scores.append(slot_edge)
+        return float(sum(scores) / len(scores)) if scores else 0.0
+
     def _slot_coords(cur_w: int) -> dict[str, tuple[int, int]]:
         return {
             "right": (max(24, canvas_w - cur_w - 36), 160),
@@ -1953,11 +2209,12 @@ def pick_face_safe_card_slot(
     order = prefer_order or (("right", "left", "center") if allow_center else ("right", "left"))
     if order and order[0] != "center":
         corner_sides = [s for s in order if s != "center"]
-        # Pass 1: zero-overlap corner preference before considering center
+        # Pass 1: zero-overlap corner preference (avoiding embedded-tweet busy half when frames are available)
         for scale in (1.0, 0.88, 0.78):
             cur_w = max(80, int(round(card_w * scale)))
             cur_h = max(40, int(round(card_h * scale)))
             slot_coords = _slot_coords(cur_w)
+            clean_cands: list[tuple[str, int, int, float]] = []
             for side in corner_sides:
                 if side not in slot_coords:
                     continue
@@ -1965,7 +2222,14 @@ def pick_face_safe_card_slot(
                 if sy + cur_h > y_max:
                     continue
                 if _overlap_area(sx, sy, sx + cur_w, sy + cur_h) <= 0.0:
-                    return {"x": int(sx), "y": int(sy), "scale": scale, "side": side, "overlap_px": 0.0}
+                    clean_cands.append((side, int(sx), int(sy), _slot_busy_score(sx, sy, sx + cur_w, sy + cur_h, side)))
+            if clean_cands:
+                chosen = clean_cands[0]
+                if len(clean_cands) >= 2 and chosen[3] >= 0.045:
+                    quietest = min(clean_cands, key=lambda c: c[3])
+                    if quietest[3] < chosen[3] * 0.72:
+                        chosen = quietest
+                return {"x": chosen[1], "y": chosen[2], "scale": scale, "side": chosen[0], "overlap_px": 0.0, "busy_score": round(chosen[3], 4)}
         # Pass 2: tiny corner graze (< 4% card area) beats crowding the top-center
         if fallback_min_overlap and corner_sides:
             best_c_ov: float | None = None
@@ -2126,9 +2390,9 @@ def render_context_callout_card_png(
     sf = max(0.85, min(1.25, float(scale_factor or 1.0)))
     w = int(round(680 * sf)) // 2 * 2
     pad = max(14, int(round(18 * sf)))
-    badge = _clean_text(card.get("badge_tag") or "SLANG GUIDE", 22).upper()
-    headline = _clean_text(card.get("headline") or "CONTEXT", 32).upper()
-    body = _clean_text(card.get("body") or "", 175)
+    badge = _strip_unsupported_emoji(_clean_text(card.get("badge_tag") or "SLANG GUIDE", 22).upper())
+    headline = _strip_unsupported_emoji(_clean_text(card.get("headline") or "CONTEXT", 32).upper())
+    body = _strip_unsupported_emoji(_clean_text(card.get("body") or "", 175))
     if any(k in badge for k in ("CONTRADICTION", "PUSH BACK", "DISPUTED")):
         accent = (244, 63, 94, 255)
     elif any(k in badge for k in ("THESIS", "TIMELINE", "STORY")):

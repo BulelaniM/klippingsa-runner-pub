@@ -1078,6 +1078,90 @@ def _detect_whisper_runtime() -> tuple[str, str, int]:
     return ("cpu", "int8", 4)
 
 
+def _cross_check_short_headline_names(
+    headline: str,
+    source_title: str = "",
+    transcript_text: str = "",
+) -> str:
+    """Align Short headline proper names with source_title and block ASR name fabrications (Shaba->Shabba, Juju->Dudu)."""
+    import difflib
+
+    head = re.sub(r"\s+", " ", str(headline or "")).strip()
+    if not head:
+        return ""
+    src = re.sub(r"\s+", " ", str(source_title or "")).strip()
+    tr = re.sub(r"\s+", " ", str(transcript_text or "")).strip()
+
+    # Known canonical SA spellings first
+    head = re.sub(r"\bShaba(['’]s)?\b", lambda m: f"Shabba{m.group(1) or ''}", head, flags=re.I)
+
+    # Guard against fabricated "Juju" when source_title/transcript is non-political SA entertainment (e.g. Dudu / Shabba)
+    ctx_low = f"{src} {tr}".casefold()
+    src_low = src.casefold()
+    political_juju = bool(re.search(r"\b(?:juju|julius|malema|eff|parliament|anc|state\s+capture)\b", src_low)) or bool(
+        re.search(r"\b(?:julius|malema|eff)\b", ctx_low)
+    )
+    if not political_juju and re.search(r"\bjuju(['’]s)?\b", head, flags=re.I):
+        if re.search(r"\bdudu\b", ctx_low):
+            repl_base = "Dudu"
+        elif re.search(r"\bshabba\b", src_low) and not re.search(r"\bshabba\b", head, flags=re.I):
+            repl_base = "Shabba"
+        else:
+            repl_base = "Dudu"
+        head = re.sub(r"\bjuju(['’]s)?\b", lambda m: f"{repl_base}{m.group(1) or ''}", head, flags=re.I)
+
+    # Cross-check capitalized proper-name tokens in headline against proper nouns in source_title
+    common_words = frozenset({
+        "the", "and", "for", "with", "from", "this", "that", "what", "when", "where", "why", "who", "how",
+        "live", "roast", "flight", "misses", "missed", "helping", "helps", "calls", "called", "claps",
+        "back", "exposes", "exposed", "reacts", "speaks", "breaks", "silence", "opens", "abuse", "allegations",
+        "claim", "check", "over", "after", "before", "about", "into", "onto", "truth", "story", "clip",
+        "podcast", "chill", "cape", "town", "south", "africa", "mzansi", "shorts", "why", "on", "in",
+    })
+    src_names: list[str] = []
+    seen_src_cf: set[str] = set()
+    for raw_tok in re.findall(r"[A-Za-z][A-Za-z'’-]{2,24}", src):
+        base_tok = re.sub(r"['’]s$", "", raw_tok, flags=re.I)
+        cf = base_tok.casefold()
+        if len(base_tok) >= 4 and base_tok[:1].isupper() and cf not in common_words and cf not in seen_src_cf:
+            seen_src_cf.add(cf)
+            src_names.append(base_tok)
+
+    def _collapse(s: str) -> str:
+        return re.sub(r"(.)\1+", r"\1", s.casefold())
+
+    if src_names:
+        def _align_tok(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            poss = ""
+            base = tok
+            m_pos = re.match(r"^(.+?)(['’]s)$", tok, flags=re.I)
+            if m_pos:
+                base, poss = m_pos.group(1), m_pos.group(2)
+            cf = base.casefold()
+            if len(base) < 4 or not base[:1].isupper() or cf in common_words or cf in seen_src_cf:
+                return tok
+            col = _collapse(base)
+            for sname in src_names:
+                if _collapse(sname) == col:
+                    return f"{sname}{poss}"
+            best_match = ""
+            best_ratio = 0.0
+            for sname in src_names:
+                if sname[:1].casefold() != base[:1].casefold():
+                    continue
+                if abs(len(sname) - len(base)) > 2:
+                    continue
+                ratio = difflib.SequenceMatcher(None, cf, sname.casefold()).ratio()
+                if ratio >= 0.80 and ratio > best_ratio:
+                    best_ratio = ratio
+                    best_match = sname
+            return f"{best_match}{poss}" if best_match else tok
+
+        head = re.sub(r"\b[A-Za-z][A-Za-z'’-]{2,24}\b", _align_tok, head)
+    return head
+
+
 def _enrich_short_title(
     headline: str,
     *,
@@ -1094,6 +1178,7 @@ def _enrich_short_title(
         flags=re.I,
     ).strip()
     base = base.rstrip(" |—–-:,")
+    base = _cross_check_short_headline_names(base, source_title=source_title)
     if not base:
         base = f"{publisher or 'Mzansi'} Highlight"
 
@@ -1117,10 +1202,7 @@ def _enrich_short_title(
         candidate = base
 
     if len(candidate) > 90:
-        clipped = candidate[:90]
-        if " " in clipped:
-            clipped = clipped.rsplit(" ", 1)[0]
-        candidate = clipped.strip().rstrip(" |—–-:,")
+        candidate = _trim_phrase_cap(candidate, 90).rstrip(" |—–-:,")
     if "#shorts" not in candidate.casefold():
         candidate = f"{candidate} #Shorts"[:100]
     return candidate
@@ -1135,15 +1217,21 @@ _SHORT_MUSIC_CUE_RE = re.compile(r"(?:\[\s*(?:music|singing|song|instrumental)\s
 
 
 def _resolve_short_display_publisher(publisher: str, title_ctx: str = "") -> str:
-    """Resolve umbrella networks (e.g. MacG) to the real SA sub-show (Spreading Humours / Read The Room)."""
+    """Resolve umbrella networks (e.g. MacG) to the real SA sub-show without misattributing Podcast & Chill."""
     pub = re.sub(r"\s+", " ", str(publisher or "")).strip() or "KlippingSA"
-    if pub.casefold() in {"macg", "podcast and chill", "podcast and chill with macg", "podcast and chill network"}:
-        low = str(title_ctx or "").casefold()
+    low = str(title_ctx or "").casefold()
+    is_macg_umbrella = pub.casefold() in {
+        "macg", "podcast and chill", "podcast and chill with macg", "podcast and chill network",
+    }
+    if is_macg_umbrella or pub.casefold() == "spreading humours":
+        if re.search(r"\b(?:podcast\s*(?:and|&)\s*chill|roast|macg|sol(?:\s+phenduka)?)\b", low):
+            return "Podcast And Chill With MacG"
+    if is_macg_umbrella:
         if re.search(r"\b(?:music\s+pulse|zaba|dlala\s+thukzin)\b", low) and "music pulse" in low:
             return "Music Pulse"
         if re.search(r"\b(?:chillers\s+punch)\b", low):
             return "Chillers Punch"
-        if re.search(r"\b(?:spreading\s+humours|seemo|yanda|mohau|kelvin\s+shayi|shabba)\b", low):
+        if re.search(r"\b(?:spreading\s+humours|seemo|yanda|mohau|kelvin\s+shayi)\b", low):
             return "Spreading Humours"
         if re.search(r"\b(?:read\s+the\s+room|somizi)\b", low):
             return "Read The Room"
@@ -1190,12 +1278,62 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
     return picked_ent[:20].strip(), " ".join(focus_toks)[:24].strip()
 
 
+_DANGLING_TRIM_WORDS = frozenset({
+    "a", "an", "and", "or", "but", "with", "to", "of", "the", "in", "on", "for", "at",
+    "from", "into", "over", "about", "as", "by", "after", "before", "is", "are", "was",
+    "were", "who", "what", "why", "how", "when", "where", "that", "this", "their", "my",
+    "your", "his", "her", "our", "its", "helping",
+})
+
+_SENSITIVE_SHORT_TOPIC_RE = re.compile(
+    r"\b(?:abuse[ds]?|abusing|assault(?:ed|s|ing)?|sexual(?:ly)?|rape[ds]?|raping|"
+    r"trauma(?:tic|tized)?|gbv|crime[s]?|criminal|death[s]?|murder(?:ed|s|ing)?|"
+    r"harass(?:ed|ment|ing)?|shoot(?:ing|s)?|arrest(?:ed|s|ing)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_short_topic(text: str) -> bool:
+    """Return True when a Short touches abuse, assault, sexual violence, GBV, crime, death, or arrest."""
+    return bool(_SENSITIVE_SHORT_TOPIC_RE.search(str(text or "")))
+
+
 def _trim_phrase_cap(text: str, max_len: int) -> str:
     txt = re.sub(r"\s+", " ", str(text or "")).strip()
     if len(txt) <= max_len:
         return txt
-    cut = txt[:max_len].rsplit(" ", 1)[0].strip()
-    return cut if cut else txt[:max_len].strip()
+    if len(txt) > max_len and not txt[max_len].isspace():
+        cut = txt[:max_len].rsplit(" ", 1)[0].strip()
+    else:
+        cut = txt[:max_len].strip()
+    if not cut:
+        cut = txt[:max_len].strip()
+    cut = cut.rstrip(" |—–-:,;")
+    parts = cut.split()
+    while len(parts) > 2 and parts[-1].rstrip(".,!?;:").casefold() in _DANGLING_TRIM_WORDS:
+        parts.pop()
+    return " ".join(parts).rstrip(" |—–-:,;")
+
+
+def _short_callout_overlaps_topic(callout_src: str, *topic_texts: str, threshold: float = 0.60) -> bool:
+    """Return True when callout_src repeats >= 60% of topic/headline tokens (preventing empty tautologies)."""
+    stop = frozenset({"the", "a", "an", "to", "for", "of", "on", "in", "over", "about", "and", "with", "is", "are", "was", "were", "at", "by", "shorts", "key", "takeaway"})
+    c_toks = {
+        re.sub(r"[^a-z0-9]+", "", t.casefold())
+        for t in re.findall(r"[A-Za-z0-9%'’-]+", str(callout_src or ""))
+    }
+    c_toks = {t for t in c_toks if t and t not in stop}
+    if not c_toks:
+        return True
+    ref_toks = {
+        re.sub(r"[^a-z0-9]+", "", t.casefold())
+        for ref in topic_texts
+        for t in re.findall(r"[A-Za-z0-9%'’-]+", str(ref or ""))
+    }
+    ref_toks = {t for t in ref_toks if t and t not in stop}
+    if not ref_toks:
+        return False
+    return (len(c_toks & ref_toks) / float(len(c_toks))) >= float(threshold)
 
 
 def _build_short_editorial_framing(
@@ -1203,15 +1341,29 @@ def _build_short_editorial_framing(
     *,
     publisher: str = "",
     source_title: str = "",
+    segment_text: str = "",
 ) -> dict[str, str]:
-    """Generate topic- & entity-specific editorial thesis + closing debate prompt for Shorts."""
-    clean_head = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or "")), flags=re.I).strip()
+    """Generate topic- & entity-specific editorial thesis + tone-aware debate prompt without tautology cards."""
+    clean_head = _cross_check_short_headline_names(
+        re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or "")), flags=re.I).strip(),
+        source_title=source_title,
+        transcript_text=segment_text,
+    )
     subject, focus = _extract_short_subject_and_focus(clean_head, source_title, publisher)
     subj_up = subject.upper()
     focus_up = focus.upper()
     hay = f"{clean_head} {source_title}".casefold()
+    sensitive = _is_sensitive_short_topic(f"{clean_head} {source_title} {segment_text}")
 
-    if any(k in hay for k in ("expose", "exposed", "receipt", "lied", "lie", "proof", "scam", "fake")):
+    if sensitive:
+        if any(k in hay for k in ("arrest", "court", "jail", "lawsuit", "sue", "case", "police")):
+            lens = "CASE UPDATE"
+        elif any(k in hay for k in ("expose", "exposed", "receipt", "proof")):
+            lens = "RECEIPT CHECK"
+        else:
+            lens = "STATEMENT CHECK"
+        debate_raw = "SENSITIVE STORY • SHARE THOUGHTS RESPECTFULLY"
+    elif any(k in hay for k in ("expose", "exposed", "receipt", "lied", "lie", "proof", "scam", "fake")):
         lens = "RECEIPT CHECK"
         debate_raw = f"DOES {subj_up} HAVE RECEIPTS? YES OR NO"
     elif any(k in hay for k in ("clap back", "responds", "response", "react", "defends", "apolog")):
@@ -1237,7 +1389,10 @@ def _build_short_editorial_framing(
         thesis_cand = f"{subj_up} • {lens}"
 
     callout_src = focus_up or subj_up
-    short_mid_callout = _trim_phrase_cap(f"KEY TAKEAWAY: {callout_src}", 44)
+    if _short_callout_overlaps_topic(callout_src, clean_head, source_title):
+        short_mid_callout = ""
+    else:
+        short_mid_callout = _trim_phrase_cap(f"KEY TAKEAWAY: {callout_src}", 44)
     return {
         "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 46),
         "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
@@ -1267,10 +1422,22 @@ def _append_short_verdict_outro_card(
 
     out_dir = storage.temp_dir / f"short_verdict_{vid}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    clean_head = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or source_title or "Mzansi Debate")), flags=re.I).strip()
+    clean_head = _cross_check_short_headline_names(
+        re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(headline or source_title or "Mzansi Debate")), flags=re.I).strip(),
+        source_title=source_title,
+        transcript_text=segment_text,
+    )
+    sensitive = _is_sensitive_short_topic(f"{clean_head} {source_title} {segment_text}")
     topic_short = _trim_phrase_cap(clean_head, 56) or "this clip"
-    verdict_line = f"{topic_short} — what do you think? Drop your verdict below."
-    txt_sha = hashlib.sha256(verdict_line.encode("utf-8")).hexdigest()[:10]
+    if sensitive:
+        verdict_line = f"{topic_short} — a sensitive situation. Share your thoughts respectfully."
+        tag_s = "KLIPPING SA  •  STORY CONTEXT"
+        cta_s = "SENSITIVE STORY • SHARE THOUGHTS RESPECTFULLY"
+    else:
+        verdict_line = f"{topic_short} — what do you think? Drop your verdict below."
+        tag_s = "KLIPPING SA  •  YOUR VERDICT"
+        cta_s = "FAIR OR CAP? COMMENT BELOW"
+    txt_sha = hashlib.sha256(f"{verdict_line}|{cta_s}".encode("utf-8")).hexdigest()[:10]
     card_dur = 1.20
     wav_path = out_dir / f"swoosh_{txt_sha}.wav"
     w_rate = 48000
@@ -1324,7 +1491,6 @@ def _append_short_verdict_outro_card(
     pill_h = max(62, int(height * 0.044))
     draw.rounded_rectangle([pad_x, pill_y, width - pad_x, pill_y + pill_h], radius=16, fill="#FFD047")
     f_tag = _fnt(max(26, int(width * 0.032)), True)
-    tag_s = "KLIPPING SA  •  YOUR VERDICT"
     tw_tag = draw.textlength(tag_s, font=f_tag)
     draw.text(((width - tw_tag) * 0.5, pill_y + pill_h * 0.22), tag_s, font=f_tag, fill="#090D18")
 
@@ -1359,10 +1525,14 @@ def _append_short_verdict_outro_card(
     cta_y = int(height * 0.77)
     cta_h = max(66, int(height * 0.048))
     draw.rounded_rectangle([pad_x, cta_y, width - pad_x, cta_y + cta_h], radius=18, fill="#19233A", outline="#47D0FF", width=3)
-    f_cta = _fnt(max(24, int(width * 0.030)), True)
-    cta_s = "FAIR OR CAP? COMMENT BELOW"
+    cta_sz = max(24, int(width * 0.030))
+    f_cta = _fnt(cta_sz, True)
+    max_cta_w = (width - pad_x * 2) - 40
+    while cta_sz > 16 and draw.textlength(cta_s, font=f_cta) > max_cta_w:
+        cta_sz -= 2
+        f_cta = _fnt(cta_sz, True)
     tw_cta = draw.textlength(cta_s, font=f_cta)
-    draw.text(((width - tw_cta) * 0.5, cta_y + cta_h * 0.24), cta_s, font=f_cta, fill="#FFFFFF")
+    draw.text(((width - tw_cta) * 0.5, cta_y + (cta_h - cta_sz) * 0.42), cta_s, font=f_cta, fill="#FFFFFF")
     canvas.save(card_png, "PNG")
 
     card_mp4 = out_dir / f"verdict_seg_{txt_sha}.mp4"
@@ -1458,10 +1628,17 @@ def _append_short_verdict_outro_card(
 def _build_short_debate_cta(title: str, publisher: str) -> str:
     clean_t = re.sub(r"#shorts\b", "", re.sub(r"\s+", " ", str(title or "")), flags=re.I).strip()
     lead = clean_t.split("|", 1)[0].strip() if clean_t else (publisher or "this moment")
-    if len(lead) > 48:
-        lead = lead[:48].rsplit(" ", 1)[0].strip()
+    lead = _trim_phrase_cap(lead, 48).rstrip(" ?!.,;:-—–")
+    lead_parts = lead.split()
+    while len(lead_parts) > 2 and lead_parts[-1].casefold() in _DANGLING_TRIM_WORDS:
+        lead_parts.pop()
+    lead = " ".join(lead_parts) or (publisher or "this moment")
+    if _is_sensitive_short_topic(f"{clean_t} {lead}"):
+        question = f"What are your thoughts on {lead}? Share respectfully in the comments."
+    else:
+        question = f"Who's right in {lead}? Drop your verdict in the comments!"
     return (
-        f"Who's right in {lead}? Drop your verdict in the comments!\n"
+        f"{question}\n"
         "Subscribe to @klippingsa for daily South African pop-culture & creator breakdowns."
     )
 
@@ -1682,11 +1859,11 @@ def _faster_whisper_transcribe(
     src = audio_cache if audio_cache.is_file() else mp4_path
     initial_prompt = (
         "South African entertainment conversation: Cyan Boujee, MacG, Sol Phenduka, L-Tido, K.O, "
-        "Nota Baloyi, Sbusiso, Sfiso, Scorpio Siya, Skorpioen, Don Design, Somizi, AKA, Read The Room, "
-        "New Gen Podcast, Ghost Hlubi, Seemah, Lasizwe, Patrice Motsepe, NSFAS, "
-        "Naqueeda, Spreading Humours, King Oumar, Thato, chillers, MaWhoo, "
-        "Minnie Dlamini, Quinton Jones, Bazozwa, Black Coffee, UpClose ZA, Open Chats Podcast, "
-        "moer, moer him, broer, yokuthi, Gudzumela, popayi, res mommy, umkhaba, angithi, gava, grootman, segue."
+        "Nota Baloyi, Shabba, Dudu, TallAssMo, Bonita, Sonwabile, Zaba, iPlan, Moët, Spreading Humours, "
+        "Podcast and Chill, Cape Town Roast, Sbusiso, Sfiso, Scorpio Siya, Skorpioen, Don Design, Somizi, AKA, "
+        "Read The Room, New Gen Podcast, Ghost Hlubi, Seemah, Lasizwe, Patrice Motsepe, NSFAS, "
+        "Naqueeda, King Oumar, Thato, chillers, MaWhoo, Minnie Dlamini, Quinton Jones, Bazozwa, Black Coffee, "
+        "UpClose ZA, Open Chats Podcast, moer, broer, yokuthi, Gudzumela, popayi, res mommy, umkhaba, angithi, gava, grootman, segue."
     )
 
     def _run_whisper(cand_model: str) -> tuple[list[dict[str, Any]], int, str]:
@@ -2467,7 +2644,11 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
 
             def _in_container_editor(root, *, manifest, config):
                 if isinstance(manifest, dict):
-                    from klippingsa_source_dialogue import proofread_sa_transcript_words
+                    from klippingsa_source_dialogue import (
+                        enforce_window_word_alignment,
+                        proofread_sa_transcript_words,
+                        snap_short_sentence_window,
+                    )
 
                     srcs = manifest.get("sources") or []
                     src_tr_rec = (srcs[0].get("transcript") or {}) if srcs and isinstance(srcs[0], dict) else {}
@@ -2482,60 +2663,134 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                             tr_words_raw = None
                     for p in manifest.get("projects") or []:
                         if isinstance(p, dict) and p.get("kind") == "short":
+                            segs_p = p.get("segments") or []
+                            slice_words: list[dict[str, Any]] = []
+                            if segs_p and isinstance(segs_p[0], dict):
+                                seg0_p = segs_p[0]
+                                if seg0_p.get("evidence_attribution"):
+                                    seg0_p["evidence_attribution"] = _resolve_short_display_publisher(
+                                        str(seg0_p.get("evidence_attribution") or ""),
+                                        f"{src0.get('public_title', '')} {cand.get('search_anchor', '')}",
+                                    )
+                                s0 = float(seg0_p.get("source_start", 0.0) or 0.0)
+                                e0 = float(seg0_p.get("source_end", 0.0) or 0.0)
+                                if isinstance(tr_words_raw, list) and tr_words_raw and e0 > s0:
+                                    snapped_s, snapped_e, snap_info = snap_short_sentence_window(tr_words_raw, s0, e0)
+                                    if snap_info.get("snapped") and (abs(snapped_s - s0) > 0.02 or abs(snapped_e - e0) > 0.02):
+                                        can_commit_snap = True
+                                        if p.get("reviewed_camera_plan") and srcs and isinstance(srcs[0], dict) and srcs[0].get("path"):
+                                            try:
+                                                from sources.klippingsa_trace_framing import plan_short_camera
+                                                src_media_p = Path(str(srcs[0]["path"]))
+                                                if src_media_p.is_file():
+                                                    anchors_new = [
+                                                        float(w.get("end", 0.0))
+                                                        for w in tr_words_raw
+                                                        if isinstance(w, dict) and snapped_s <= float(w.get("start", -1.0)) <= float(w.get("end", -1.0)) <= snapped_e
+                                                    ]
+                                                    proof_new = storage.output(f"research/story_trace/shorts/{vid}.snapped.framing.json")
+                                                    proof_new.parent.mkdir(parents=True, exist_ok=True)
+                                                    new_framing = plan_short_camera(
+                                                        src_media_p,
+                                                        snapped_s,
+                                                        snapped_e,
+                                                        anchors_new,
+                                                        str(srcs[0].get("sha256") or src0.get("media_sha256") or ""),
+                                                        proof_new,
+                                                        scene_aware=(os.environ.get("SA_BOT_KLIPPINGSA_SPEAKER_FRAMING") == "1"),
+                                                    )
+                                                    if isinstance(new_framing, dict):
+                                                        p["reviewed_camera_plan"] = new_framing
+                                                    else:
+                                                        can_commit_snap = False
+                                            except Exception:
+                                                can_commit_snap = False
+                                        if can_commit_snap:
+                                            s0, e0 = snapped_s, snapped_e
+                                            seg0_p["source_start"] = s0
+                                            seg0_p["source_end"] = e0
+                                            seg0_p["sentence_start"] = s0
+                                            seg0_p["sentence_end"] = e0
+                                            seg0_p["duration"] = round(e0 - s0, 3)
+                                            print(f"[cloud] short_sentence_snap vid={vid} s0={s0:.3f} e0={e0:.3f}", flush=True)
+
+                                if isinstance(tr_words_raw, list) and e0 > s0:
+                                    aligned_slice, align_fixes = enforce_window_word_alignment(tr_words_raw, s0, e0)
+                                    # Build mapping back into tr_words_raw inside [s0, e0]
+                                    slice_words = [dict(w) for w in aligned_slice]
+                                    if p.get("clip_headline"):
+                                        p["clip_headline"] = _cross_check_short_headline_names(
+                                            str(p["clip_headline"]),
+                                            source_title=str(src0.get("public_title") or ""),
+                                            transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
+                                        )
+                                    fixes_s = proofread_sa_transcript_words(
+                                        slice_words,
+                                        title=str(p.get("clip_headline") or src0.get("public_title") or ""),
+                                        topic=str(cand.get("search_anchor") or ""),
+                                        api_key=gem_key_boot,
+                                    )
+                                    if p.get("clip_headline"):
+                                        p["clip_headline"] = _cross_check_short_headline_names(
+                                            str(p["clip_headline"]),
+                                            source_title=str(src0.get("public_title") or ""),
+                                            transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
+                                        )
+                                    if (fixes_s > 0 or align_fixes > 0) and slice_words:
+                                        outside_pre = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("end", 0.0) or 0.0) <= s0]
+                                        outside_post = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("start", 0.0) or 0.0) >= e0]
+                                        tr_words_raw = [*outside_pre, *slice_words, *outside_post]
+                                        proof_tr_path = Path(str(tr_path_raw)).with_name(f"{vid}.slang_proof.json")
+                                        if isinstance(tr_payload_raw, dict):
+                                            rebuilt_segs = [
+                                                {
+                                                    "start": float(tr_words_raw[0].get("start", 0.0)),
+                                                    "end": float(tr_words_raw[-1].get("end", 0.0)),
+                                                    "text": " ".join(str(x.get("word") or x.get("text") or "").strip() for x in tr_words_raw),
+                                                    "words": list(tr_words_raw),
+                                                }
+                                            ] if tr_words_raw else []
+                                            out_tr_obj = {**tr_payload_raw, "words": tr_words_raw, "segments": rebuilt_segs}
+                                        else:
+                                            out_tr_obj = tr_words_raw
+                                        proof_tr_path.write_text(json.dumps(out_tr_obj, ensure_ascii=False), encoding="utf-8")
+                                        proof_sha = _file_sha(proof_tr_path)
+                                        srcs[0]["transcript"]["path"] = str(proof_tr_path)
+                                        srcs[0]["transcript"]["sha256"] = proof_sha
+                                        if isinstance(manifest.get("source"), dict) and isinstance(manifest["source"].get("transcript"), dict):
+                                            manifest["source"]["transcript"]["path"] = str(proof_tr_path)
+                                            manifest["source"]["transcript"]["sha256"] = proof_sha
+                                        seg0_p["text"] = " ".join(str(w.get("word") or "") for w in slice_words).strip()
+                                        if len(slice_words) >= 4:
+                                            seg0_p["evidence_quote"] = " ".join(str(w.get("word") or "") for w in slice_words[:5]).strip()
+                                        print(f"[cloud] short_slang_proofread vid={vid} fixes={fixes_s} align={align_fixes}", flush=True)
+
+                            if p.get("clip_headline"):
+                                p["clip_headline"] = _cross_check_short_headline_names(
+                                    str(p["clip_headline"]),
+                                    source_title=str(src0.get("public_title") or ""),
+                                    transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
+                                )
                             framing = _build_short_editorial_framing(
                                 str(p.get("clip_headline") or cand["search_anchor"] or ""),
                                 publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),
                                 source_title=str(src0.get("public_title") or ""),
+                                segment_text=" ".join(str(w.get("word") or "") for w in slice_words),
                             )
-                            p.setdefault("short_editorial_thesis", framing["short_editorial_thesis"])
+                            p["short_editorial_thesis"] = framing["short_editorial_thesis"]
                             if os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") == "1":
                                 p.pop("short_debate_prompt", None)
                             else:
-                                p.setdefault("short_debate_prompt", framing["short_debate_prompt"])
-                            p.setdefault("short_mid_callout", framing["short_mid_callout"])
-                            segs_p = p.get("segments") or []
-                            if isinstance(tr_words_raw, list) and segs_p and isinstance(segs_p[0], dict):
-                                s0 = float(segs_p[0].get("source_start", 0.0) or 0.0)
-                                e0 = float(segs_p[0].get("source_end", 0.0) or 0.0)
-                                slice_idxs = [
-                                    idx_w for idx_w, w_obj in enumerate(tr_words_raw)
-                                    if isinstance(w_obj, dict) and float(w_obj.get("end", 0.0)) > s0 and float(w_obj.get("start", 0.0)) < e0
-                                ]
-                                slice_words = [dict(tr_words_raw[idx_w]) for idx_w in slice_idxs]
-                                fixes_s = proofread_sa_transcript_words(
-                                    slice_words,
-                                    title=str(p.get("clip_headline") or src0.get("public_title") or ""),
-                                    topic=str(cand.get("search_anchor") or ""),
-                                    api_key=gem_key_boot,
-                                )
-                                if fixes_s > 0:
-                                    for idx_w, fixed_w in zip(slice_idxs, slice_words):
-                                        tr_words_raw[idx_w]["word"] = fixed_w.get("word", fixed_w.get("text", ""))
-                                        tr_words_raw[idx_w]["text"] = tr_words_raw[idx_w]["word"]
-                                    proof_tr_path = Path(str(tr_path_raw)).with_name(f"{vid}.slang_proof.json")
-                                    if isinstance(tr_payload_raw, dict):
-                                        rebuilt_segs = [
-                                            {"start": float(tr_words_raw[0].get("start", 0.0)), "end": float(tr_words_raw[-1].get("end", 0.0)), "text": " ".join(str(x.get("word") or x.get("text") or "").strip() for x in tr_words_raw), "words": list(tr_words_raw)}
-                                        ] if tr_words_raw else []
-                                        out_tr_obj = {**tr_payload_raw, "words": tr_words_raw, "segments": rebuilt_segs}
-                                    else:
-                                        out_tr_obj = tr_words_raw
-                                    proof_tr_path.write_text(json.dumps(out_tr_obj, ensure_ascii=False), encoding="utf-8")
-                                    proof_sha = _file_sha(proof_tr_path)
-                                    srcs[0]["transcript"]["path"] = str(proof_tr_path)
-                                    srcs[0]["transcript"]["sha256"] = proof_sha
-                                    if isinstance(manifest.get("source"), dict) and isinstance(manifest["source"].get("transcript"), dict):
-                                        manifest["source"]["transcript"]["path"] = str(proof_tr_path)
-                                        manifest["source"]["transcript"]["sha256"] = proof_sha
-                                    segs_p[0]["text"] = " ".join(str(w.get("word") or "") for w in slice_words).strip()
-                                    if len(slice_words) >= 4:
-                                        segs_p[0]["evidence_quote"] = " ".join(str(w.get("word") or "") for w in slice_words[:5]).strip()
-                                    print(f"[cloud] short_slang_proofread vid={vid} fixes={fixes_s}", flush=True)
+                                p["short_debate_prompt"] = framing["short_debate_prompt"]
+                            if framing["short_mid_callout"]:
+                                p["short_mid_callout"] = framing["short_mid_callout"]
+                            else:
+                                p.pop("short_mid_callout", None)
                             try:
                                 _attach_short_investigative_receipts(
                                     p,
                                     vid=vid,
-                                    words=(slice_words if isinstance(tr_words_raw, list) and segs_p else []),
+                                    words=slice_words,
                                     headline=str(p.get("clip_headline") or cand["search_anchor"] or ""),
                                     source_title=str(src0.get("public_title") or ""),
                                     publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),

@@ -733,6 +733,138 @@ def _apply_solo_punch_ins(shots, observations, width, height, word_edges, source
     return result
 
 
+def _extract_row_candidate_faces(row, height):
+    """Collect candidate foreground face boxes and aligned mouth scores from an observation row."""
+    faces_out = []
+    scores_out = []
+    seen = set()
+
+    def _add(box, sc=0.0):
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            return
+        try:
+            t = tuple(int(round(float(v))) for v in box[:4])
+            s_val = float(sc or 0.0)
+        except (TypeError, ValueError):
+            return
+        if t[2] <= 0 or t[3] <= 0:
+            return
+        if t in seen:
+            idx = faces_out.index(t)
+            if s_val > scores_out[idx]:
+                scores_out[idx] = s_val
+            return
+        seen.add(t)
+        faces_out.append(t)
+        scores_out.append(s_val)
+
+    raw_faces = row.get("faces") or []
+    raw_scores = row.get("mouth_scores") or []
+    for idx, f in enumerate(raw_faces):
+        sc = float(raw_scores[idx]) if idx < len(raw_scores) else 0.0
+        _add(f, sc)
+
+    for sample in (row.get("face_samples") or ()):
+        items = (
+            sample
+            if isinstance(sample, (list, tuple)) and (not sample or isinstance(sample[0], (list, tuple)))
+            else ([sample] if isinstance(sample, (list, tuple)) and len(sample) >= 4 else ())
+        )
+        for f in items:
+            _add(f, 0.0)
+
+    raw_dets = row.get("raw_detections") or []
+    mid_dets = raw_dets[2] if len(raw_dets) >= 3 else (raw_dets[0] if raw_dets else [])
+    min_h = max(24.0, float(height or 720) * 0.055)
+    for d in (mid_dets or []):
+        if not isinstance(d, dict):
+            continue
+        bbox = d.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            continue
+        if float(d.get("score", 0.0) or 0.0) < 0.60:
+            continue
+        if float(bbox[3]) < min_h:
+            continue
+        _add(bbox, 0.0)
+
+    return faces_out, scores_out
+
+
+def _crop_contains_any_face(crop, faces, width):
+    if not crop or not faces:
+        return False
+    return any(contains_faces(crop, [f], margin=0.0, source_width=width) for f in faces)
+
+
+def _portrait_crop_for_box(face, width, height, *, min_height_ratio=0.45):
+    crop = crop_for_face(face, width, height, min_height_ratio=min_height_ratio)
+    if crop and contains_faces(crop, [face], margin=0.02, source_width=width):
+        return crop
+    fx, fy, fw, fh = (float(v) for v in face[:4])
+    cx = fx + fw * 0.5
+    cy = fy + fh * 0.5
+    ch_s = int(height) - (int(height) % 2)
+    cw_s = int(round(ch_s * 9.0 / 16.0))
+    cw_s -= cw_s % 2
+    if cw_s > width:
+        cw_s = int(width) - (int(width) % 2)
+        ch_s = int(round(cw_s * 16.0 / 9.0))
+        ch_s -= ch_s % 2
+    sx = max(0, min(int(width) - cw_s, int(round(cx - cw_s * 0.5))))
+    sy = max(0, min(int(height) - ch_s, int(round(cy - ch_s * 0.4))))
+    sx -= sx % 2
+    sy -= sy % 2
+    return [sx, sy, cw_s, ch_s]
+
+
+def _pick_active_speaker_face(row, width, height):
+    """Select the face with highest mouth/jaw motion over larger silent listeners."""
+    faces, scores = _extract_row_candidate_faces(row, height)
+    if not faces:
+        return None, 0.0
+    max_sc = max(scores) if scores else 0.0
+    if max_sc > 0.05:
+        best_i = max(range(len(faces)), key=lambda i: (float(scores[i]), float(faces[i][2]) * float(faces[i][3])))
+        return faces[best_i], float(scores[best_i])
+    best_i = max(range(len(faces)), key=lambda i: (float(faces[i][2]) * float(faces[i][3]), -abs((faces[i][0] + faces[i][2] * 0.5) - width * 0.5)))
+    return faces[best_i], 0.0
+
+
+def reject_zero_face_desk_crops(observations, width, height):
+    """Reject center/desk-logo crops when >=1 face exists in the frame, and prioritize active mouth motion."""
+    if not observations:
+        return observations
+    for row in observations:
+        if row.get("pane_crops"):
+            continue
+        crop = row.get("crop_pixels")
+        faces, scores = _extract_row_candidate_faces(row, height)
+        if not faces:
+            continue
+        if not crop or not _crop_contains_any_face(crop, faces, width):
+            best_face, _ = _pick_active_speaker_face(row, width, height)
+            if best_face is not None:
+                new_crop = _portrait_crop_for_box(best_face, width, height, min_height_ratio=0.45)
+                row.update(crop_pixels=new_crop, tracked_faces=[best_face], recovery="REJECTED_ZERO_FACE_DESK_CROP")
+                continue
+        if crop and len(faces) >= 2 and scores:
+            best_i = max(range(len(scores)), key=lambda i: (float(scores[i]), float(faces[i][2]) * float(faces[i][3])))
+            best_score = float(scores[best_i])
+            best_face = faces[best_i]
+            if best_score >= 0.35 and not contains_faces(crop, [best_face], margin=0.0, source_width=width):
+                in_scores = [
+                    float(scores[i])
+                    for i, f in enumerate(faces)
+                    if contains_faces(crop, [f], margin=0.02, source_width=width)
+                ]
+                cur_max = max(in_scores, default=0.0)
+                if best_score > cur_max * 1.35 + 0.10:
+                    new_crop = _portrait_crop_for_box(best_face, width, height, min_height_ratio=0.45)
+                    row.update(crop_pixels=new_crop, tracked_faces=[best_face], recovery="ACTIVE_SPEAKER_PRIORITY")
+    return observations
+
+
 def _recover_active_intervals(observations, width, height):
     """Opt-in recovery for multi-person studio shots without wall-poster interference."""
     for _ in range(2):
@@ -743,6 +875,8 @@ def _recover_active_intervals(observations, width, height):
             samples = row.get("face_samples") or []
             if len(samples) != 5 or not all(samples):
                 continue
+            r_faces = row.get("faces") or []
+            r_scores = row.get("mouth_scores") or []
             for adj_idx in (index - 1, index + 1):
                 if not 0 <= adj_idx < len(observations):
                     continue
@@ -750,6 +884,16 @@ def _recover_active_intervals(observations, width, height):
                 adj_crop = adj.get("crop_pixels")
                 if adj.get("scene_id") != row.get("scene_id") or not adj_crop:
                     continue
+                # Never overwrite a shot with a clearly active speaker outside adj_crop
+                if r_faces and len(r_faces) == len(r_scores):
+                    best_ri = max(range(len(r_scores)), key=lambda i: float(r_scores[i]))
+                    best_rsc = float(r_scores[best_ri])
+                    in_adj_sc = max(
+                        (float(r_scores[i]) for i, f in enumerate(r_faces) if contains_faces(adj_crop, [f], margin=.05, source_width=width)),
+                        default=0.0,
+                    )
+                    if best_rsc >= 0.35 and not contains_faces(adj_crop, [r_faces[best_ri]], margin=.02, source_width=width) and best_rsc > in_adj_sc * 1.35 + 0.10:
+                        continue
                 matched = []
                 crop_cx = adj_crop[0] + adj_crop[2] / 2
                 for sample in samples:
@@ -779,7 +923,20 @@ def _recover_active_intervals(observations, width, height):
                 row.update(pane_crops=panes, recovery="STABLE_CORE_REACTION_PANES")
                 continue
         if tracks:
-            best_track = max(tracks, key=lambda tr: _median([f[3] for f in tr]))
+            r_faces = row.get("faces") or []
+            r_scores = row.get("mouth_scores") or []
+
+            def _track_priority(tr):
+                med_h = _median([f[3] for f in tr])
+                m_sc = 0.0
+                if r_faces and len(r_faces) == len(r_scores):
+                    ref_f = tr[2]
+                    best_fi = min(range(len(r_faces)), key=lambda i: abs(r_faces[i][0] - ref_f[0]) + abs(r_faces[i][1] - ref_f[1]))
+                    if abs(r_faces[best_fi][0] - ref_f[0]) <= max(20.0, ref_f[2] * 0.45):
+                        m_sc = float(r_scores[best_fi])
+                return (m_sc if m_sc >= 0.15 else 0.0, med_h)
+
+            best_track = max(tracks, key=_track_priority)
             same_scene_crops = [other["crop_pixels"] for other in observations
                                 if other.get("crop_pixels") and other.get("scene_id") == row.get("scene_id")]
             reused = next((c for c in same_scene_crops if contains_faces(c, best_track, margin=.05, source_width=width)), None)
@@ -789,8 +946,8 @@ def _recover_active_intervals(observations, width, height):
     return observations
 
 
-def _retarget_long_silent_locks(observations, width, height, *, max_silent_s=6.0):
-    """Break up >6s contiguous single-crop locks when another detected face shows clear mouth activity."""
+def _retarget_long_silent_locks(observations, width, height, *, max_silent_s=2.4):
+    """Break up contiguous silent-listener locks when another detected face shows clear mouth activity."""
     if not observations:
         return
     def _face_center(box):
@@ -1016,9 +1173,23 @@ def _recover_active_broll_and_gaps(observations, width, height):
         if row.get("crop_pixels") or row.get("pane_crops"):
             continue
         samples = row.get("face_samples") or []
+        frame_faces, _ = _extract_row_candidate_faces(row, height)
         tracks = _stable_tracks(samples)
         if tracks:
-            best_track = max(tracks, key=lambda tr: _median([f[3] for f in tr]))
+            r_faces = row.get("faces") or []
+            r_scores = row.get("mouth_scores") or []
+
+            def _trk_key(tr):
+                med_h = _median([f[3] for f in tr])
+                m_sc = 0.0
+                if r_faces and len(r_faces) == len(r_scores):
+                    ref_f = tr[2]
+                    best_fi = min(range(len(r_faces)), key=lambda i: abs(r_faces[i][0] - ref_f[0]) + abs(r_faces[i][1] - ref_f[1]))
+                    if abs(r_faces[best_fi][0] - ref_f[0]) <= max(20.0, ref_f[2] * 0.45):
+                        m_sc = float(r_scores[best_fi])
+                return (m_sc if m_sc >= 0.15 else 0.0, med_h)
+
+            best_track = max(tracks, key=_trk_key)
             left = min(f[0] for f in best_track)
             top = min(f[1] for f in best_track)
             right = max(f[0] + f[2] for f in best_track)
@@ -1027,24 +1198,13 @@ def _recover_active_broll_and_gaps(observations, width, height):
             if crop and contains_faces(crop, best_track, margin=.05, source_width=width):
                 row.update(crop_pixels=crop, tracked_faces=best_track, recovery="STABLE_SINGLE_FALLBACK")
                 continue
-        raw_mid = [
-            tuple(int(v) for v in d["bbox"])
-            for d in ((row.get("raw_detections") or [[]] * 5)[2] if len(row.get("raw_detections") or []) >= 3 else [])
-            if float(d.get("score", 0.0)) >= 0.70
-            and int(d["bbox"][3]) >= height * 0.055
-            and int(d["bbox"][1]) < height * 0.65
-        ]
-        if raw_mid and not any(samples):
-            best_raw = max(raw_mid, key=lambda f: f[3])
-            crop = crop_for_face(best_raw, width, height, min_height_ratio=0.42)
-            if crop and contains_faces(crop, [best_raw], margin=.05, source_width=width):
-                row.update(crop_pixels=crop, tracked_faces=[best_raw], recovery="WIDE_RAW_FACE_RECOVERY")
-                continue
-        raw_all_mid = [
-            tuple(int(v) for v in d["bbox"])
-            for d in ((row.get("raw_detections") or [[]] * 5)[2] if len(row.get("raw_detections") or []) >= 3 else [])
-            if float(d.get("score", 0.0)) >= 0.75 and int(d["bbox"][3]) >= height * 0.055
-        ]
+        if frame_faces:
+            best_face, _ = _pick_active_speaker_face(row, width, height)
+            if best_face is not None:
+                crop = _portrait_crop_for_box(best_face, width, height, min_height_ratio=0.42)
+                if crop and contains_faces(crop, [best_face], margin=.02, source_width=width):
+                    row.update(crop_pixels=crop, tracked_faces=[best_face], recovery="WIDE_RAW_FACE_RECOVERY")
+                    continue
         same_scene = [
             (abs(other_idx - index), other_idx > index, observations[other_idx])
             for other_idx in range(len(observations))
@@ -1057,8 +1217,8 @@ def _recover_active_broll_and_gaps(observations, width, height):
             cand_src = same_scene[0][2]
             cand_crop = cand_src.get("crop_pixels")
             skip_bad_neighbor = bool(
-                len(raw_all_mid) >= 2 and cand_crop and not cand_src.get("pane_crops")
-                and not any(contains_faces(cand_crop, [f], margin=.05, source_width=width) for f in raw_all_mid)
+                frame_faces and cand_crop and not cand_src.get("pane_crops")
+                and not _crop_contains_any_face(cand_crop, frame_faces, width)
             )
             if not skip_bad_neighbor:
                 _copy_composition(row, cand_src, "SAME_SCENE_CONTINUITY")
@@ -1071,7 +1231,18 @@ def _recover_active_broll_and_gaps(observations, width, height):
                 and (observations[adj_idx].get("crop_pixels") or observations[adj_idx].get("pane_crops"))
             ]
             if adjacent:
-                _copy_composition(row, adjacent[0], "BRIEF_TRANSITION_CONTINUITY")
+                cand_adj = adjacent[0]
+                if not (frame_faces and cand_adj.get("crop_pixels") and not cand_adj.get("pane_crops") and not _crop_contains_any_face(cand_adj["crop_pixels"], frame_faces, width)):
+                    _copy_composition(row, cand_adj, "BRIEF_TRANSITION_CONTINUITY")
+                    continue
+        if frame_faces:
+            best_face, _ = _pick_active_speaker_face(row, width, height)
+            if best_face is not None:
+                row.update(
+                    crop_pixels=_portrait_crop_for_box(best_face, width, height, min_height_ratio=0.45),
+                    tracked_faces=[best_face],
+                    recovery="ACTIVE_FACE_GAP_RECOVERY",
+                )
                 continue
         row.update(crop_pixels=center_crop, recovery="BROLL_CENTER_PORTRAIT")
     return observations
@@ -1539,7 +1710,15 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
                     match = min(motion_faces[index], key=lambda f: abs(f[0]-face[0]) + abs(f[1]-face[1]), default=None)
                     activity.append(landmark_mouth_motion(frames[2], face, landmarks[2].get(face),
                         motion_frames[index], match, motion_landmarks[index].get(match)) if match else 0)
-                scores.append(min(activity) if len(activity) == 2 else 0)
+                sc_val = min(activity) if len(activity) == 2 else 0
+                if active_framing and sc_val <= 0.05 and len(activity) == 2 and max(activity) >= 1.8 and len(frames) >= 4 and len(detections) >= 4:
+                    m1 = min(detections[1], key=lambda f: abs(f[0]-face[0]) + abs(f[1]-face[1]), default=None)
+                    m3 = min(detections[3], key=lambda f: abs(f[0]-face[0]) + abs(f[1]-face[1]), default=None)
+                    if m1 and m3:
+                        jaw_d = landmark_mouth_motion(frames[1], m1, landmarks[1].get(m1), frames[3], m3, landmarks[3].get(m3))
+                        if jaw_d >= 1.2:
+                            sc_val = min(max(activity), jaw_d)
+                scores.append(sc_val)
             crop = speaker_crop(faces, scores, width, height, min_height_ratio=0.55 if active_framing else 0.0)
             if not valid_face_samples(detections) or b - a < .12:
                 crop = None
@@ -1700,53 +1879,30 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
             for row in observations:
                 row.pop("pane_crops", None)
                 if row.get("crop_pixels") is None:
-                    raw_faces = row.get("faces") or []
-                    raw_scores = row.get("mouth_scores") or []
-                    picked_box = None
-                    if (
-                        isinstance(raw_faces, (list, tuple))
-                        and isinstance(raw_scores, (list, tuple))
-                        and len(raw_faces) == len(raw_scores)
-                        and raw_faces
-                        and max(float(s) for s in raw_scores) > 0.01
-                    ):
-                        best_i = max(range(len(raw_scores)), key=lambda i: (float(raw_scores[i]), float(raw_faces[i][2]) * float(raw_faces[i][3])))
-                        cand_b = raw_faces[best_i]
-                        if isinstance(cand_b, (list, tuple)) and len(cand_b) >= 4:
-                            picked_box = tuple(float(v) for v in cand_b[:4])
-                    if picked_box is None:
-                        flat_faces = [
-                            tuple(float(v) for v in f[:4])
-                            for sample in (row.get("face_samples") or ())
-                            for f in (sample if isinstance(sample, (list, tuple)) and (not sample or isinstance(sample[0], (list, tuple))) else ([sample] if isinstance(sample, (list, tuple)) and len(sample) >= 4 else ()))
-                            if isinstance(f, (list, tuple)) and len(f) >= 4 and all(isinstance(v, (int, float)) for v in f[:4])
-                        ]
-                        if flat_faces:
-                            picked_box = max(flat_faces, key=lambda box: box[2] * box[3])
+                    picked_box, _ = _pick_active_speaker_face(row, width, height)
                     if picked_box is not None:
-                        fx, fy, fw, fh = picked_box
-                        cx = fx + fw * 0.5
-                        cy = fy + fh * 0.5
+                        sx, sy, cw_s, ch_s = _portrait_crop_for_box(picked_box, width, height, min_height_ratio=0.45)
+                        row.update(crop_pixels=[sx, sy, cw_s, ch_s], tracked_faces=[picked_box], recovery="SINGLE_PORTRAIT_NO_STACK")
                     else:
-                        cx, cy = width * 0.5, height * 0.42
-                    ch_s = int(height) - (int(height) % 2)
-                    cw_s = int(round(ch_s * 9.0 / 16.0))
-                    cw_s -= cw_s % 2
-                    if cw_s > width:
-                        cw_s = int(width) - (int(width) % 2)
-                        ch_s = int(round(cw_s * 16.0 / 9.0))
-                        ch_s -= ch_s % 2
-                    sx = max(0, min(int(width) - cw_s, int(round(cx - cw_s * 0.5))))
-                    sy = max(0, min(int(height) - ch_s, int(round(cy - ch_s * 0.4))))
-                    sx -= sx % 2
-                    sy -= sy % 2
-                    row.update(crop_pixels=[sx, sy, cw_s, ch_s], recovery="SINGLE_PORTRAIT_NO_STACK")
+                        ch_s = int(height) - (int(height) % 2)
+                        cw_s = int(round(ch_s * 9.0 / 16.0))
+                        cw_s -= cw_s % 2
+                        if cw_s > width:
+                            cw_s = int(width) - (int(width) % 2)
+                            ch_s = int(round(cw_s * 16.0 / 9.0))
+                            ch_s -= ch_s % 2
+                        sx = max(0, min(int(width) - cw_s, int(round(width * 0.5 - cw_s * 0.5))))
+                        sy = max(0, min(int(height) - ch_s, int(round(height * 0.42 - ch_s * 0.4))))
+                        sx -= sx % 2
+                        sy -= sy % 2
+                        row.update(crop_pixels=[sx, sy, cw_s, ch_s], recovery="SINGLE_PORTRAIT_NO_STACK")
         if active_framing:
-            _retarget_long_silent_locks(observations, width, height, max_silent_s=6.0)
+            _retarget_long_silent_locks(observations, width, height, max_silent_s=2.4)
             _replace_brief_stacks(observations, width, height)
             _recover_active_broll_and_gaps(observations, width, height)
             _consolidate_crops_to_limit(observations, width, height, max_crops=4)
-            _retarget_long_silent_locks(observations, width, height, max_silent_s=6.0)
+            _retarget_long_silent_locks(observations, width, height, max_silent_s=2.4)
+            reject_zero_face_desk_crops(observations, width, height)
     shots = [{"start": row["start"], "end": row["end"],
               **({"pane_crops": row["pane_crops"]} if row.get("pane_crops")
                  else {"crop_pixels": row["crop_pixels"]})}

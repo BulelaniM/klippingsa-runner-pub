@@ -329,8 +329,79 @@ def ensure_bumper_sting_wav(cache_dir: Path) -> Path:
     return out
 
 
+_ACCOUNT_VERIFIED_RE = re.compile(
+    r"\b(?:account\s+verified|verified\s+account|blue\s+tick\s+verified|verification\s+complete)\b",
+    re.IGNORECASE,
+)
+_GENERIC_STOCK_PROTEST_RE = re.compile(
+    r"\b(?:stock\s+(?:protest|crowd|march|demonstrat)|generic\s+(?:protest|crowd|march)|"
+    r"protest(?:er|ing|ors)?|demonstrat(?:or|ion|ors)|picket(?:ing)?|crowd\s+holding\s+signs?|riot(?:ers|ing)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_unsupported_emoji(text: Any) -> str:
+    """Remove non-BMP and BMP pictograph/emoji characters that render as tofu boxes in Pillow TTF fonts."""
+    cleaned: list[str] = []
+    for ch in str(text or ""):
+        cp = ord(ch)
+        if (
+            cp > 0xFFFF
+            or cp in (0x200D, 0x200C, 0x20E3)
+            or 0xFE00 <= cp <= 0xFE0F
+            or 0x2300 <= cp <= 0x23FF
+            or 0x2600 <= cp <= 0x27BF
+            or 0x2B00 <= cp <= 0x2BFF
+            or 0x3000 <= cp <= 0x303F
+            or 0xE000 <= cp <= 0xF8FF
+        ):
+            continue
+        cleaned.append(ch)
+    return re.sub(r"\s+", " ", "".join(cleaned)).strip()
+
+
+def _is_misleading_or_unverified_insert(
+    cue: dict[str, Any],
+    *,
+    topic_context: str = "",
+    transcript_text: str = "",
+) -> bool:
+    """Suppress hallucinated 'Account Verified' and unverified generic stock-protest inserts."""
+    if not isinstance(cue, dict):
+        return False
+    blob = " ".join(
+        str(cue.get(k) or "")
+        for k in ("title", "subtitle", "visual_prompt", "display_label", "claim_summary", "badge_tag", "body")
+    ).strip()
+    if not blob:
+        return False
+    ctx_low = re.sub(r"[^a-z0-9\s]+", " ", f"{topic_context} {transcript_text}".casefold())
+    if _ACCOUNT_VERIFIED_RE.search(blob):
+        has_verified_backing = bool(cue.get("verified_receipt") and cue.get("source_url"))
+        ent_toks = [
+            t
+            for t in re.findall(r"[a-z0-9]{3,}", blob.casefold())
+            if t not in {"account", "verified", "blue", "tick", "badge", "alert", "notification", "verification", "complete"}
+        ]
+        if not (has_verified_backing and ent_toks and all(re.search(rf"\b{re.escape(t)}\b", ctx_low) for t in ent_toks)):
+            return True
+    if _GENERIC_STOCK_PROTEST_RE.search(blob):
+        if "stock " in blob.casefold() or "generic " in blob.casefold():
+            return True
+        has_verified_backing = bool(cue.get("verified_receipt") or (cue.get("source_url") and cue.get("confidence", 0.0) >= 0.80))
+        ctx_toks = {
+            t
+            for t in re.findall(r"[a-z0-9]{4,}", ctx_low)
+            if t not in {"this", "that", "with", "from", "about", "they", "what", "when", "where", "podcast", "south", "africa"}
+        }
+        blob_toks = set(re.findall(r"[a-z0-9]{4,}", blob.casefold()))
+        if not (has_verified_backing and len(ctx_toks & blob_toks) >= 2):
+            return True
+    return False
+
+
 def _clean_text(value: Any, max_len: int) -> str:
-    txt = re.sub(r"\s+", " ", str(value or "")).strip()
+    txt = _strip_unsupported_emoji(value)
     if len(txt) <= max_len:
         return txt
     words = txt.split()
@@ -460,6 +531,8 @@ def _enforce_cue_budget(
     min_start_s: float = MIN_INSERT_START_S,
     min_gap_s: float = MIN_INSERT_GAP_S,
     dur_range: tuple[float, float] = INSERT_DURATION_RANGE,
+    topic_context: str = "",
+    transcript_text: str = "",
 ) -> list[dict[str, Any]]:
     """Enforce bounded insert count, start margin, spacing, and valid end bounds."""
     valid: list[dict[str, Any]] = []
@@ -486,6 +559,8 @@ def _enforce_cue_budget(
         subtitle = _clean_text(cue.get("subtitle"), 32)
         visual_prompt = _clean_text(cue.get("visual_prompt"), 220)
         if card_kind == "object" and _HUMAN_FACE_PROMPT_RE.search(visual_prompt):
+            continue
+        if _is_misleading_or_unverified_insert(cue, topic_context=topic_context, transcript_text=transcript_text):
             continue
         valid.append({
             "start": round(start, 3),
@@ -565,8 +640,8 @@ def plan_insert_cues(
             f"- Prefer restraint: 1 to {max_inserts} crisp inserts ONLY, never clutter or distract from spoken dialogue.\n"
             "- trigger_time_s MUST match the exact spoken mention of that noun/alert in [rel_sec]word.\n"
             "- NEVER use card_kind='object' to draw or generate real people, celebrities, streamers, podcasters, or human faces — AI-generated human faces look like the wrong person. Only use card_kind='object' for inanimate objects/products/symbols (phone, cash, crown, boxing gloves, trophy, gavel, car, padlock, mic) or card_kind='notification' for bank/DM/news alerts spoken aloud.\n"
-            "- Use card_kind='notification' ONLY for billing/bank/DM/message/news alerts (short title <=22 chars + subtitle <=32 chars).\n"
-            "- Use card_kind='object' ONLY for concrete inanimate visual objects/products/symbols spoken aloud (write visual_prompt describing ONE centered isolated inanimate object with zero square border/frame/text; we automatically key out the background into a transparent subject-outlined PNG cutout).\n"
+            "- Use card_kind='notification' ONLY for real spoken billing/bank/DM/message/news alerts (NEVER invent fake 'Account Verified' badges).\n"
+            "- Use card_kind='object' ONLY for concrete inanimate visual objects/products/symbols spoken aloud (NEVER generic protest crowds or stock crowd scenes).\n"
             "- Never invent unmentioned items. Do NOT pick sfx='ding' if the speaker already says 'Ting!' or 'Bing!' near that timestamp — use sfx='pop' instead.\n"
             f"Clip duration: {duration:.2f}s | Hook headline: {headline}\n"
             f"Word timeline:\n{transcript_lines[:14000 if is_long else 6000]}"
@@ -598,6 +673,8 @@ def plan_insert_cues(
                     min_start_s=min_start_s,
                     min_gap_s=min_gap_s,
                     dur_range=dur_range,
+                    topic_context=headline,
+                    transcript_text=" ".join(w for _, w in timeline),
                 )
                 if budgeted:
                     return budgeted
@@ -610,6 +687,8 @@ def plan_insert_cues(
         min_start_s=min_start_s,
         min_gap_s=min_gap_s,
         dur_range=dur_range,
+        topic_context=headline,
+        transcript_text=" ".join(w for _, w in timeline),
     )
 
 
@@ -1208,9 +1287,13 @@ def prepare_viral_inserts(
                     "volume": 0.46,
                     "kind": "pop",
                 })
+        topic_ctx_str = " ".join(str(project.get(k) or "") for k in ("clip_headline", "topic_anchor", "source_title"))
+        transcript_str = " ".join(str(w.get("word") or w.get("text") or "") for w in (seg.get("cut_words") or []))
         social_cards = project.get("verified_social_cards") or []
         if social_cards:
             for sc in social_cards[:6]:
+                if _is_misleading_or_unverified_insert(sc, topic_context=topic_ctx_str, transcript_text=transcript_str):
+                    continue
                 sc_path = Path(str(sc.get("card_path") or ""))
                 if not sc_path.is_file():
                     continue
@@ -1393,9 +1476,13 @@ def prepare_viral_inserts(
     seg_src_path = Path(str(seg.get("source_path") or "")) if (not is_long and seg.get("source_path")) else None
     if seg_src_path is not None and not seg_src_path.is_file():
         seg_src_path = None
+    topic_ctx_short = " ".join(str(project.get(k) or "") for k in ("clip_headline", "topic_anchor", "source_title"))
+    transcript_short = " ".join(str(w.get("word") or w.get("text") or "") for w in (seg.get("cut_words") or []))
     for cue in cues[:max_ins]:
         kind = cue["card_kind"]
         if no_short_obj and kind == "object":
+            continue
+        if _is_misleading_or_unverified_insert(cue, topic_context=topic_ctx_short, transcript_text=transcript_short):
             continue
         card_path = render_insert_card_png(cue, cache_dir, api_key=api_key)
         with Image.open(card_path) as im:

@@ -682,7 +682,221 @@ _PROOFREAD_SLANG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^as['’]?phuze$", re.I), "As'phuze"),
     (re.compile(r"^ukut[iy]$", re.I), "ukuthi"),
     (re.compile(r"^thuk[sz]in$", re.I), "Thukzin"),
+    (re.compile(r"^shaba$", re.I), "Shabba"),
+    (re.compile(r"^shaba['’]s$", re.I), "Shabba's"),
+    (re.compile(r"^moet$", re.I), "Moët"),
 )
+
+
+_SHORT_SENTENCE_CLOSERS = "\"'”’)]}"
+_WE_ARISE_CLAUSE_NEXT = frozenset({
+    "that", "what", "how", "why", "when", "who", "where", "he", "she", "they", "it", "there", "you", "we",
+})
+_SEXUAL_CONFUSION_NOUNS = frozenset({"abuse", "assault", "harassment", "misconduct", "violence", "exploitation"})
+_MOET_CTX_WORDS = frozenset({
+    "bottle", "bottles", "champagne", "pop", "popped", "popping", "club", "table", "vip",
+    "drink", "drinks", "drinking", "alcohol", "wine", "bar", "hennessy", "azul", "belaire",
+    "ordered", "buying", "bought", "pouring", "sipped", "sipping", "rand", "rands", "section",
+})
+_NON_POLITICAL_SA_CREATOR_CUES = frozenset({
+    "shabba", "macg", "podcast", "chillers", "sol", "phenduka", "roast", "spreading",
+    "humours", "sonwabile", "cyan", "boujee", "l-tido", "ltido", "seemo", "yanda",
+    "flight", "missed", "club", "tallassmo", "zaba", "maphorisa", "kabza",
+})
+
+
+def snap_short_sentence_window(
+    words: list[dict[str, Any]],
+    start: float,
+    end: float,
+    *,
+    min_duration: float = 18.0,
+    max_duration: float = 58.0,
+    pause_s: float = 0.30,
+) -> tuple[float, float, dict[str, Any]]:
+    """Snap a Short [start, end] window strictly to sentence boundaries (.!? or >=0.30s pause)."""
+    from cut_scorer import is_inside_word
+
+    s_req, e_req = max(0.0, float(start or 0.0)), max(0.0, float(end or 0.0))
+    ws = sorted(
+        [
+            w for w in (words or [])
+            if isinstance(w, dict) and float(w.get("end", 0.0) or 0.0) > float(w.get("start", 0.0) or 0.0)
+        ],
+        key=lambda item: (float(item["start"]), float(item["end"])),
+    )
+    if not ws or e_req <= s_req:
+        return round(s_req, 3), round(e_req, 3), {"snapped": False, "reason": "no_words"}
+
+    def _tok(w: dict[str, Any]) -> str:
+        return str(w.get("word") or w.get("text") or "").strip()
+
+    def _ends_sentence(idx: int) -> bool:
+        if idx >= len(ws) - 1:
+            return True
+        t_clean = _tok(ws[idx]).rstrip(_SHORT_SENTENCE_CLOSERS)
+        if t_clean.endswith((".", "!", "?")):
+            return True
+        gap = float(ws[idx + 1]["start"]) - float(ws[idx]["end"])
+        return gap >= float(pause_s)
+
+    def _starts_sentence(idx: int) -> bool:
+        return idx == 0 or _ends_sentence(idx - 1)
+
+    sent_starts = [i for i in range(len(ws)) if _starts_sentence(i)]
+    sent_ends = [i for i in range(len(ws)) if _ends_sentence(i)]
+    if not sent_starts or not sent_ends:
+        return round(s_req, 3), round(e_req, 3), {"snapped": False, "reason": "no_boundaries"}
+
+    def _clean_start_time(idx: int) -> float:
+        w0 = float(ws[idx]["start"])
+        if idx == 0:
+            return max(0.0, w0 - min(0.08, w0 * 0.5))
+        prev_end = float(ws[idx - 1]["end"])
+        gap = max(0.0, w0 - prev_end)
+        pad = min(0.08, max(0.0, gap * 0.40)) if gap >= 0.04 else 0.0
+        t_cand = max(prev_end + 0.015 if gap >= 0.03 else w0, w0 - pad)
+        if is_inside_word(t_cand, ws):
+            t_cand = w0
+        return round(max(0.0, t_cand), 3)
+
+    def _clean_end_time(idx: int) -> float:
+        w1 = float(ws[idx]["end"])
+        if idx >= len(ws) - 1:
+            return round(w1 + 0.14, 3)
+        next_start = float(ws[idx + 1]["start"])
+        gap = max(0.0, next_start - w1)
+        pad = min(0.16, max(0.0, gap * 0.50)) if gap >= 0.04 else 0.0
+        t_cand = min(next_start - 0.015 if gap >= 0.03 else w1, w1 + pad)
+        if is_inside_word(t_cand, ws):
+            t_cand = w1
+        return round(max(w1, t_cand), 3)
+
+    req_dur = max(1.0, e_req - s_req)
+    eff_min = min(float(min_duration), max(6.0, req_dur * 0.72))
+    eff_max = max(float(max_duration), eff_min + 4.0)
+
+    # Check if s_req is already aligned on a sentence start without sitting mid-word
+    first_ov = next((i for i, w in enumerate(ws) if float(w["end"]) > s_req + 0.02), None)
+    last_ov = next((i for i in range(len(ws) - 1, -1, -1) if float(ws[i]["start"]) < e_req - 0.02), None)
+
+    best_start_idx = None
+    if (
+        first_ov is not None
+        and not is_inside_word(s_req, ws)
+        and _starts_sentence(first_ov)
+        and abs(float(ws[first_ov]["start"]) - s_req) <= 0.45
+    ):
+        best_start_idx = first_ov
+    else:
+        near_starts = [
+            i for i in sent_starts
+            if s_req - 9.0 <= float(ws[i]["start"]) <= s_req + 9.0
+        ] or [min(sent_starts, key=lambda i: abs(float(ws[i]["start"]) - s_req))]
+        _glue_openers = frozenset({"so", "and", "but", "or", "um", "uh", "well", "anyway", "anyways"})
+        best_start_idx = min(
+            near_starts,
+            key=lambda i: (
+                abs(float(ws[i]["start"]) - s_req)
+                + (0.35 if re.sub(r"[\W_]+", "", _tok(ws[i])).casefold() in _glue_openers else 0.0)
+            ),
+        )
+
+    new_s0 = _clean_start_time(best_start_idx)
+
+    if (
+        last_ov is not None
+        and last_ov >= best_start_idx
+        and not is_inside_word(e_req, ws)
+        and _ends_sentence(last_ov)
+        and abs(float(ws[last_ov]["end"]) - e_req) <= 0.45
+        and eff_min <= (_clean_end_time(last_ov) - new_s0) <= eff_max
+    ):
+        best_end_idx = last_ov
+    else:
+        valid_ends = [
+            i for i in sent_ends
+            if i >= best_start_idx and eff_min <= (_clean_end_time(i) - new_s0) <= eff_max
+        ]
+        if not valid_ends:
+            valid_ends = [
+                i for i in sent_ends
+                if i >= best_start_idx and (_clean_end_time(i) - new_s0) <= eff_max
+            ]
+        if not valid_ends:
+            valid_ends = [i for i in sent_ends if i >= best_start_idx]
+        if not valid_ends:
+            return round(s_req, 3), round(e_req, 3), {"snapped": False, "reason": "no_end_boundary"}
+        best_end_idx = min(
+            valid_ends,
+            key=lambda i: (
+                abs(float(ws[i]["end"]) - e_req)
+                + (0.4 if float(ws[i]["end"]) < e_req - 0.35 else 0.0)
+            ),
+        )
+
+    new_e0 = _clean_end_time(best_end_idx)
+    if new_e0 <= new_s0 + 4.0:
+        return round(s_req, 3), round(e_req, 3), {"snapped": False, "reason": "window_too_short"}
+    return new_s0, new_e0, {
+        "snapped": True,
+        "start_word": _tok(ws[best_start_idx]),
+        "end_word": _tok(ws[best_end_idx]),
+        "orig_start": round(s_req, 3),
+        "orig_end": round(e_req, 3),
+    }
+
+
+def enforce_window_word_alignment(
+    words: list[dict[str, Any]],
+    start_s: float,
+    end_s: float,
+    *,
+    min_overlap_frac: float = 0.55,
+) -> tuple[list[dict[str, Any]], int]:
+    """Enforce monotonic, strictly in-[start_s, end_s] aligned word timestamps (zero boundary bleed)."""
+    s0, e0 = float(start_s), float(end_s)
+    if not words or e0 <= s0:
+        return [], 0
+
+    fixes = 0
+    aligned: list[dict[str, Any]] = []
+    last_end = s0
+    for w in sorted(
+        (dict(item) for item in words if isinstance(item, dict)),
+        key=lambda item: (float(item.get("start", 0.0) or 0.0), float(item.get("end", 0.0) or 0.0)),
+    ):
+        tok = str(w.get("word") or w.get("text") or "").strip()
+        if not tok:
+            continue
+        ws = float(w.get("start", 0.0) or 0.0)
+        we = float(w.get("end", 0.0) or 0.0)
+        if we <= ws or we <= s0 or ws >= e0:
+            continue
+        dur = max(0.01, we - ws)
+        ov = max(0.0, min(we, e0) - max(ws, s0))
+        if (ov / dur) < float(min_overlap_frac):
+            fixes += 1
+            continue
+        new_ws = max(s0, last_end, ws)
+        new_we = min(e0, we)
+        if new_we <= new_ws:
+            if new_ws + 0.02 <= e0:
+                new_we = new_ws + 0.02
+            else:
+                fixes += 1
+                continue
+        new_ws_r = round(new_ws, 3)
+        new_we_r = round(new_we, 3)
+        if abs(new_ws_r - ws) > 0.002 or abs(new_we_r - we) > 0.002:
+            fixes += 1
+        w["start"] = new_ws_r
+        w["end"] = new_we_r
+        w["word"] = tok
+        w["text"] = tok
+        aligned.append(w)
+        last_end = max(last_end, new_we_r)
+    return aligned, fixes
 
 
 def proofread_sa_transcript_words(
@@ -738,6 +952,13 @@ def proofread_sa_transcript_words(
     # Deterministic baseline SA spelling & homophone guardrails
     title_low = f"{title} {topic}".casefold()
     protect_ltido = bool(re.search(r"\b(?:l[\s-]*tido|tido|nota|hip[\s-]*hop)\b", title_low))
+    protect_juju = bool(re.search(r"\b(?:juju|julius|malema|eff|parliament|state\s+capture)\b", title_low)) or (
+        "juju" in title_low or "malema" in raw_lows or "julius" in raw_lows or "eff" in raw_lows
+    )
+    protect_melissa = "melissa" in title_low
+    has_creator_ctx = has_sa_ctx or any(
+        cue in title_low or cue in raw_lows for cue in _NON_POLITICAL_SA_CREATOR_CUES
+    )
     _MALE_SA_ARTISTS = frozenset({"maphorisa", "phori", "porry", "kabza", "zaba", "macg", "sonwabile", "phenduka", "thukzin"})
     for i, row in enumerate(words):
         old = str(row.get("word") or row.get("text") or "").strip()
@@ -748,22 +969,46 @@ def proofread_sa_transcript_words(
             if pat.fullmatch(core):
                 _apply_tok(i, canon)
                 break
+        old = str(row.get("word") or row.get("text") or "").strip()
+        core = re.sub(r"^[^\w*]+|[^\w*]+$", "", old)
+        core_low = core.casefold()
         prev_t = raw_lows[i - 1] if i > 0 else ""
         nxt_t = raw_lows[i + 1] if i + 1 < len(raw_lows) else ""
-        if core.casefold() == "gay" and has_sa_ctx:
+        win = set(raw_lows[max(0, i - 8) : min(len(raw_lows), i + 9)])
+        if core_low == "gay" and has_sa_ctx:
             if prev_t in {"ne", "mo", "ya", "hola", "bro", "ntwana", "le", "so"} or nxt_t in {"le", "mo", "wena", "bro", "ntwana", "manje"}:
                 _apply_tok(i, "ke")
-        elif not protect_ltido and re.fullmatch(r"l[\s-]*tido", core.casefold()):
-            win = set(raw_lows[max(0, i - 6) : min(len(raw_lows), i + 7)])
+        elif not protect_ltido and re.fullmatch(r"l[\s-]*tido", core_low):
             if has_sa_ctx or win.intersection({"le", "hola", "ke", "ntwana", "outie", "mfethu", "daar"}):
                 _apply_tok(i, "le outie")
-        elif core.casefold() in {"chai", "chayi"} and prev_t not in {"iced", "green", "drink", "cup"} and nxt_t not in {"tea", "latte", "spiced"}:
+        elif core_low in {"chai", "chayi"} and prev_t not in {"iced", "green", "drink", "cup"} and nxt_t not in {"tea", "latte", "spiced"}:
             if has_sa_ctx or prev_t in {"its", "it's", "no", "ah", "ey", "eish", "bro", "ya", "ne"} or nxt_t in {"boys", "manje", "bro", "mfethu", "wena", "no"}:
                 _apply_tok(i, "hayi")
-        elif core.casefold() == "ibed" and (old.isupper() or has_sa_ctx):
+        elif core_low == "ibed" and (old.isupper() or has_sa_ctx):
             _apply_tok(i, "I bet")
-        elif core.casefold() == "she" and prev_t in _MALE_SA_ARTISTS:
+        elif core_low == "she" and prev_t in _MALE_SA_ARTISTS:
             _apply_tok(i, "he")
+        elif core_low in {"juju", "juju's", "juju’s"} and not protect_juju:
+            if (
+                prev_t not in {"black", "evil", "bad", "dark", "using", "use", "doing"}
+                and not win.intersection({"witchcraft", "muthi", "voodoo", "spell"})
+                and (has_creator_ctx or "dudu" in win or (core[:1].isupper() and ("shabba" in title_low or "shabba" in win)))
+            ):
+                _apply_tok(i, "Dudu's" if core_low.endswith(("'s", "’s")) else "Dudu")
+        elif core_low == "melissa" and not protect_melissa:
+            if win.intersection(_MOET_CTX_WORDS) or any(w_k in title_low for w_k in ("bottle", "champagne", "club", "moët", "moet")):
+                _apply_tok(i, "Moët")
+        elif core_low == "actual" and nxt_t in _SEXUAL_CONFUSION_NOUNS:
+            # Whisper frequently mishears "sexual abuse/assault/harassment" as "actual abuse"
+            if prev_t not in {"alleged", "proven", "verified"} and (
+                prev_t in {"and", "or", "physical", "emotional", "verbal", "domestic", "any", "the", "of"}
+                or "abuse" in title_low
+                or "assault" in title_low
+                or win.intersection({"physical", "emotional", "verbal", "domestic", "rape", "traumatized"})
+            ):
+                _apply_tok(i, "sexual")
+        elif core_low == "arise" and prev_t == "we" and nxt_t in _WE_ARISE_CLAUSE_NEXT:
+            _apply_tok(i, "realize")
 
     # Deterministic joined-token glitch splits + stray mid-clause comma cleanup (runs before LLM step too)
     _MERGED_TOKEN_SPLITS = {
@@ -845,11 +1090,14 @@ def proofread_sa_transcript_words(
         "Inspect the indexed Whisper tokens below and return ONLY genuine ASR mishearings to fix:\n"
         "1) Fix SA slang/isiZulu/proper nouns & brands when misheard in English ASR: e.g. 'ke' (NEVER 'gay'!), "
         "'le outie' (NEVER 'L-Tido' unless actually discussing rapper L-Tido!), 'hayi'/'sharp' (NEVER 'chai'!), "
-        "'I bet'/'ebheda' (NEVER 'IBED'!), 'hola', 'ukuthi', \"As'phuze\", "
-        "'Umbilo', 'Lamontville', 'uSykes', 'Moët', 'LVMH', 'iPlan', 'Dlala Thukzin', 'DJ Maphorisa' ('Phori'/'Porry').\n"
-        "2) Male artist pronoun guard: DJ Maphorisa / Phori, Kabza, Zaba, MacG, Sol Phenduka, and Sonwabile are male — fix ASR 'she'/'her' errors back to 'he'/'him'/'his' when directly referring to them.\n"
-        "3) Keep non-English South African phrases as natural transliterated words or skip them cleanly — NEVER insert '[speaking Vernac]' or bracketed placeholder tags.\n"
-        "4) Do NOT rewrite normal spoken English grammar or invent new words — only fix actual ASR errors.\n\n"
+        "'I bet'/'ebheda' (NEVER 'IBED'!), 'Shabba' (NEVER 'Shaba'!), 'Dudu' (NEVER 'Juju' unless discussing Julius Malema!), "
+        "'Moët' (NEVER 'Melissa' in club/bottle contexts!), 'hola', 'ukuthi', \"As'phuze\", "
+        "'Umbilo', 'Lamontville', 'uSykes', 'LVMH', 'iPlan', 'Dlala Thukzin', 'DJ Maphorisa' ('Phori'/'Porry').\n"
+        "2) Watch for phonetically misheard English words in context: e.g. 'actual' -> 'sexual' in 'physical and sexual abuse/assault', "
+        "'scrape' when misheard for 'rape'/'escape'/'script', and 'we arise' when misheard for 'we realize'/'where I'/'we are his'.\n"
+        "3) Male artist pronoun guard: DJ Maphorisa / Phori, Kabza, Zaba, MacG, Sol Phenduka, Shabba, and Sonwabile are male — fix ASR 'she'/'her' errors back to 'he'/'him'/'his' when directly referring to them.\n"
+        "4) Keep non-English South African phrases as natural transliterated words or skip them cleanly — NEVER insert '[speaking Vernac]' or bracketed placeholder tags.\n"
+        "5) Do NOT rewrite normal spoken English grammar or invent new words — only fix genuine ASR mishearings.\n\n"
         f"TOKENS:\n{numbered[:18000]}"
     )
     schema = {

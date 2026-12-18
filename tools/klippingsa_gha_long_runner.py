@@ -1221,16 +1221,24 @@ def _discover_queued_story_bundles(
             pub_at_c = str(cl.get("published_at") or "").strip()
             cl_vc = int(cl.get("view_count") or 0)
             cl_vph = float(cl.get("views_per_hour") or 0.0)
+            cl_dur = float(cl.get("duration_s") or 0.0)
+            combined_heat_b = float(meta.get("combined_heat") or 0.0)
+            bundle_traction_ok = (
+                cl_vc <= 0
+                or has_discovered_creator_traction(cl_vc, cl_vph, is_watchlist=(cid in bun_wl_cids))
+                or (combined_heat_b >= 200.0 and (cl_vc >= 50 or cl_vph >= 5.0))
+            )
             if (
                 not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
                 or not mp4_p.is_file()
+                or (cl_dur > 0.0 and cl_dur < 35.0)
                 or url in seen_urls
                 or (title and title.casefold() in seen_titles)
                 or (cid and cid in seen_cids)
                 or base.is_corporate_copyright_source(cl_pub, title, cid)
                 or base.is_clipper_hub_source(cl_pub, title, cid)
                 or (title and base.is_ypp_unsafe_topic(title))
-                or (cl_vc > 0 and not has_discovered_creator_traction(cl_vc, cl_vph, is_watchlist=(cid in bun_wl_cids)))
+                or not bundle_traction_ok
                 or (title and base._is_off_niche_title(title))
                 or (title and base._NON_CLIP_TRENDING_RE.search(title))
                 or (pub_at_c and _parse_age_hours(pub_at_c) > 10.0 * 24.0)
@@ -1241,22 +1249,40 @@ def _discover_queued_story_bundles(
             th_cand = clip_sub / "source_thumb.jpg"
             if not th_cand.is_file():
                 th_cand = bdir / f"{vid}_thumb.jpg"
+            tr_cand = clip_sub / "transcript.json"
+            if not tr_cand.is_file():
+                tr_cand = bdir / f"{vid}_transcript.json"
+            has_clean_tr = tr_cand.is_file() or (bool(cl.get("has_en_subs")) and not bool(cl.get("is_heavy_non_english")))
             valid_clips.append({
                 **cl,
                 "clip_dir": mp4_p.parent,
                 "mp4_path": mp4_p,
                 "thumb_path": th_cand if th_cand.is_file() else None,
+                "has_clean_transcript": has_clean_tr,
             })
         if len(valid_clips) >= 2:
+            clean_tr_cnt = sum(1 for vc in valid_clips if vc.get("has_clean_transcript"))
+            est_total_dur = sum(float(vc.get("duration_s") or 120.0) for vc in valid_clips)
             bundles.append({
                 "bundle_id": str(meta.get("bundle_id") or bdir.name),
                 "topic": str(meta.get("topic") or meta.get("query") or bdir.name),
                 "query": str(meta.get("query") or ""),
                 "bundle_dir": bdir,
                 "clips": valid_clips,
+                "clean_transcript_count": clean_tr_cnt,
+                "total_dur_est": round(est_total_dur, 1),
                 "combined_heat": float(meta.get("combined_heat") or 0.0),
             })
-    bundles.sort(key=lambda b: float(b.get("combined_heat") or 0.0), reverse=True)
+    bundles.sort(
+        key=lambda b: (
+            1 if (int(b.get("clean_transcript_count") or 0) >= 2 and float(b.get("total_dur_est") or 0.0) >= 145.0) else 0,
+            1 if float(b.get("total_dur_est") or 0.0) >= 145.0 else 0,
+            int(b.get("clean_transcript_count") or 0),
+            len(b.get("clips") or []),
+            float(b.get("combined_heat") or 0.0),
+        ),
+        reverse=True,
+    )
     return bundles
 
 
@@ -1710,6 +1736,63 @@ def _locate_lwazi_conditioning_wav(storage: base._CloudStorage) -> Path | None:
     return None
 
 
+_SA_TTS_LEXICON: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bKlipping\s*SA\b", re.I), "Klipping S A"),
+    (re.compile(r"\bSol\s+Phenduka\b", re.I), "Sol Pen-doo-kah"),
+    (re.compile(r"\bNota\s+Baloyi\b", re.I), "Noh-tah Bah-loh-yee"),
+    (re.compile(r"\bDlala\s+Thukzin\b", re.I), "Dlala Took-zeen"),
+    (re.compile(r"\bThukzin\b", re.I), "Took-zeen"),
+    (re.compile(r"\bL[\s-]+Tido\b", re.I), "El Tee-doh"),
+    (re.compile(r"\bShabba\b", re.I), "Shah-bah"),
+    (re.compile(r"\bTyla\b", re.I), "Tie-lah"),
+    (re.compile(r"\bSy['’]Rai\b", re.I), "Sigh-Rye"),
+    (re.compile(r"\bMacG\b", re.I), "Mac-Gee"),
+    (re.compile(r"\bSonwabile\b", re.I), "Son-wah-bee-leh"),
+    (re.compile(r"\bMaphorisa\b", re.I), "Mah-poh-ree-sah"),
+    (re.compile(r"\bPhori\b", re.I), "Poh-ree"),
+    (re.compile(r"\bMzansi\b", re.I), "Em-zahn-zee"),
+    (re.compile(r"\bAyanda\b", re.I), "Ah-yahn-dah"),
+    (re.compile(r"\bBonita\b", re.I), "Boh-nee-tah"),
+    (re.compile(r"\biPlan\b", re.I), "Ee-Plan"),
+    (re.compile(r"\bZaba\b", re.I), "Zah-bah"),
+    (re.compile(r"\bAmapiano\b", re.I), "Ah-mah-pee-ah-no"),
+    (re.compile(r"\bNota\b", re.I), "Noh-tah"),
+    (re.compile(r"\bPenuel\b", re.I), "Peh-nyoo-el"),
+    (re.compile(r"\bEuphonik\b", re.I), "Yoo-fon-ik"),
+    (re.compile(r"\bSomizi\b", re.I), "Soh-mee-zee"),
+    (re.compile(r"\bKabza\b", re.I), "Kahb-zah"),
+    (re.compile(r"\bUmlazi\b", re.I), "Oom-lah-zee"),
+    (re.compile(r"\bUmbilo\b", re.I), "Oom-bee-loh"),
+    (re.compile(r"\bTakkie\b", re.I), "Tah-kee"),
+    (re.compile(r"\bKasi\b", re.I), "Kah-see"),
+    (re.compile(r"\bSeemo\b", re.I), "See-moh"),
+    (re.compile(r"\bYanda\b", re.I), "Yahn-dah"),
+    (re.compile(r"\bMohau\b", re.I), "Moh-how"),
+)
+
+
+def _apply_sa_pronunciation_lexicon(text: str) -> str:
+    """Apply SA phonetic respellings and punctuation/contraction cleanup strictly for Lwazi TTS input."""
+    spoken = str(text or "")
+    if not spoken.strip():
+        return ""
+    spoken = spoken.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    spoken = spoken.replace("—", ", ").replace("–", ", ").replace("…", ", ")
+    spoken = re.sub(r"\.{3,}", ", ", spoken)
+    spoken = re.sub(r"\s+'(s|t|m|re|ve|ll|d)\b", r"'\1", spoken, flags=re.I)
+    spoken = re.sub(
+        r"\b(don|didn|doesn|isn|aren|wasn|weren|won|can|couldn|wouldn|shouldn|haven|hasn|hadn)\s+t\b",
+        r"\1't",
+        spoken,
+        flags=re.I,
+    )
+    spoken = re.sub(r"\bA\.?I\.?\b", "A I", spoken)
+    spoken = re.sub(r"\s+", " ", spoken).strip()
+    for pat, repl in _SA_TTS_LEXICON:
+        spoken = pat.sub(repl, spoken)
+    return re.sub(r"\s{2,}", " ", spoken).strip()
+
+
 def _synthesize_lwazi_voice_wav(
     text_line: str,
     *,
@@ -1729,7 +1812,6 @@ def _synthesize_lwazi_voice_wav(
     import base64
     import uuid
     import wave
-    from klippingsa_source_dialogue import apply_sa_tts_pronunciation
 
     nar_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1745,7 +1827,7 @@ def _synthesize_lwazi_voice_wav(
         except Exception:
             pass
 
-    spoken_tts = apply_sa_tts_pronunciation(text_line)
+    spoken_tts = _apply_sa_pronunciation_lexicon(text_line)
     guide_wav = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.guide.wav"
     stage1_engine = ""
 
@@ -2169,9 +2251,13 @@ def _split_passage_into_three_acts(
         stxt = str(sent_row.get("text") or "").strip().rstrip("\"'”’")
         return stxt.endswith((".", "!", "?"))
 
+    def _ends_dangling_tok(sent_row: dict[str, Any]) -> bool:
+        toks = re.findall(r"[a-z0-9']+", str(sent_row.get("text") or "").lower())
+        return bool(toks) and toks[-1] in _DANGLING_CARD_ENDINGS
+
     def _pick_end_idx(start_idx: int, target_dur: float, min_d: float, max_d: float, max_allowed_idx: int) -> int | None:
         s0 = float(sents[start_idx]["start"])
-        cands: list[tuple[tuple[int, int, float], int]] = []
+        cands: list[tuple[tuple[int, int, int, float], int]] = []
         for idx_j in range(start_idx + 1, min(len(sents), max_allowed_idx + 1)):
             e0 = float(sents[idx_j]["end"])
             dur = e0 - s0
@@ -2180,28 +2266,47 @@ def _split_passage_into_three_acts(
             if is_inside_word(s0, raw_words_all) or is_inside_word(e0, raw_words_all):
                 continue
             term = 1 if _is_terminal_sent(sents[idx_j]) else 0
+            if term == 0 and _ends_dangling_tok(sents[idx_j]):
+                continue
             gap = _next_word_gap(sents[idx_j])
-            breath_ok = 1 if gap >= 0.25 else (0 if gap >= 0.12 else -1)
-            if term == 1 or breath_ok >= 0:
-                cands.append(((term, breath_ok, -abs(dur - target_dur)), idx_j))
+            breath_ok = 1 if gap >= 0.30 else (0 if gap >= 0.14 else -1)
+            if term == 1 or gap >= 0.30:
+                cands.append(((term, 1 if (term == 1 and gap >= 0.25) else 0, breath_ok, -abs(dur - target_dur)), idx_j))
         if not cands:
             return None
         return max(cands, key=lambda item: item[0])[1]
 
+    def _snap_outside_word(t_val: float, *, forward: bool) -> float:
+        cur = round(float(t_val), 3)
+        if not is_inside_word(cur, raw_words_all):
+            return cur
+        overlaps = [
+            w for w in raw_words_all
+            if float(w.get("start", 0.0)) < cur < float(w.get("end", 0.0))
+        ]
+        if not overlaps:
+            return cur
+        return round(
+            max(float(w["end"]) for w in overlaps) + 0.015 if forward else min(float(w["start"]) for w in overlaps) - 0.015,
+            3,
+        )
+
     def _build_act(act_num: int, si: int, ei: int) -> dict[str, Any]:
         act_w = [w for s in sents[si : ei + 1] for w in (s.get("words") or [])]
-        a_s = round(float(act_w[0]["start"]), 3) if act_w else round(float(sents[si]["start"]), 3)
-        a_e = round(float(act_w[-1]["end"]), 3) if act_w else round(float(sents[ei]["end"]), 3)
+        a_s = _snap_outside_word(float(act_w[0]["start"]) if act_w else float(sents[si]["start"]), forward=True)
+        a_e = _snap_outside_word(float(act_w[-1]["end"]) if act_w else float(sents[ei]["end"]), forward=False)
         # Preserve up to 0.25s natural trailing breath when free of the next word
         gap_after = _next_word_gap(sents[ei])
-        if gap_after >= 0.28 and not is_inside_word(round(a_e + 0.25, 3), raw_words_all):
-            a_e = round(a_e + 0.25, 3)
+        if gap_after >= 0.28:
+            pad_e = round(a_e + min(0.25, max(0.0, gap_after - 0.04)), 3)
+            if not is_inside_word(pad_e, raw_words_all):
+                a_e = pad_e
         act_text = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in act_w)
         return {
             "act_idx": act_num,
             "start": a_s,
             "end": a_e,
-            "duration": round(a_e - a_s, 3),
+            "duration": round(max(0.5, a_e - a_s), 3),
             "text": act_text,
             "words": act_w,
             "evidence_quote": _pick_evidence_quote(act_w),
@@ -2502,23 +2607,119 @@ def _assign_split_act_thumbnail_frames(
     return act_rows
 
 
+_DANGLING_CARD_ENDINGS = frozenset({
+    "and", "or", "but", "nor", "so", "yet", "to", "for", "of", "the", "a", "an",
+    "with", "in", "on", "at", "by", "from", "as", "into", "about", "over", "under",
+    "after", "before", "during", "while", "when", "where", "why", "how", "that",
+    "which", "who", "whom", "whose", "this", "these", "those", "my", "your", "his",
+    "her", "their", "our", "its", "is", "are", "was", "were", "be", "been", "being",
+    "has", "have", "had", "do", "does", "did", "can", "could", "will", "would",
+    "should", "may", "might", "must", "not", "just", "very", "more", "most",
+    "even", "still", "also",
+})
+
+
+def _trim_clean_clause(raw_text: str, max_chars: int, *, ensure_terminal: bool = False) -> str:
+    """Trim text within max_chars at a complete sentence or non-dangling clause boundary."""
+    clean = re.sub(r"\s+", " ", str(raw_text or "")).strip()
+    if not clean:
+        return ""
+
+    def _strip_dangling(txt: str) -> str:
+        toks = txt.rstrip(" ,;:-—–").split()
+        while len(toks) > 2 and toks[-1].casefold().rstrip(".,;:?!\"'”’") in _DANGLING_CARD_ENDINGS:
+            toks.pop()
+        out = " ".join(toks).rstrip(" ,;:-—–")
+        if ensure_terminal and out and not out.endswith((".", "!", "?")):
+            out = f"{out}."
+        return out
+
+    if len(clean) <= max_chars:
+        if ensure_terminal and not clean.endswith((".", "!", "?")):
+            return _strip_dangling(clean)
+        last_tok = clean.split()[-1].casefold().rstrip(".,;:?!\"'”’") if clean.split() else ""
+        if last_tok in _DANGLING_CARD_ENDINGS and not clean.endswith((".", "!", "?")):
+            return _strip_dangling(clean)
+        return clean
+
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    acc = ""
+    for sent in sents:
+        cand = f"{acc} {sent}".strip() if acc else sent
+        if len(cand) <= max_chars:
+            acc = cand
+        else:
+            break
+    if acc and len(acc) >= max(16, int(max_chars * 0.25)):
+        return acc
+
+    prefix = clean[:max_chars]
+    if len(clean) > max_chars and not clean[max_chars].isspace():
+        prefix = prefix.rsplit(" ", 1)[0] if " " in prefix else prefix
+    for sep in ("; ", ": ", " — ", " – ", ", "):
+        if sep in prefix:
+            cand_c = prefix.rsplit(sep, 1)[0].strip()
+            if len(cand_c) >= max(16, int(max_chars * 0.35)):
+                last_c = cand_c.split()[-1].casefold().rstrip(".,;:?!\"'”’") if cand_c.split() else ""
+                if last_c not in _DANGLING_CARD_ENDINGS:
+                    return f"{cand_c.rstrip(' ,;:-—–')}." if (ensure_terminal and not cand_c.endswith((".", "!", "?"))) else cand_c.rstrip(" ,;:-—–")
+    return _strip_dangling(prefix)
+
+
 def _card_punchy_summary(script_text: str, *, max_words: int = 16) -> str:
-    """Distill a commentary bridge script into at most 16 punchy words (~2 card lines)."""
+    """Distill a commentary bridge script into a complete sentence or non-dangling clause within max_words."""
     clean = re.sub(r"\s+", " ", str(script_text or "")).strip()
     if not clean:
         return ""
+
+    def _finalize_words(toks_in: list[str]) -> str:
+        clipped = list(toks_in)
+        while len(clipped) > 4 and clipped[-1].casefold().rstrip(".,;:?!\"'”’") in _DANGLING_CARD_ENDINGS:
+            clipped.pop()
+        res = " ".join(clipped).rstrip(",;:-—–")
+        if not res:
+            res = " ".join(toks_in).rstrip(",;:-—–")
+        return res if res.endswith((".", "!", "?")) else f"{res}."
+
     toks = clean.split()
     if len(toks) <= max_words:
-        return clean
-    first_clause = re.split(r"(?<=[.!?—])\s+", clean, maxsplit=1)[0].strip()
-    fc_toks = first_clause.split()
-    if 6 <= len(fc_toks) <= max_words:
-        return first_clause
-    clipped = toks[:max_words]
-    while len(clipped) > 6 and clipped[-1].casefold().rstrip(".,;:") in {"and", "or", "but", "to", "for", "of", "the", "a", "with", "in", "on"}:
-        clipped.pop()
-    res = " ".join(clipped).rstrip(",;:-—")
-    return res if res.endswith((".", "!", "?")) else f"{res}."
+        if clean.endswith((".", "!", "?")):
+            return clean
+        return _finalize_words(toks)
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    acc_sents: list[str] = []
+    acc_words = 0
+    for s in sentences:
+        sw = len(s.split())
+        if sw == 0:
+            continue
+        if acc_words + sw <= max_words:
+            acc_sents.append(s)
+            acc_words += sw
+        else:
+            break
+    if acc_sents and acc_words >= min(5, max_words):
+        return " ".join(acc_sents)
+
+    first_sent = sentences[0] if sentences else clean
+    for sep in ("; ", ": ", " — ", " – ", ", "):
+        parts = [p.strip() for p in first_sent.split(sep) if p.strip()]
+        if len(parts) >= 2:
+            cand_clause = parts[0]
+            for extra_p in parts[1:]:
+                trial = f"{cand_clause}{sep}{extra_p}"
+                if len(trial.split()) <= max_words:
+                    cand_clause = trial
+                else:
+                    break
+            c_toks = cand_clause.split()
+            if min(5, max_words) <= len(c_toks) <= max_words:
+                last_tok = c_toks[-1].casefold().rstrip(".,;:?!\"'”’")
+                if last_tok not in _DANGLING_CARD_ENDINGS:
+                    return cand_clause if cand_clause.endswith((".", "!", "?")) else f"{cand_clause.rstrip(',;:-—–')}."
+
+    return _finalize_words(toks[:max_words])
 
 
 def _render_host_commentary_card_png(
@@ -2600,23 +2801,60 @@ def _render_host_commentary_card_png(
     pill_h = max(34, int(height * 0.042))
     draw.rounded_rectangle([in_x, y_cur, in_x + pill_w, y_cur + pill_h], radius=10, fill="#FFD047")
     draw.text((in_x + 16, y_cur + int(pill_h * 0.20)), card_heading, font=f_pill, fill="#090D18")
-    y_cur += pill_h + int(ch * 0.08)
+    y_cur += pill_h + int(ch * 0.07)
 
+    y_box_max = cy + ch - int(ch * 0.08)
+    avail_body_h = max(48, y_box_max - y_cur)
+
+    def _wrap_card_lines(txt: str, font_obj) -> list[str]:
+        lines_out: list[str] = []
+        buf = ""
+        for tok in txt.split():
+            trial = f"{buf} {tok}".strip()
+            if buf and draw.textlength(trial, font=font_obj) > in_w:
+                lines_out.append(buf)
+                buf = tok
+            else:
+                buf = trial
+        if buf:
+            lines_out.append(buf)
+        return lines_out
+
+    start_sz = max(22, int(height * 0.032))
+    min_sz = max(14, int(height * 0.017))
     card_copy = _card_punchy_summary(script_text, max_words=16)
-    f_body = _fnt(max(22, int(height * 0.032)), False)
-    line_h = int(height * 0.048)
-    wrapped_lines: list[str] = []
-    line_buf = ""
-    for tok in card_copy.split():
-        trial = f"{line_buf} {tok}".strip()
-        if line_buf and draw.textlength(trial, font=f_body) > in_w:
-            wrapped_lines.append(line_buf)
-            line_buf = tok
-        else:
-            line_buf = trial
-    if line_buf:
-        wrapped_lines.append(line_buf)
-    for ln in wrapped_lines[:2]:
+    chosen_sz = start_sz
+    f_body = _fnt(chosen_sz, False)
+    line_h = max(20, int(round(chosen_sz * 1.42)))
+    wrapped_lines = _wrap_card_lines(card_copy, f_body)
+
+    fitted = False
+    for cap_words in (16, 13, 10, 8):
+        cand_copy = _card_punchy_summary(script_text, max_words=cap_words)
+        for sz_try in range(start_sz, min_sz - 1, -2):
+            f_try = _fnt(sz_try, False)
+            lh_try = max(18, int(round(sz_try * 1.42)))
+            lines_try = _wrap_card_lines(cand_copy, f_try)
+            max_line_w = max((draw.textlength(ln, font=f_try) for ln in lines_try), default=0.0)
+            if (len(lines_try) * lh_try) <= avail_body_h and max_line_w <= (in_w + 2):
+                card_copy = cand_copy
+                chosen_sz = sz_try
+                f_body = f_try
+                line_h = lh_try
+                wrapped_lines = lines_try
+                fitted = True
+                break
+        if fitted:
+            break
+
+    if not fitted:
+        chosen_sz = min_sz
+        f_body = _fnt(chosen_sz, False)
+        line_h = max(18, int(round(chosen_sz * 1.38)))
+        max_rows = max(1, avail_body_h // line_h)
+        wrapped_lines = _wrap_card_lines(card_copy, f_body)[:max_rows]
+
+    for ln in wrapped_lines:
         draw.text((in_x, y_cur), ln, font=f_body, fill="#F3F6FC")
         y_cur += line_h
 
@@ -2633,6 +2871,10 @@ def _render_host_commentary_card_png(
         "reviewer": "KlippingSA obsidian-gold host commentary layout",
         "visual_evidence": "Framing places source inset and obsidian-gold analytical card in disjoint canvas regions.",
         "layout_rects": {"source_rect": [sx, sy, sw, sh], "content_rect": [cx, cy, cw, ch]},
+        "card_copy": card_copy,
+        "body_font_size": chosen_sz,
+        "wrapped_lines": len(wrapped_lines),
+        "body_overflow": bool(y_cur > y_box_max + 2),
     }
 
 
@@ -4193,7 +4435,7 @@ def _select_long_passage(
                     video_title = gt[:94]
                 gs = re.sub(r"\s+", " ", str(parsed.get("description_summary") or "")).strip()
                 if len(gs) >= 24:
-                    desc_summary = gs[:420]
+                    desc_summary = _trim_clean_clause(gs, 420, ensure_terminal=True)
                 tq_preview = re.sub(r"\s+", " ", str(parsed.get("thumbnail_quote") or "")).strip()
                 video_title = _sanitize_long_title(
                     video_title,
@@ -4637,12 +4879,88 @@ def _sanitize_long_title(
     return _trim_title_word_boundary(rebuilt, 78)
 
 
+def _snap_cold_open_cues_to_sentences(
+    cues: list[dict[str, float]],
+    sents: list[dict[str, Any]],
+    raw_words_all: list[dict[str, Any]],
+    *,
+    min_s: float | None = None,
+    max_e: float | None = None,
+) -> list[dict[str, float]]:
+    """Snap cold-open cues to complete sentence boundaries and clear word gaps so clips never start/end mid-word."""
+    from cut_scorer import is_inside_word
+
+    snapped: list[dict[str, float]] = []
+    for cue in (cues or []):
+        if not isinstance(cue, dict):
+            continue
+        cs0 = float(cue.get("start", 0.0))
+        ce0 = float(cue.get("end", 0.0))
+        if ce0 <= cs0:
+            continue
+        overlap_sents = [
+            s for s in sents
+            if float(s.get("end", 0.0)) > cs0 + 0.15 and float(s.get("start", 0.0)) < ce0 - 0.15
+            and (min_s is None or float(s.get("start", 0.0)) >= min_s - 0.05)
+            and (max_e is None or float(s.get("end", 0.0)) <= max_e + 0.05)
+        ]
+        if overlap_sents:
+            lo_s = overlap_sents[0]
+            hi_s = overlap_sents[-1]
+            while len(overlap_sents) > 1:
+                hi_toks = re.findall(r"[a-z0-9']+", str(hi_s.get("text") or "").lower())
+                if hi_toks and hi_toks[-1] in _DANGLING_CARD_ENDINGS and not str(hi_s.get("text") or "").strip().rstrip("\"'”’").endswith((".", "!", "?")):
+                    overlap_sents.pop()
+                    hi_s = overlap_sents[-1]
+                else:
+                    break
+            cs_snap = float((lo_s.get("words") or [{}])[0].get("start", lo_s["start"]))
+            ce_snap = float((hi_s.get("words") or [{}])[-1].get("end", hi_s["end"]))
+        else:
+            m_w = [
+                w_row for w_row in raw_words_all
+                if float(w_row.get("start", 0.0)) >= cs0 - 0.05 and float(w_row.get("end", 0.0)) <= ce0 + 0.05
+            ]
+            if not m_w:
+                snapped.append({"start": round(cs0, 3), "end": round(ce0, 3)})
+                continue
+            cs_snap = float(m_w[0]["start"])
+            ce_snap = float(m_w[-1]["end"])
+        if raw_words_all and is_inside_word(cs_snap, raw_words_all):
+            ov_s = [float(w["end"]) for w in raw_words_all if float(w.get("start", 0.0)) < cs_snap < float(w.get("end", 0.0))]
+            if ov_s:
+                cs_snap = max(ov_s) + 0.015
+        if raw_words_all:
+            nxt_starts = [float(w["start"]) for w in raw_words_all if float(w.get("start", 0.0)) >= ce_snap - 0.001]
+            gap_after = (min(nxt_starts) - ce_snap) if nxt_starts else 0.40
+            if gap_after >= 0.22:
+                ce_pad = ce_snap + min(0.18, max(0.0, gap_after - 0.04))
+                if not is_inside_word(ce_pad, raw_words_all):
+                    ce_snap = ce_pad
+            if is_inside_word(ce_snap, raw_words_all):
+                ov_e = [float(w["start"]) for w in raw_words_all if float(w.get("start", 0.0)) < ce_snap < float(w.get("end", 0.0))]
+                if ov_e:
+                    ce_snap = min(ov_e) - 0.015
+        if ce_snap > cs_snap + 1.5:
+            snapped.append({"start": round(cs_snap, 3), "end": round(ce_snap, 3)})
+    return snapped
+
+
 def _build_debate_cta(title: str, publisher: str) -> str:
-    """Build a polarizing comment debate prompt + subscribe CTA for video descriptions."""
+    """Build a polarizing comment debate prompt + subscribe CTA for video descriptions without mid-phrase cuts."""
     clean_t = re.sub(r"\s+", " ", str(title or "")).strip()
     lead = clean_t.split("|", 1)[0].strip() if clean_t else (publisher or "this")
-    if len(lead) > 48:
-        lead = lead[:48].rsplit(" ", 1)[0].strip()
+    if len(lead) > 68:
+        pre_colon = lead.split(":", 1)[0].strip()
+        if ":" in lead and 16 <= len(pre_colon) <= 68:
+            lead = pre_colon
+        else:
+            lead = _trim_clean_clause(lead, 64, ensure_terminal=False)
+    else:
+        lead = _trim_clean_clause(lead, 68, ensure_terminal=False)
+    lead = lead.rstrip(" :;,-—–")
+    if len(lead.split()) < 2:
+        lead = str(publisher or "this story").strip()
     return (
         f"Whose side are you on with {lead}? Drop your take in the comments!\n"
         "Subscribe to @klippingsa for daily Mzansi celebrity, streamer & podcast drama."
@@ -4747,9 +5065,10 @@ def _upload_and_publish_long(
         clean_title = f"{publisher}: Full Story & Debate"
     cta_block = _build_debate_cta(clean_title, publisher)
     chap_section = f"\n\n{chapters_block.strip()}" if chapters_block and chapters_block.strip() else ""
+    clean_desc_summary = _trim_clean_clause(description_summary, 420, ensure_terminal=True)
     description = (
         f"{cta_block}\n\n"
-        f"{description_summary}"
+        f"{clean_desc_summary}"
         f"{chap_section}\n\n"
         f"Referenced Creators & Commentary Sources: {publisher}\n"
         f"{source_url}\n\n"
@@ -5160,7 +5479,13 @@ def _select_multi_clip_story_acts(
             cs = float(co_sents[co_idxs[0]]["start"])
             ce = float(co_sents[co_idxs[-1]]["end"])
             if 4.0 <= (ce - cs) <= 7.8:
-                cold_open_cues = [{"start": round(cs, 3), "end": round(ce, 3)}]
+                cold_open_cues = _snap_cold_open_cues_to_sentences(
+                    [{"start": round(cs, 3), "end": round(ce, 3)}],
+                    co_sents,
+                    clip_entries[co_ci]["words"],
+                    min_s=act_match["start"],
+                    max_e=act_match["end"],
+                )
         if str(parsed.get("video_title") or "").strip():
             video_title = _sanitize_long_title(
                 str(parsed["video_title"]),
@@ -5172,7 +5497,7 @@ def _select_multi_clip_story_acts(
         if str(parsed.get("thumbnail_badge") or "").strip():
             thumbnail_badge = str(parsed["thumbnail_badge"]).strip()[:24]
         if str(parsed.get("description_summary") or "").strip():
-            desc_summary = str(parsed["description_summary"]).strip()[:360]
+            desc_summary = _trim_clean_clause(str(parsed["description_summary"]).strip(), 360, ensure_terminal=True)
     except Exception as exc_p:
         print(f"[cloud-long] multi_act_parse_warn err={type(exc_p).__name__}: {str(exc_p)[:180]}", flush=True)
         return None
@@ -5542,6 +5867,34 @@ def _resolve_long_story_mode(*, seed_video_id: str | None, story_mode: str) -> s
     return "trending_story"
 
 
+def _select_auto_story_candidates(
+    *,
+    effective_mode: str,
+    story_mode: str,
+    dry_run: bool,
+    bundle_cands: list[dict[str, Any]],
+    single_cands: list[dict[str, Any]],
+    allow_single_fallback: bool,
+) -> list[dict[str, Any]]:
+    """Strongly prefer clean multi-clip story_bundles in auto/trending_story mode before single-clip fallback."""
+    if effective_mode != "trending_story":
+        return list(single_cands)
+    ranked_bundles = sorted(
+        bundle_cands,
+        key=lambda b: (
+            1 if (int(b.get("clean_transcript_count") or 0) >= 2 and len(b.get("clips") or []) >= 2) else 0,
+            1 if len(b.get("clips") or []) >= 2 else 0,
+            int(b.get("clean_transcript_count") or 0),
+            int(b.get("drama_score") or 90),
+            float(b.get("viral_heat") or 0.0),
+        ),
+        reverse=True,
+    )
+    if (story_mode == "trending_story" and dry_run) or not allow_single_fallback:
+        return ranked_bundles
+    return ranked_bundles + list(single_cands)
+
+
 def execute_long_cloud_cycle(
     *,
     seed_video_id: str | None = None,
@@ -5649,28 +6002,35 @@ def execute_long_cloud_cycle(
     bundle_cands: list[dict[str, Any]] = []
     if effective_mode == "trending_story":
         raw_bundles = _discover_queued_story_bundles(persist, seen_urls=seen_urls, seen_titles=seen_titles)
-        if not raw_bundles:
-            raw_bundles = _discover_trending_story_bundles(
+        has_clean_queued = any(int(b.get("clean_transcript_count") or 0) >= 2 for b in raw_bundles)
+        if not raw_bundles or not has_clean_queued:
+            live_bundles = _discover_trending_story_bundles(
                 yt,
                 fire_topics=fire_topics,
                 seen_urls=seen_urls,
                 seen_titles=seen_titles,
                 max_bundles=3,
             )
-        if not raw_bundles and fire_topics:
-            try:
-                from tools.klippingsa_trend_radar import discover_trending_youtube_clips
+            if not live_bundles and fire_topics:
+                try:
+                    from tools.klippingsa_trend_radar import discover_trending_youtube_clips
 
-                rad_res = discover_trending_youtube_clips(
-                    fire_topics,
-                    seen_urls=seen_urls,
-                    seen_titles=seen_titles,
-                    yt=yt,
-                    max_age_hours=96.0,
-                ) or {}
-                raw_bundles = list(rad_res.get("story_bundles") or [])[:3]
-            except Exception as rad_b_exc:
-                print(f"[cloud-long] trend_radar_bundles_warn err={type(rad_b_exc).__name__}", flush=True)
+                    rad_res = discover_trending_youtube_clips(
+                        fire_topics,
+                        seen_urls=seen_urls,
+                        seen_titles=seen_titles,
+                        yt=yt,
+                        max_age_hours=96.0,
+                    ) or {}
+                    live_bundles = list(rad_res.get("story_bundles") or [])[:3]
+                except Exception as rad_b_exc:
+                    print(f"[cloud-long] trend_radar_bundles_warn err={type(rad_b_exc).__name__}", flush=True)
+            seen_bids = {str(b.get("bundle_id") or "") for b in raw_bundles}
+            for lb in live_bundles:
+                bid = str(lb.get("bundle_id") or "")
+                if bid and bid not in seen_bids:
+                    seen_bids.add(bid)
+                    raw_bundles.append(lb)
         for bun in raw_bundles:
             clean_bun_clips = [
                 cl for cl in (bun.get("clips") or [])
@@ -5687,6 +6047,13 @@ def execute_long_cloud_cycle(
             ]
             if len(clean_bun_clips) < 2:
                 continue
+            clean_tr_n = int(
+                bun.get("clean_transcript_count")
+                or sum(
+                    1 for cl in clean_bun_clips
+                    if cl.get("has_clean_transcript") or (bool(cl.get("has_en_subs")) and not bool(cl.get("is_heavy_non_english")))
+                )
+            )
             bundle_cands.append({
                 "kind": "trending_story_bundle",
                 "vid": bun["bundle_id"],
@@ -5694,6 +6061,7 @@ def execute_long_cloud_cycle(
                 "topic": bun["topic"],
                 "query": bun.get("query") or bun["topic"],
                 "clips": clean_bun_clips,
+                "clean_transcript_count": clean_tr_n,
                 "publisher_hint": "Multi-Clip",
                 "search_anchor": bun["topic"],
                 "source": "story_bundles",
@@ -5734,12 +6102,14 @@ def execute_long_cloud_cycle(
             else:
                 overflow_ch.append(c)
         candidates = first_per_ch + overflow_ch
-        if effective_mode == "trending_story":
-            allow_single_fb = os.environ.get("KLIPPINGSA_ALLOW_SINGLE_CLIP_FALLBACK") == "1"
-            if (story_mode == "trending_story" and dry_run) or not allow_single_fb:
-                candidates = list(bundle_cands)
-            else:
-                candidates = list(bundle_cands) + candidates
+        candidates = _select_auto_story_candidates(
+            effective_mode=effective_mode,
+            story_mode=story_mode,
+            dry_run=dry_run,
+            bundle_cands=bundle_cands,
+            single_cands=candidates,
+            allow_single_fallback=(os.environ.get("KLIPPINGSA_ALLOW_SINGLE_CLIP_FALLBACK") == "1"),
+        )
 
     pool_summary = [f"{c['vid']}({c['publisher_hint']}:{c.get('source', '')}:{int(c['duration_s'])}s)" for c in candidates]
     print(
@@ -5971,22 +6341,14 @@ def execute_long_cloud_cycle(
                                         if _has_subseq(str(eq))
                                     ]
                                 if passage.get("cold_open_cues"):
-                                    resnapped_co: list[dict[str, float]] = []
-                                    for co_c in passage["cold_open_cues"]:
-                                        cs0, ce0 = float(co_c.get("start", 0.0)), float(co_c.get("end", 0.0))
-                                        m_w = [
-                                            w_row for w_row in span_w
-                                            if float(w_row.get("start", 0.0)) >= cs0 - 0.05
-                                            and float(w_row.get("end", 0.0)) <= ce0 + 0.05
-                                        ]
-                                        if m_w:
-                                            resnapped_co.append({
-                                                "start": float(m_w[0]["start"]),
-                                                "end": float(m_w[-1]["end"]),
-                                            })
-                                        else:
-                                            resnapped_co.append(co_c)
-                                    passage["cold_open_cues"] = resnapped_co
+                                    span_sents = _sentence_spans(span_w) if span_w else []
+                                    passage["cold_open_cues"] = _snap_cold_open_cues_to_sentences(
+                                        passage["cold_open_cues"],
+                                        span_sents,
+                                        audited_words,
+                                        min_s=float(passage.get("start", 0.0)),
+                                        max_e=float(passage.get("end", 0.0)),
+                                    )
                             if span_w:
                                 from cut_scorer import is_inside_word as _is_inside_word_upd, sentence_completeness as _sc_upd
 
