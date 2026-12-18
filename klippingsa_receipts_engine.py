@@ -2993,25 +2993,13 @@ def ensure_transformative_pacing_coverage(
     allow_generic_callouts: bool = True,
     transcript_text: str = "",
     show_hosts: list[str] | None = None,
+    act_summaries: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Ensure no continuous stretch > max_gap_s lacks a visual/editorial transformation (receipt, investigative card, or cutout)."""
     dur = max(0.0, float(duration or 0.0))
     if dur < 60.0:
         return list(social_cards), list(zoom_windows)
 
-    # Compute structural gaps ONLY from real visual/editorial overlays (not emphasis zoom pulses).
-    overlay_spans: list[tuple[float, float]] = []
-    for item in (video_receipts or ()):
-        s0 = float(item.get("trigger_time_s", item.get("start", 0.0)) or 0.0)
-        overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 4.5) or 4.5))))
-    for item in (social_cards or ()):
-        s0 = float(item.get("trigger_time_s", 0.0) or 0.0)
-        overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 4.2) or 4.2))))
-    for item in (person_cutouts or ()):
-        s0 = float(item.get("trigger_time_s", 0.0) or 0.0)
-        overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 3.0) or 3.0))))
-
-    overlay_spans.sort(key=lambda pair: (pair[0], pair[1]))
     resolved_hosts = list(show_hosts or _resolve_show_hosts(None, publishers=publishers))
     out_cards = [
         c
@@ -3030,9 +3018,22 @@ def ensure_transformative_pacing_coverage(
     ]
     out_zooms = list(zoom_windows or ())
 
+    # Compute structural gaps ONLY from surviving visual/editorial overlays (not emphasis zoom pulses).
+    overlay_spans: list[tuple[float, float]] = []
+    for item in (video_receipts or ()):
+        s0 = float(item.get("trigger_time_s", item.get("start", 0.0)) or 0.0)
+        overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 4.5) or 4.5))))
+    for item in out_cards:
+        s0 = float(item.get("trigger_time_s", 0.0) or 0.0)
+        overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 4.2) or 4.2))))
+    for item in (person_cutouts or ()):
+        s0 = float(item.get("trigger_time_s", 0.0) or 0.0)
+        overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 3.0) or 3.0))))
+    overlay_spans.sort(key=lambda pair: (pair[0], pair[1]))
+
     inv_pool: list[tuple[str, str, str]] = []
     if isinstance(investigative_dossier, dict):
-        for sn in (investigative_dossier.get("news_snippets") or [])[:4]:
+        for sn in (investigative_dossier.get("news_snippets") or [])[:6]:
             if not isinstance(sn, dict):
                 continue
             src_lbl = _clean_text(sn.get("source") or "SA PRESS REPORT", 24).upper()
@@ -3049,7 +3050,7 @@ def ensure_transformative_pacing_coverage(
                 if _is_circular_callout_question(body_s, topic_anchor=topic_anchor, claim=head_s):
                     continue
                 inv_pool.append((src_lbl or "PRESS RECEIPT", head_s, body_s))
-        for ang in (investigative_dossier.get("angles") or [])[:4]:
+        for ang in (investigative_dossier.get("angles") or [])[:6]:
             if not isinstance(ang, dict):
                 continue
             a_t = str(ang.get("angle_type") or "backstory").upper().replace("_", " ")
@@ -3072,7 +3073,7 @@ def ensure_transformative_pacing_coverage(
                 inv_pool.append(("LORE CALLBACK", head_s, lore_c))
             elif claim_c and claim_c.casefold() != body_s.casefold():
                 inv_pool.append(("CLAIM VS RECEIPT", head_s, claim_c))
-        for tw in (investigative_dossier.get("verified_tweets") or [])[:3]:
+        for tw in (investigative_dossier.get("verified_tweets") or [])[:5]:
             if not isinstance(tw, dict):
                 continue
             tw_auth = _clean_text(tw.get("author") or "SOCIAL REACTION", 24).upper()
@@ -3082,26 +3083,182 @@ def ensure_transformative_pacing_coverage(
 
     pub_label = ", ".join(str(p).strip() for p in (publishers or []) if str(p).strip()) or "the creators"
     clean_topic = _clean_text(topic_anchor or "the public feud", 64)
+
+    act_pool: list[tuple[str, str, str]] = []
+    act_windows: list[tuple[float, float, int, str]] = []
+    valid_acts = [a for a in (act_summaries or ()) if isinstance(a, dict)]
+    if valid_acts:
+        slice_dur = dur / max(1, len(valid_acts))
+        for i, act in enumerate(valid_acts):
+            act_num = int(act.get("act_idx") or act.get("act") or act.get("index") or (i + 1))
+            act_pub = _clean_text(
+                act.get("publisher") or act.get("creator") or act.get("channel_title") or act.get("channel") or act.get("speaker") or "",
+                28,
+            )
+            act_title = _clean_text(
+                act.get("title") or act.get("source_title") or act.get("public_title") or act.get("headline") or act.get("topic_anchor") or act.get("topic") or "",
+                48,
+            )
+            act_claim = _clean_text(
+                act.get("claim")
+                or act.get("evidence_quote")
+                or act.get("summary")
+                or act.get("perspective")
+                or act.get("excerpt")
+                or act.get("transcript_excerpt")
+                or (act.get("text") if isinstance(act.get("text"), str) else "")
+                or "",
+                130,
+            )
+            if _violates_host_identity_lock(f"{act_pub} {act_title} {act_claim}", show_hosts=resolved_hosts):
+                continue
+            if not act_claim or _is_circular_callout_question(act_claim, topic_anchor=topic_anchor, claim=act_title):
+                act_claim = _clean_text(act_title, 130) or f"{act_pub or f'Clip {act_num}'} adds a direct perspective on {clean_topic}."
+            a_s = act.get("timeline_start")
+            a_e = act.get("timeline_end")
+            if a_s is None or a_e is None:
+                a_s = act.get("start")
+                a_e = act.get("end")
+            try:
+                win_s = float(a_s) if a_s is not None else (i * slice_dur)
+                win_e = float(a_e) if a_e is not None else ((i + 1) * slice_dur)
+                if win_e <= win_s:
+                    win_s, win_e = i * slice_dur, (i + 1) * slice_dur
+            except Exception:
+                win_s, win_e = i * slice_dur, (i + 1) * slice_dur
+            act_windows.append((win_s, win_e, act_num, act_pub or f"Act {act_num}"))
+
+            pub_upper = (act_pub or f"CLIP {act_num}").upper()
+            head_claim = _clean_text(f"{pub_upper} • ACT {act_num}", 38).upper()
+            body_claim = _clean_text(f"{act_pub or f'Act {act_num}'}: {act_claim}", 155)
+            act_pool.append((f"ACT {act_num} CLAIM", head_claim, body_claim))
+
+            head_view = _clean_text(f"ANGLE {act_num} • {pub_upper}", 38).upper()
+            view_focus = _clean_text(act_title or act_claim, 85)
+            body_view = _clean_text(
+                f"Compare {act_pub or f'Clip {act_num}'} on {view_focus or clean_topic} against the competing receipts.",
+                155,
+            )
+            act_pool.append((f"VIEWPOINT {act_num}", head_view, body_view))
+
+    raw_inv_entries: list[tuple[str, str, str]] = []
+    max_len = max(len(inv_pool), len(act_pool))
+    for k in range(max_len):
+        if k < len(inv_pool):
+            raw_inv_entries.append(inv_pool[k])
+        if k < len(act_pool):
+            raw_inv_entries.append(act_pool[k])
+
     callout_angles = (
         ("TIMELINE CHECK", "FOLLOW THE CLAIMS", f"Look closely at how {pub_label} lay out the timeline in {clean_topic}."),
         ("THE CONTRADICTION", "CLAIM VS RECEIPTS", f"Notice how the key claims around {clean_topic} shift here."),
         ("TWO SIDES", "WEIGH BOTH ACCOUNTS", f"Compare what {pub_label} argue next against what was said earlier."),
         ("THE VERDICT", "WHO HAS RECEIPTS?", f"This moment turns the {clean_topic} debate — decide who proved it."),
     )
+    perspective_lenses: tuple[tuple[str, str, str], ...] = (
+        ("KEY CLAIM", "CLAIM BREAKDOWN", "Verify the core claim here:"),
+        ("EVIDENCE CHECK", "RECEIPTS AUDIT", "Check public records for:"),
+        ("CONTEXT CHECK", "BROADER CONTEXT", "Trace the backstory behind:"),
+        ("CROSS-EXAM", "STORY CROSS-CHECK", "Weigh this point against:"),
+        ("TIMELINE AUDIT", "SEQUENCE AUDIT", "Track how events align:"),
+        ("COUNTER-VIEW", "ALT PERSPECTIVE", "Compare the counter-angle on:"),
+        ("PROOF AUDIT", "CORROBORATION", "Test what stands up in:"),
+        ("MOTIVE CHECK", "WHY IT MATTERS", "Follow what drives this clash:"),
+        ("FALLOUT CHECK", "PUBLIC REACTION", "See how viewers reacted to:"),
+        ("DETAIL CHECK", "KEY DETAIL", "Look closer at this detail:"),
+        ("RECORD CHECK", "PUBLIC RECORD", "Compare with the public record:"),
+        ("TURNING POINT", "SHIFTING NARRATIVE", "Notice how the debate turns:"),
+    )
 
-    used_badges = {str(c.get("badge_tag") or c.get("author") or "").strip().upper() for c in out_cards}
+    def _norm_txt(val: Any) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", str(val or "").casefold()).strip()
+
+    used_badges: set[str] = set()
+    used_heads: set[str] = set()
+    used_bodies: set[str] = set()
+    used_sigs: set[tuple[str, str, str]] = set()
+    for c in out_cards:
+        if not isinstance(c, dict):
+            continue
+        b_s = str(c.get("badge_tag") or c.get("author") or "").strip().upper()
+        h_s = _norm_txt(c.get("headline") or c.get("title") or c.get("author") or "")
+        d_s = _norm_txt(c.get("body") or c.get("text") or "")
+        if b_s:
+            used_badges.add(b_s)
+        if h_s:
+            used_heads.add(h_s)
+        if d_s:
+            used_bodies.add(d_s)
+        if any((b_s, h_s, d_s)):
+            used_sigs.add((b_s.casefold(), h_s, d_s))
+
     unused_angles = [a for a in callout_angles if a[0] not in used_badges] or list(callout_angles)
 
-    def _make_callout(trig_t: float, idx: int) -> dict[str, Any] | None:
-        if inv_pool:
-            badge, head, body = inv_pool[idx % len(inv_pool)]
+    def _act_label_for_time(trig_t: float) -> str:
+        for w_s, w_e, a_num, a_pub in act_windows:
+            if w_s <= trig_t <= w_e:
+                return f"Act {a_num}: {a_pub}" if a_pub and not a_pub.lower().startswith("act ") else f"Act {a_num}"
+        mm = int(max(0.0, trig_t)) // 60
+        ss = int(max(0.0, trig_t)) % 60
+        return f"{mm}:{ss:02d}"
+
+    def _pick_unique_card_fields(trig_t: float, idx: int) -> tuple[str, str, str, bool] | None:
+        if raw_inv_entries:
+            raw_badge, raw_head, raw_body = raw_inv_entries[idx % len(raw_inv_entries)]
             is_inv = True
         elif allow_generic_callouts:
             pool = unused_angles if idx < len(unused_angles) else callout_angles
-            badge, head, body = pool[idx % len(pool)]
+            raw_badge, raw_head, raw_body = pool[idx % len(pool)]
             is_inv = False
         else:
             return None
+
+        cand_badge = _clean_text(raw_badge, 24).upper()
+        cand_head = _clean_text(raw_head, 38).upper()
+        cand_body = _clean_text(raw_body, 155)
+        h_n = _norm_txt(cand_head)
+        b_n = _norm_txt(cand_body)
+        sig = (cand_badge.casefold(), h_n, b_n)
+        if h_n and b_n and h_n not in used_heads and b_n not in used_bodies and sig not in used_sigs:
+            return cand_badge, cand_head, cand_body, is_inv
+
+        act_lbl = _act_label_for_time(trig_t)
+        ts_lbl = f"{int(max(0.0, trig_t)) // 60}:{int(max(0.0, trig_t)) % 60:02d}"
+        head_root = _clean_text(raw_head, 16).upper() or "STORY CHECK"
+        for attempt in range(len(perspective_lenses) * 2):
+            lens_badge, lens_head, lens_lead = perspective_lenses[(idx + attempt) % len(perspective_lenses)]
+            cand_badge = _clean_text(lens_badge, 24).upper()
+            if attempt < len(perspective_lenses):
+                cand_head = _clean_text(f"{head_root} • {lens_head}", 38).upper()
+                cand_body = _clean_text(f"{lens_lead} ({act_lbl}) {raw_body}", 155)
+            else:
+                cand_head = _clean_text(f"{head_root} • {lens_head[:11]} {ts_lbl}", 38).upper()
+                cand_body = _clean_text(f"{lens_lead} [{act_lbl} @ {ts_lbl}] {raw_body}", 155)
+            h_n = _norm_txt(cand_head)
+            b_n = _norm_txt(cand_body)
+            sig = (cand_badge.casefold(), h_n, b_n)
+            if h_n and b_n and h_n not in used_heads and b_n not in used_bodies and sig not in used_sigs:
+                return cand_badge, cand_head, cand_body, is_inv
+
+        cand_badge = _clean_text(f"AUDIT {idx + 1}", 24).upper()
+        cand_head = _clean_text(f"{head_root} • PT {idx + 1} {ts_lbl}", 38).upper()
+        cand_body = _clean_text(f"[{ts_lbl} • Pt {idx + 1}] {raw_body}", 155)
+        return cand_badge, cand_head, cand_body, is_inv
+
+    def _make_callout(trig_t: float, idx: int) -> dict[str, Any] | None:
+        picked = _pick_unique_card_fields(trig_t, idx)
+        if picked is None:
+            return None
+        badge, head, body, is_inv = picked
+        h_n = _norm_txt(head)
+        b_n = _norm_txt(body)
+        used_badges.add(badge)
+        if h_n:
+            used_heads.add(h_n)
+        if b_n:
+            used_bodies.add(b_n)
+        used_sigs.add((badge.casefold(), h_n, b_n))
+
         card: dict[str, Any] = {
             "card_kind": "editorial_callout",
             "trigger_time_s": round(trig_t, 2),
@@ -3142,7 +3299,8 @@ def ensure_transformative_pacing_coverage(
                 out_zooms.append({"start": z_start, "end": z_end, "source": "transformative_pacing_backfill"})
         cursor = max(cursor, e0)
 
-    while (dur - cursor) > max_gap_s and (cursor + 18.0) < (dur - 5.5):
+    tail_step = min(18.0, max_gap_s * 0.65)
+    while (dur - cursor) > max_gap_s and (cursor + tail_step) < (dur - 5.5):
         c_start = round(cursor + min(max(14.0, max_gap_s * 0.6), (dur - cursor) * 0.5), 2)
         card = _make_callout(c_start, callout_idx)
         callout_idx += 1

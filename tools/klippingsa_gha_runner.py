@@ -1320,6 +1320,7 @@ def _detect_short_burned_in_captions(
     ]
     decoded = 0
     caption_hits = 0
+    hit_records: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
     try:
         for ts in ts_list:
             cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
@@ -1363,26 +1364,95 @@ def _detect_short_burned_in_captions(
                 glyphs.append((bx, by, bw, bh))
             if len(glyphs) < 5:
                 continue
-            # Check horizontal alignment into 1-2 tight text baseline bands spanning >=16% ROI width
+            # Check horizontal contiguous text baseline bands spanning >=18% ROI width with consistent glyph size
             row_buckets: dict[int, list[tuple[int, int, int, int]]] = {}
-            band_step = max(10, int(fh * 0.04))
+            band_step = max(8, int(fh * 0.032))
             for g in glyphs:
                 bk = int((g[1] + g[3] * 0.5) // band_step)
                 row_buckets.setdefault(bk, []).append(g)
-            has_text_line = False
+            matched_band: list[tuple[int, int, int, int]] | None = None
             for bk_glyphs in row_buckets.values():
-                if len(bk_glyphs) >= 5:
-                    span_w = max(g[0] + g[2] for g in bk_glyphs) - min(g[0] for g in bk_glyphs)
-                    if span_w >= rw * 0.16:
-                        has_text_line = True
+                if len(bk_glyphs) < 6:
+                    continue
+                bk_sorted = sorted(bk_glyphs, key=lambda item: item[0])
+                heights = sorted(g[3] for g in bk_sorted)
+                med_h = float(heights[len(heights) // 2])
+                if heights[-1] > max(12.0, heights[0] * 2.5):
+                    continue
+                y_mids = [g[1] + g[3] * 0.5 for g in bk_sorted]
+                if float(np.std(y_mids)) > max(5.0, med_h * 0.45):
+                    continue
+                # Split into horizontally contiguous word clusters (reject wide empty dress/edge gaps)
+                clusters: list[list[tuple[int, int, int, int]]] = [[bk_sorted[0]]]
+                max_word_gap = max(24.0, med_h * 3.8)
+                for g_cur in bk_sorted[1:]:
+                    prev_r = max(g[0] + g[2] for g in clusters[-1])
+                    if float(g_cur[0] - prev_r) <= max_word_gap:
+                        clusters[-1].append(g_cur)
+                    else:
+                        clusters.append([g_cur])
+                best_cl = max(clusters, key=lambda cl: (len(cl), cl[-1][0] + cl[-1][2] - cl[0][0]))
+                if len(best_cl) >= 6:
+                    span_w = max(g[0] + g[2] for g in best_cl) - min(g[0] for g in best_cl)
+                    if span_w >= rw * 0.18:
+                        matched_band = best_cl
                         break
-            if has_text_line:
+            if matched_band is not None:
                 caption_hits += 1
+                gx1 = max(0, min(g[0] for g in matched_band) - 4)
+                gy1 = max(0, min(g[1] for g in matched_band) - 4)
+                gx2 = min(rw, max(g[0] + g[2] for g in matched_band) + 4)
+                gy2 = min(rh, max(g[1] + g[3] for g in matched_band) + 4)
+                soft_mask = cv2.GaussianBlur((mask > 0).astype(np.float32), (5, 5), 0)
+                hit_records.append((soft_mask, (gx1, gy1, gx2, gy2)))
     finally:
         cap.release()
-    if decoded == 0:
+    if decoded == 0 or caption_hits < 3 or (caption_hits / float(decoded)) < 0.40:
         return False
-    return caption_hits >= 3 and (caption_hits / float(decoded)) >= 0.40
+    # Require >= 2 multi-scale temporal text changes so static/zoomed mic logos ("CHILLERS PUNCH") never trigger
+    if len(hit_records) < 3:
+        return False
+    changed_pairs = 0
+    total_pairs = 0
+    for idx_r in range(len(hit_records) - 1):
+        m_a, (ax1, ay1, ax2, ay2) = hit_records[idx_r]
+        m_b, (bx1, by1, bx2, by2) = hit_records[idx_r + 1]
+        tmpl_base = m_a[ay1:ay2, ax1:ax2]
+        band_b = m_b[by1:by2, bx1:bx2]
+        rh_b, rw_b = m_b.shape[:2]
+        if tmpl_base.shape[0] < 6 or tmpl_base.shape[1] < 12 or band_b.shape[0] < 6 or band_b.shape[1] < 12:
+            continue
+        pad_x = max(48, int(rw_b * 0.25))
+        pad_y = max(32, int(rh_b * 0.25))
+        sx1, sy1 = max(0, ax1 - pad_x), max(0, ay1 - pad_y)
+        sx2, sy2 = min(rw_b, ax2 + pad_x), min(rh_b, ay2 + pad_y)
+        search_patch = m_b[sy1:sy2, sx1:sx2]
+        best_sim = 0.0
+        for sc in (0.68, 0.75, 0.82, 0.90, 1.00, 1.12, 1.22, 1.33, 1.45):
+            tw_s = max(4, int(round(tmpl_base.shape[1] * sc)))
+            th_s = max(4, int(round(tmpl_base.shape[0] * sc)))
+            if th_s > search_patch.shape[0] or tw_s > search_patch.shape[1]:
+                continue
+            tmpl_s = tmpl_base if sc == 1.00 else cv2.resize(tmpl_base, (tw_s, th_s), interpolation=cv2.INTER_LINEAR)
+            res_tm = cv2.matchTemplate(search_patch, tmpl_s, cv2.TM_CCOEFF_NORMED)
+            _, max_sim, _, _ = cv2.minMaxLoc(res_tm)
+            if float(max_sim) > best_sim:
+                best_sim = float(max_sim)
+        ar_a = float(tmpl_base.shape[1]) / float(max(1, tmpl_base.shape[0]))
+        ar_b = float(band_b.shape[1]) / float(max(1, band_b.shape[0]))
+        if max(ar_a, ar_b) / max(0.01, min(ar_a, ar_b)) <= 1.35:
+            ca = cv2.resize(tmpl_base, (128, 32), interpolation=cv2.INTER_LINEAR)
+            cb = cv2.resize(band_b, (144, 40), interpolation=cv2.INTER_LINEAR)
+            res_canon = cv2.matchTemplate(cb, ca, cv2.TM_CCOEFF_NORMED)
+            _, max_canon, _, _ = cv2.minMaxLoc(res_canon)
+            if float(max_canon) > best_sim:
+                best_sim = float(max_canon)
+        total_pairs += 1
+        if best_sim < 0.54:
+            changed_pairs += 1
+    if total_pairs == 0 or changed_pairs < 2:
+        return False
+    return True
 
 
 def _extend_short_punchline_end(
@@ -1488,40 +1558,41 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
         "the", "this", "that", "why", "who", "what", "how", "when", "where", "watch", "live",
         "shorts", "mzansi", "south", "africa", "will", "would", "can", "could", "did", "does",
         "do", "is", "are", "was", "were", "has", "have", "had", "should", "may", "might", "must",
-        "shall", "let", "here", "there", "never", "always", "every",
+        "shall", "let", "here", "there", "never", "always", "every", "no", "not", "none",
+        "at", "by", "on", "to", "in", "for", "of", "with", "and", "or", "but", "from", "into",
+        "my", "your", "his", "her", "their", "our", "its", "an", "a",
+        "roast", "writers", "writer", "host", "hosts", "guest", "guests", "material",
+        "episode", "podcast", "clip", "story", "drama", "everyone", "someone", "nobody",
     }
-    picked_ent = ""
-    for mw in _MULTI_WORD_SA_NAMES:
-        m_mw = re.search(rf"\b{re.escape(mw)}(?:['’]s)?\b", base_txt, flags=re.IGNORECASE)
-        if m_mw:
-            picked_ent = "Tol Ass Mo" if mw.casefold() in {"tall ass mo", "tallassmo"} else mw
-            break
-
-    if not picked_ent:
+    def _pick_entity_from(txt_in: str) -> str:
+        t_clean = re.split(r"\s*[|—–]\s*", str(txt_in or ""), 1)[0].strip()
+        if not t_clean:
+            return ""
+        for mw in _MULTI_WORD_SA_NAMES:
+            if re.search(rf"\b{re.escape(mw)}(?:['’]s)?\b", t_clean, flags=re.IGNORECASE):
+                return "Tol Ass Mo" if mw.casefold() in {"tall ass mo", "tallassmo"} else mw
         for sw in _SINGLE_WORD_SA_ENTITIES:
-            m_sw = re.search(rf"\b{re.escape(sw)}(?:['’]s)?\b", base_txt, flags=re.IGNORECASE)
-            if m_sw:
-                picked_ent = sw
-                break
-
-    if not picked_ent:
+            if re.search(rf"\b{re.escape(sw)}(?:['’]s)?\b", t_clean, flags=re.IGNORECASE):
+                return sw
         entities = re.findall(
             r"\b[A-Z][A-Za-z0-9%'’-]{1,18}(?:\s+(?:De|And|The|Van|La|[A-Z])[A-Za-z0-9%'’-]{0,18})?",
-            base_txt,
+            t_clean,
         )
         for ent in entities:
             parts = ent.strip().split()
             while parts and parts[0].casefold() in stop_ent:
                 parts.pop(0)
-            while len(parts) > 1 and re.sub(r"['’]s$", "", parts[-1].casefold()) in _HEADLINE_ACTION_STOP_WORDS:
+            while parts and re.sub(r"['’]s$", "", parts[-1].casefold()) in (_HEADLINE_ACTION_STOP_WORDS | stop_ent):
                 parts.pop()
             if not parts:
                 continue
             cand_ent = re.sub(r"['’]s$", "", " ".join(parts).strip(), flags=re.I)
             if cand_ent.casefold() in stop_ent:
                 continue
-            picked_ent = cand_ent
-            break
+            return cand_ent
+        return ""
+
+    picked_ent = _pick_entity_from(base_txt) or _pick_entity_from(source_title)
     if not picked_ent:
         picked_ent = re.sub(r"\s+", " ", str(publisher or "Mzansi")).strip() or "Mzansi"
 
@@ -1530,17 +1601,25 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
         if t.casefold() not in {"the", "a", "an", "to", "for", "of", "on", "in", "over", "about", "and", "with", "shorts"}
     ]
     ent_lows = {re.sub(r"['’]s$", "", p.casefold()) for p in picked_ent.split()}
-    focus_toks = [
+    cand_focus = [
         t for t in tokens
         if re.sub(r"['’]s$", "", t.casefold()) not in ent_lows
-    ][:3]
-    if not focus_toks:
-        src_toks = [
+    ][:5]
+    if not cand_focus:
+        cand_focus = [
             t for t in re.findall(r"[A-Za-z0-9%'’-]+", str(source_title or ""))
             if re.sub(r"['’]s$", "", t.casefold()) not in ent_lows and len(t) >= 3
-        ]
-        focus_toks = src_toks[:3]
-    return picked_ent[:28].strip(), " ".join(focus_toks)[:24].strip()
+        ][:5]
+    focus_toks: list[str] = []
+    for tok in cand_focus:
+        trial = " ".join([*focus_toks, tok])
+        if focus_toks and len(trial) > 30:
+            break
+        focus_toks.append(tok)
+    dangling_focus_ends = _DANGLING_TRIM_WORDS | {"no", "not", "had", "has", "have", "did", "was", "were"}
+    while len(focus_toks) > 1 and focus_toks[-1].casefold() in dangling_focus_ends:
+        focus_toks.pop()
+    return picked_ent[:28].strip(), " ".join(focus_toks)[:30].strip()
 
 
 _DANGLING_TRIM_WORDS = frozenset({
@@ -1646,10 +1725,20 @@ def _build_short_editorial_framing(
 
     if focus_up:
         thesis_cand = f"{subj_up}: {focus_up} • {lens}"
-        if len(thesis_cand) > 48:
+        if len(thesis_cand) > 40:
             thesis_cand = f"{subj_up} • {focus_up}"
-        if len(thesis_cand) > 48:
-            thesis_cand = f"{subj_up} • {lens}"
+        if len(thesis_cand) > 40:
+            rem_focus = 40 - len(subj_up) - 3
+            trimmed_focus = _trim_phrase_cap(focus_up, rem_focus) if rem_focus >= 12 else ""
+            tf_parts = trimmed_focus.split() if trimmed_focus else []
+            dangling_tf = _DANGLING_TRIM_WORDS | {"no", "not", "had", "has", "have", "did", "was", "were"}
+            while tf_parts and tf_parts[-1].casefold() in dangling_tf:
+                tf_parts.pop()
+            trimmed_focus = " ".join(tf_parts).strip()
+            if trimmed_focus and len(trimmed_focus) >= 8:
+                thesis_cand = f"{subj_up} • {trimmed_focus}"
+            else:
+                thesis_cand = f"{subj_up} • {lens}"
     else:
         thesis_cand = f"{subj_up} • {lens}"
 
@@ -1659,7 +1748,7 @@ def _build_short_editorial_framing(
     else:
         short_mid_callout = _trim_phrase_cap(f"KEY TAKEAWAY: {callout_src}", 44)
     return {
-        "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 48),
+        "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 40),
         "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
         "short_mid_callout": short_mid_callout,
     }

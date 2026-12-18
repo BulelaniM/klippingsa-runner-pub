@@ -2958,8 +2958,10 @@ def _synthesize_four_bridge_segments(
     vc_generate_fn=None,
     extra_pronunciations: dict[str, str] | None = None,
     force_resynthesize: bool = False,
+    multi_act_segments: list[dict[str, Any]] | None = None,
+    source_meta_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Synthesize $0 Lwazi (Gemini/Edge + ChatterboxVC + tight pacing) 4 commentary bridges + 16:9 cards."""
+    """Synthesize $0 Lwazi (Gemini/Edge + ChatterboxVC + tight pacing) commentary bridges + 16:9 cards."""
     if os.environ.get("SA_BOT_KLIPPINGSA_SINGLE_CLIP_BRIDGE", "1") != "1" or not acts:
         return []
     from cut_scorer import is_inside_word
@@ -2973,6 +2975,7 @@ def _synthesize_four_bridge_segments(
     tmp_dir.mkdir(parents=True, exist_ok=True)
     use_1080p = os.environ.get("SA_BOT_KLIPPINGSA_LONG_1080P") == "1"
     card_w, card_h = (1920, 1080) if use_1080p else (1280, 720)
+    is_multi = bool(multi_act_segments)
 
     built: list[dict[str, Any]] = []
     total_chars = 0
@@ -2980,6 +2983,8 @@ def _synthesize_four_bridge_segments(
         role_tag = str(bspec.get("role") or f"b{idx_b}")
         beat_t = str(bspec.get("beat_type") or "escalation")
         text_line = re.sub(r"\s+", " ", str(bspec.get("script") or "")).strip()
+        if text_line and not text_line.endswith((".", "!", "?")):
+            text_line = f"{text_line.rstrip(',;:-—–')}."
         card_heading = str(bspec.get("card_heading") or "HOST ANALYSIS").strip().upper()[:30]
         if not text_line:
             return []
@@ -3009,62 +3014,100 @@ def _synthesize_four_bridge_segments(
             return []
 
         span_need = max(7.0, dur_s + 1.4)
-        first_s = float(acts[0]["start"])
-        last_e = float(acts[-1]["end"])
-        if role_tag == "intro":
-            cand_s = max(0.0, first_s - span_need)
-            cand_e = first_s
-            if cand_e - cand_s < dur_s + 0.35:
-                cand_s = first_s
-                cand_e = min(last_e, cand_s + span_need)
-        elif role_tag == "mid1":
-            cand_s = float(acts[0]["end"])
-            cand_e = float(acts[1]["start"]) if len(acts) >= 2 else float(acts[0]["end"])
-            if cand_e - cand_s < dur_s + 0.35:
-                cand_s = max(first_s, float(acts[0]["end"]) - span_need)
-                cand_e = float(acts[0]["end"])
-        elif role_tag == "mid2":
-            cand_s = float(acts[1]["end"]) if len(acts) >= 2 else float(acts[0]["start"])
-            cand_e = float(acts[2]["start"]) if len(acts) >= 3 else float(acts[-1]["end"])
-            if cand_e - cand_s < dur_s + 0.35:
-                ref_act = acts[1] if len(acts) >= 2 else acts[0]
-                cand_s = max(float(ref_act["start"]), float(ref_act["end"]) - span_need)
-                cand_e = float(ref_act["end"])
+        if is_multi:
+            assert multi_act_segments is not None
+            if role_tag in {"intro", "mid1"}:
+                ref_seg = multi_act_segments[0]
+            elif role_tag == "mid2":
+                ref_seg = multi_act_segments[1] if len(multi_act_segments) >= 2 else multi_act_segments[0]
+            else:
+                ref_seg = multi_act_segments[-1]
+            seg_vid = str(ref_seg.get("source_id") or vid)
+            meta_b = (source_meta_by_id or {}).get(seg_vid) or {}
+            seg_sha = str(meta_b.get("media_sha256") or ref_seg.get("source_sha256") or source_sha256)
+            words_pool = list(meta_b.get("words") or ref_seg.get("words") or raw_words_all)
+            seg_pub = re.sub(
+                r"\s+",
+                " ",
+                str(ref_seg.get("evidence_attribution") or meta_b.get("publisher") or clean_pub),
+            ).strip()[:36]
+            seg_published = str(ref_seg.get("published") or meta_b.get("published") or "")
+            ref_s = float(ref_seg.get("source_start", ref_seg.get("start", 0.0)))
+            ref_e = float(ref_seg.get("source_end", ref_seg.get("end", 0.0)))
+            first_s = ref_s
+            last_e = ref_e
+            if role_tag == "intro":
+                cand_s = ref_s
+                cand_e = min(ref_e, ref_s + span_need)
+                if cand_e - cand_s < dur_s + 0.35:
+                    cand_e = ref_e
+            else:
+                cand_e = ref_e
+                cand_s = max(ref_s, ref_e - span_need)
+                if cand_e - cand_s < dur_s + 0.35:
+                    cand_s = ref_s
         else:
-            cand_s = max(float(acts[-1]["start"]), last_e - span_need)
-            cand_e = last_e
+            seg_vid = vid
+            seg_sha = source_sha256
+            words_pool = raw_words_all
+            seg_pub = clean_pub
+            seg_published = ""
+            first_s = float(acts[0]["start"])
+            last_e = float(acts[-1]["end"])
+            if role_tag == "intro":
+                cand_s = max(0.0, first_s - span_need)
+                cand_e = first_s
+                if cand_e - cand_s < dur_s + 0.35:
+                    cand_s = first_s
+                    cand_e = min(last_e, cand_s + span_need)
+            elif role_tag == "mid1":
+                cand_s = float(acts[0]["end"])
+                cand_e = float(acts[1]["start"]) if len(acts) >= 2 else float(acts[0]["end"])
+                if cand_e - cand_s < dur_s + 0.35:
+                    cand_s = max(first_s, float(acts[0]["end"]) - span_need)
+                    cand_e = float(acts[0]["end"])
+            elif role_tag == "mid2":
+                cand_s = float(acts[1]["end"]) if len(acts) >= 2 else float(acts[0]["start"])
+                cand_e = float(acts[2]["start"]) if len(acts) >= 3 else float(acts[-1]["end"])
+                if cand_e - cand_s < dur_s + 0.35:
+                    ref_act = acts[1] if len(acts) >= 2 else acts[0]
+                    cand_s = max(float(ref_act["start"]), float(ref_act["end"]) - span_need)
+                    cand_e = float(ref_act["end"])
+            else:
+                cand_s = max(float(acts[-1]["start"]), last_e - span_need)
+                cand_e = last_e
 
         win_words = [
-            w for w in raw_words_all
+            w for w in words_pool
             if float(w.get("start", 0.0)) >= cand_s and float(w.get("end", 0.0)) <= cand_e
-            and str(w.get("word") or "").strip()
+            and str(w.get("word") or w.get("text") or "").strip()
         ]
         if len(win_words) < 4:
             cand_s = max(0.0, first_s) if role_tag == "intro" else max(first_s, cand_e - max(12.0, span_need))
             cand_e = min(last_e, cand_s + max(12.0, span_need)) if role_tag == "intro" else cand_e
             win_words = [
-                w for w in raw_words_all
+                w for w in words_pool
                 if float(w.get("end", 0.0)) > cand_s + 0.05 and float(w.get("start", 0.0)) < cand_e - 0.05
-                and str(w.get("word") or "").strip()
+                and str(w.get("word") or w.get("text") or "").strip()
             ]
         if len(win_words) < 4:
             return []
         cand_s = round(min(cand_s, float(win_words[0]["start"])), 3)
         cand_e = round(max(cand_e, float(win_words[-1]["end"])), 3)
         for _ in range(3):
-            straddlers_s = [w for w in raw_words_all if float(w.get("start", 0.0)) < cand_s < float(w.get("end", 0.0))]
-            straddlers_e = [w for w in raw_words_all if float(w.get("start", 0.0)) < cand_e < float(w.get("end", 0.0))]
-            if not straddlers_s and not straddlers_e and not is_inside_word(cand_s, raw_words_all) and not is_inside_word(cand_e, raw_words_all):
+            straddlers_s = [w for w in words_pool if float(w.get("start", 0.0)) < cand_s < float(w.get("end", 0.0))]
+            straddlers_e = [w for w in words_pool if float(w.get("start", 0.0)) < cand_e < float(w.get("end", 0.0))]
+            if not straddlers_s and not straddlers_e and not is_inside_word(cand_s, words_pool) and not is_inside_word(cand_e, words_pool):
                 break
             if straddlers_s:
                 cand_s = round(min(cand_s, min(float(w["start"]) for w in straddlers_s)), 3)
             if straddlers_e:
                 cand_e = round(max(cand_e, max(float(w["end"]) for w in straddlers_e)), 3)
         win_words = [
-            w for w in raw_words_all
+            w for w in words_pool
             if float(w.get("end", 0.0)) > float(w.get("start", 0.0))
             and float(w.get("end", 0.0)) > cand_s and float(w.get("start", 0.0)) < cand_e
-            and str(w.get("word") or "").strip()
+            and str(w.get("word") or w.get("text") or "").strip()
         ]
         if (
             len(win_words) < 4
@@ -3077,22 +3120,26 @@ def _synthesize_four_bridge_segments(
         if not ev_quote:
             return []
 
-        card_png = card_dir / f"{vid}_{role_tag}_{txt_sha[:8]}.png"
+        card_png = card_dir / (
+            f"{vid}_{seg_vid}_{role_tag}_{txt_sha[:8]}.png"
+            if is_multi
+            else f"{vid}_{role_tag}_{txt_sha[:8]}.png"
+        )
         vis_layout = _render_host_commentary_card_png(
             card_png,
             role_tag=role_tag,
             card_heading=card_heading,
             script_text=text_line,
-            publisher=clean_pub,
+            publisher=seg_pub,
             topic_anchor=topic_anchor,
-            source_sha256=source_sha256,
+            source_sha256=seg_sha,
             width=card_w,
             height=card_h,
         )
-        ev_id = f"{vid}-bridge-{role_tag}"
+        ev_id = f"{seg_vid}-bridge-{role_tag}"
         built.append({
             "id": ev_id,
-            "source_id": vid,
+            "source_id": seg_vid,
             "beat_type": beat_t,
             "source_start": round(cand_s, 3),
             "source_end": round(cand_e, 3),
@@ -3104,8 +3151,9 @@ def _synthesize_four_bridge_segments(
             "quote_verified": True,
             "quote_verification_basis": "EXACT_HASH_BOUND_ASR_MATCH_NOT_LISTENING_VERIFICATION",
             "quote_audio_verified": False,
-            "evidence_attribution": clean_pub,
-            "published": "",
+            "evidence_attribution": seg_pub,
+            "published": seg_published,
+            "is_commentary_bridge": True,
             "narration_path": str(wav_path),
             "narration_sha256": wav_sha,
             "narration_text": text_line,
@@ -3117,6 +3165,119 @@ def _synthesize_four_bridge_segments(
             "visual_layout": vis_layout,
         })
     return built if len(built) == len(bridges_spec) else []
+
+
+def _attach_multi_clip_lwazi_bridges(
+    *,
+    project_cfg: dict[str, Any],
+    manifest: dict[str, Any],
+    passage: dict[str, Any],
+    vid: str,
+    display_publisher: str,
+    src_entry: dict[str, Any],
+    source_meta_by_id: dict[str, dict[str, Any]],
+    storage: base._CloudStorage,
+    api_key: str = "",
+    investigative_dossier: dict[str, Any] | None = None,
+    learned_rules: list[str] | None = None,
+    sl_mem: dict[str, Any] | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    gemini_fn=None,
+    vc_generate_fn=None,
+    force_resynthesize: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Attach Lwazi's spoken Analyst Desk bridges cleanly around 2-3 multi-clip trending_story acts."""
+    orig_acts = [
+        seg for seg in (project_cfg.get("segments") or [])
+        if isinstance(seg, dict) and not (seg.get("narration_path") or seg.get("narration_text"))
+    ]
+    if not (2 <= len(orig_acts) <= 3):
+        return {}, 0
+
+    acts_multi = [
+        {
+            "act_idx": idx_a,
+            "start": float(seg_a["source_start"]),
+            "end": float(seg_a["source_end"]),
+            "duration": round(max(0.5, float(seg_a["source_end"]) - float(seg_a["source_start"])), 3),
+            "text": str(seg_a.get("text") or ""),
+            "source_id": str(seg_a.get("source_id") or vid),
+            "publisher": str(seg_a.get("evidence_attribution") or display_publisher),
+            "act_label": str(seg_a.get("act_label") or f"Act {idx_a}"),
+        }
+        for idx_a, seg_a in enumerate(orig_acts, start=1)
+    ]
+    tone_pkg = _generate_four_bridge_scripts_and_tone(
+        acts_multi,
+        publisher=display_publisher,
+        source_title=str(src_entry.get("public_title") or manifest.get("source_title") or ""),
+        topic_anchor=str(passage.get("topic_anchor") or passage["video_title"]),
+        video_title=str(passage["video_title"]),
+        api_key=api_key,
+        gemini_fn=gemini_fn,
+        investigative_dossier=investigative_dossier or None,
+        learned_rules=learned_rules,
+    )
+    if tone_pkg.get("tone_accurate_title"):
+        passage["video_title"] = tone_pkg["tone_accurate_title"]
+        project_cfg["clip_headline"] = tone_pkg["tone_accurate_title"]
+    tone_profile_val = str(tone_pkg.get("tone_profile") or "inside_story")
+    raw_bridges = list(tone_pkg.get("bridges") or [])
+    by_role = {str(b.get("role") or ""): b for b in raw_bridges if isinstance(b, dict)}
+    want_roles = ("intro", "mid1", "mid2", "verdict") if len(orig_acts) == 3 else ("intro", "mid1", "verdict")
+    if not all(r in by_role for r in want_roles):
+        return tone_pkg, 0
+    chosen_specs = [by_role[r] for r in want_roles]
+    fallback_words = list((source_meta_by_id.get(vid) or {}).get("words") or [])
+    built_bridges = _synthesize_four_bridge_segments(
+        vid=vid,
+        publisher=display_publisher,
+        topic_anchor=str(passage.get("topic_anchor") or passage["video_title"]),
+        source_sha256=str(src_entry.get("media_sha256") or ""),
+        acts=acts_multi,
+        bridges_spec=chosen_specs,
+        raw_words_all=fallback_words,
+        storage=storage,
+        ffmpeg_bin=ffmpeg_bin,
+        api_key=api_key,
+        vc_generate_fn=vc_generate_fn,
+        extra_pronunciations=(sl_mem.get("tts_pronunciations") if isinstance(sl_mem, dict) else None),
+        force_resynthesize=force_resynthesize,
+        multi_act_segments=orig_acts,
+        source_meta_by_id=source_meta_by_id,
+    )
+    if len(built_bridges) != len(want_roles):
+        return tone_pkg, 0
+
+    if len(orig_acts) == 3:
+        interleaved = [
+            built_bridges[0],
+            orig_acts[0],
+            built_bridges[1],
+            orig_acts[1],
+            built_bridges[2],
+            orig_acts[2],
+            built_bridges[3],
+        ]
+    else:
+        interleaved = [
+            built_bridges[0],
+            orig_acts[0],
+            built_bridges[1],
+            orig_acts[1],
+            built_bridges[2],
+        ]
+    project_cfg["allow_hybrid_commentary"] = True
+    project_cfg["segments"] = interleaved
+    manifest["tone_profile"] = tone_profile_val
+    acts_dur = sum(float(a["duration"]) for a in acts_multi)
+    print(
+        f"[cloud-long] trending_story_lwazi_bridges vid={vid} acts={len(orig_acts)} "
+        f"bridges={len(built_bridges)} tone={tone_profile_val} acts_dur={acts_dur:.1f}s "
+        f"dossier_angles={len((investigative_dossier or {}).get('angles') or [])}",
+        flush=True,
+    )
+    return tone_pkg, len(built_bridges)
 
 
 def _enforce_title_and_thumbnail_grounding(
@@ -5839,6 +6000,7 @@ def _build_trending_story_job(
     passage_words: list[dict[str, Any]] = []
     act_publishers: list[str] = []
     act_urls: list[str] = []
+    source_meta_by_id: dict[str, dict[str, Any]] = {}
     cum_t = 0.0
 
     for act_idx, act in enumerate(acts):
@@ -5864,6 +6026,14 @@ def _build_trending_story_job(
                     "sha256": a_src["transcript_sha256"],
                     "source_sha256": a_src["media_sha256"],
                 },
+            }
+        if a_vid not in source_meta_by_id:
+            source_meta_by_id[a_vid] = {
+                "source_id": a_vid,
+                "media_sha256": a_src["media_sha256"],
+                "published": a_src.get("published") or "",
+                "publisher": a_pub,
+                "words": list(clip["words"]),
             }
         a_s, a_e, bound_act_words, bound_act_text, bound_ev_quote = _bind_story_act_to_source_transcript(
             act,
@@ -6050,6 +6220,7 @@ def _build_trending_story_job(
         "act_spans": act_spans,
         "act_urls": act_urls,
         "distinct_source_ids": list(records_by_id.keys()),
+        "source_meta_by_id": source_meta_by_id,
     }, None
 
 
@@ -6598,6 +6769,7 @@ def execute_long_cloud_cycle(
         act_spans: list[tuple[float, float, Path, float]] = []
         act_urls: list[str] = []
         distinct_source_ids: list[str] = []
+        source_meta_by_id: dict[str, dict[str, Any]] = {}
         vid = cand["vid"]
         c_t0 = time.monotonic()
         acquire_attempts += 1
@@ -6642,6 +6814,7 @@ def execute_long_cloud_cycle(
                 act_spans = story_job["act_spans"]
                 act_urls = list(story_job.get("act_urls") or [])
                 distinct_source_ids = list(story_job.get("distinct_source_ids") or [])
+                source_meta_by_id = dict(story_job.get("source_meta_by_id") or {})
             else:
                 def _pre_whisper_cleanliness_gate(cand_mp4: Path, cand_meta: dict[str, Any]) -> dict[str, Any]:
                     ev = director.score_candidate_source(
@@ -7331,19 +7504,64 @@ def execute_long_cloud_cycle(
                             )
                     else:
                         zoom_windows = []
-                    social_cards, zoom_windows = receipts_engine.ensure_transformative_pacing_coverage(
-                        duration=body_dur_est,
-                        video_receipts=verified_receipts,
-                        social_cards=social_cards,
-                        person_cutouts=verified_cutouts,
-                        zoom_windows=zoom_windows,
-                        topic_anchor=str(passage.get("topic_anchor") or ""),
-                        publishers=[display_publisher],
-                        work_dir=rc_dir,
-                        max_gap_s=26.0,
-                        investigative_dossier=investigative_dossier,
-                        allow_generic_callouts=not v3_masterclass,
-                    )
+                    import inspect as _pacing_inspect
+
+                    act_summaries: list[dict[str, Any]] = []
+                    if cand_story_mode == "trending_story":
+                        cur_a_t = 0.0
+                        for a_i, a_seg in enumerate(project_cfg.get("segments") or [], start=1):
+                            if not isinstance(a_seg, dict) or a_seg.get("narration_path"):
+                                continue
+                            a_d = max(0.5, float(a_seg.get("source_end", 0.0)) - float(a_seg.get("source_start", 0.0)))
+                            act_summaries.append({
+                                "act_idx": a_i,
+                                "act_label": str(a_seg.get("act_label") or f"Act {a_i}"),
+                                "publisher": str(a_seg.get("evidence_attribution") or display_publisher),
+                                "source_id": str(a_seg.get("source_id") or vid),
+                                "start": round(cur_a_t, 2),
+                                "end": round(cur_a_t + a_d, 2),
+                                "duration": round(a_d, 2),
+                                "text": str(a_seg.get("text") or ""),
+                                "evidence_quote": str(a_seg.get("evidence_quote") or ""),
+                                "source_title": str(a_seg.get("source_title") or ""),
+                            })
+                            cur_a_t += a_d
+                    elif split_acts:
+                        cur_a_t = 0.0
+                        for a_i, a_row in enumerate(split_acts, start=1):
+                            a_d = float(a_row.get("duration") or max(0.5, float(a_row.get("end", 0.0)) - float(a_row.get("start", 0.0))))
+                            act_summaries.append({
+                                "act_idx": a_i,
+                                "act_label": f"Act {a_i}",
+                                "publisher": display_publisher,
+                                "source_id": vid,
+                                "start": round(cur_a_t, 2),
+                                "end": round(cur_a_t + a_d, 2),
+                                "duration": round(a_d, 2),
+                                "text": str(a_row.get("text") or ""),
+                                "evidence_quote": str(a_row.get("evidence_quote") or ""),
+                                "source_title": str(src_entry.get("public_title") or ""),
+                            })
+                            cur_a_t += a_d
+                    pacing_kw: dict[str, Any] = {
+                        "duration": body_dur_est,
+                        "video_receipts": verified_receipts,
+                        "social_cards": social_cards,
+                        "person_cutouts": verified_cutouts,
+                        "zoom_windows": zoom_windows,
+                        "topic_anchor": str(passage.get("topic_anchor") or ""),
+                        "publishers": list(dict.fromkeys([display_publisher, *(a["publisher"] for a in act_summaries if a.get("publisher"))])),
+                        "work_dir": rc_dir,
+                        "max_gap_s": 26.0,
+                        "investigative_dossier": investigative_dossier,
+                        "allow_generic_callouts": not v3_masterclass,
+                    }
+                    pacing_sig = _pacing_inspect.signature(receipts_engine.ensure_transformative_pacing_coverage).parameters
+                    if "act_summaries" in pacing_sig and act_summaries:
+                        pacing_kw["act_summaries"] = act_summaries
+                    if "transcript_text" in pacing_sig and passage.get("text"):
+                        pacing_kw["transcript_text"] = str(passage.get("text") or "")
+                    social_cards, zoom_windows = receipts_engine.ensure_transformative_pacing_coverage(**pacing_kw)
                     if v3_masterclass:
                         social_cards = [
                             sc for sc in social_cards
@@ -7513,6 +7731,21 @@ def execute_long_cloud_cycle(
                             f"[cloud-long] single_clip_edge_bridge vid={vid} intro={bridge_segs[0]['narration_path']} verdict={bridge_segs[1]['narration_path']}",
                             flush=True,
                         )
+            elif cand_story_mode == "trending_story":
+                tone_pkg, _multi_br_n = _attach_multi_clip_lwazi_bridges(
+                    project_cfg=project_cfg,
+                    manifest=manifest,
+                    passage=passage,
+                    vid=vid,
+                    display_publisher=display_publisher,
+                    src_entry=src_entry,
+                    source_meta_by_id=source_meta_by_id,
+                    storage=storage,
+                    api_key=gem_key_boot,
+                    investigative_dossier=investigative_dossier or None,
+                    learned_rules=learned_rules,
+                    sl_mem=sl_mem if isinstance(sl_mem, dict) else None,
+                )
             if isinstance(manifest.get("editorial_brief"), dict):
                 card_spans: list[dict[str, Any]] = []
                 cur_out_t = 0.0
