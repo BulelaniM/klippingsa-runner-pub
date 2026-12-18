@@ -341,7 +341,7 @@ def _ensure_kaggle_queue_synced(persist: Path) -> None:
     persist.mkdir(parents=True, exist_ok=True)
     kaggle_bin = shutil.which("kaggle") or "kaggle"
     proc = None
-    for attempt_k in range(1, 7):
+    for attempt_k in range(1, 12):
         proc = subprocess.run(
             [kaggle_bin, "datasets", "download", "-d", dataset_id, "-p", str(persist), "--unzip"],
             capture_output=True,
@@ -351,9 +351,9 @@ def _ensure_kaggle_queue_synced(persist: Path) -> None:
         if proc.returncode == 0:
             break
         err_k = (proc.stderr or proc.stdout or "").strip()[-400:]
-        if attempt_k < 6 and "404" in err_k:
-            print(f"[cloud] kaggle sync retry {attempt_k}/5 after 404 (dataset building?)", flush=True)
-            time.sleep(25)
+        if attempt_k < 11 and "404" in err_k:
+            print(f"[cloud] kaggle sync retry {attempt_k}/10 after 404 (dataset building?)", flush=True)
+            time.sleep(30)
             continue
         break
     if proc is None or proc.returncode != 0:

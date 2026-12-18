@@ -1048,10 +1048,68 @@ def _prioritize_bundle_clips_in_long_candidates(
     )
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def _enforce_dataset_size_budget(
+    ds_dir: Path,
+    *,
+    max_bytes: int = 1750 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Keep staged Kaggle dataset comfortably below Kaggle's ~2 GiB zip 404 limit."""
+    trimmed: list[str] = []
+    initial_bytes = _dir_bytes(ds_dir)
+    total_bytes = initial_bytes
+    if total_bytes <= max_bytes:
+        total_mib = round(total_bytes / (1024 * 1024), 2)
+        print(f"[feeder] dataset_budget total_mib={total_mib} trimmed={trimmed}", flush=True)
+        return {"initial_mib": total_mib, "total_mib": total_mib, "max_mib": round(max_bytes / (1024 * 1024), 2), "trimmed": trimmed}
+
+    def _prune_stage_bucket(bucket: str, min_keep: int) -> None:
+        nonlocal total_bytes
+        b_dir = ds_dir / bucket
+        if not b_dir.is_dir():
+            return
+        items = [p for p in b_dir.iterdir() if p.is_dir()]
+        # Prune largest items first so one greedy trim restores budget cleanly.
+        items.sort(key=_dir_bytes, reverse=True)
+        while total_bytes > max_bytes and len(items) > min_keep:
+            victim = items.pop(0)
+            v_bytes = _dir_bytes(victim)
+            shutil.rmtree(victim, ignore_errors=True)
+            total_bytes = max(0, total_bytes - v_bytes)
+            trimmed.append(f"{bucket}/{victim.name}")
+
+    _prune_stage_bucket("story_bundles", 1)
+    if total_bytes > max_bytes:
+        _prune_stage_bucket("story_bundles", 0)
+    if total_bytes > max_bytes:
+        _prune_stage_bucket("long_queue", 2)
+    if total_bytes > max_bytes:
+        _prune_stage_bucket("queue", 4)
+    if total_bytes > max_bytes:
+        _prune_stage_bucket("long_queue", 1)
+    if total_bytes > max_bytes:
+        _prune_stage_bucket("queue", 1)
+
+    total_bytes = _dir_bytes(ds_dir)
+    total_mib = round(total_bytes / (1024 * 1024), 2)
+    print(f"[feeder] dataset_budget total_mib={total_mib} trimmed={trimmed}", flush=True)
+    return {
+        "initial_mib": round(initial_bytes / (1024 * 1024), 2),
+        "total_mib": total_mib,
+        "max_mib": round(max_bytes / (1024 * 1024), 2),
+        "trimmed": trimmed,
+    }
+
+
 def run_feeder(
     *,
-    max_long: int = 5,
-    max_shorts: int = 10,
+    max_long: int = 3,
+    max_shorts: int = 6,
     upload: bool = False,
     force_upload: bool = False,
     dry_run: bool = False,
@@ -2101,6 +2159,11 @@ def run_feeder(
         encoding="utf-8",
     )
 
+    budget_info = _enforce_dataset_size_budget(ds_dir)
+    staged_long = [r for r in staged_long if (ds_dir / "long_queue" / r["vid"]).is_dir()]
+    staged_bundles = [r for r in staged_bundles if (ds_dir / "story_bundles" / r["bundle_id"]).is_dir()]
+    staged_shorts = [r for r in staged_shorts if (ds_dir / "queue" / r["vid"]).is_dir()]
+
     manifest_pairs = sorted(
         [("long", r["vid"]) for r in staged_long]
         + [("bundle", r["bundle_id"]) for r in staged_bundles]
@@ -2166,6 +2229,7 @@ def run_feeder(
         "bundle_ids": [r["bundle_id"] for r in staged_bundles],
         "short_vids": [r["vid"] for r in staged_shorts],
         "manifest_sha": manifest_sha,
+        "dataset_budget": budget_info,
         "lwazi_voice_ref_sha256": lwazi_sha,
         "last_uploaded_manifest_sha": manifest_sha if uploaded else prev_state.get("last_uploaded_manifest_sha"),
         "uploaded": uploaded,
@@ -2182,7 +2246,7 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Stage clean cookieless SA clips on D:\\ and sync to Kaggle buffer.")
     parser.add_argument("--max-long", type=int, default=3)
-    parser.add_argument("--max-shorts", type=int, default=10)
+    parser.add_argument("--max-shorts", type=int, default=6)
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--force-upload", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
