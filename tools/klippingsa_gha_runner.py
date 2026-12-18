@@ -1551,9 +1551,66 @@ _HEADLINE_ACTION_STOP_WORDS = frozenset({
 })
 
 
+_NON_PERSON_TITLE_NOUNS = frozenset({
+    "enemy", "poverty", "money", "love", "truth", "life", "people", "time", "family",
+    "friend", "friends", "music", "flight", "airport", "house", "car", "club", "party",
+    "woman", "women", "man", "men", "girl", "boy", "king", "queen", "god", "devil",
+    "work", "job", "school", "church", "game", "dream", "pain", "fear", "hate", "peace",
+    "power", "respect", "culture", "history", "country", "nation", "city", "town",
+    "street", "world", "day", "night", "year", "years", "secret", "problem", "mistake",
+    "lesson", "advice", "opinion", "fact", "news", "rumor", "gossip", "beef", "feud",
+    "fight", "war", "battle", "clash", "backlash", "scandal", "moment", "reason", "way",
+    "thing", "things", "place", "point", "side", "end", "start", "breakup", "divorce",
+    "marriage", "wedding", "concert", "show", "tour", "album", "song", "video",
+    "interview", "statement", "apology", "response", "reaction", "verdict", "receipt",
+    "receipts", "claim", "claims", "lie", "lies", "scam", "crime", "case", "court",
+    "police", "arrest", "jail", "prison", "death", "baby", "child", "kids", "mother",
+    "father", "parent", "sister", "brother", "wife", "husband", "boyfriend", "girlfriend",
+    "partner", "ex", "boss", "fan", "fans", "hater", "troll", "routine", "hustle",
+    "grind", "success", "failure", "wealth", "rich", "poor", "broke", "check", "take",
+    "hot", "real", "fake",
+})
+
+_SHOW_PREFIX_HINTS = (
+    "podcast and chill", "podcast & chill", "podcast", "chill", "spreading humours",
+    "sip & relax", "sip and relax", "l-tido podcast", "the popup", "channel o",
+    "yfm", "kaya", "gagasi", "metro fm",
+)
+
+
+def _is_show_or_publisher_name(candidate: str, publisher: str = "") -> bool:
+    low = re.sub(r"\s+", " ", str(candidate or "")).strip().casefold()
+    if not low or low == "mzansi":
+        return True
+    if any(hint in low for hint in _SHOW_PREFIX_HINTS):
+        return True
+    if any(re.search(rf"\b{re.escape(mw)}\b", low, re.I) for mw in _MULTI_WORD_SA_NAMES):
+        return False
+    if any(re.search(rf"\b{re.escape(sw)}\b", low, re.I) for sw in _SINGLE_WORD_SA_ENTITIES):
+        return False
+    pub_low = re.sub(r"\s+", " ", str(publisher or "")).strip().casefold()
+    if pub_low and (low == pub_low or low in pub_low or pub_low in low):
+        return True
+    return False
+
+
+def _is_valid_short_thesis(thesis: str) -> bool:
+    """Reject broken possessive/pronoun-verb inversions like 'ENEMY: MY IS POVERTY'."""
+    t = re.sub(r"\s+", " ", str(thesis or "")).strip()
+    if not t:
+        return False
+    if re.search(r"\b(?:MY|YOUR|HIS|HER|THEIR|OUR)\s+(?:IS|ARE|WAS|WERE)\b", t, flags=re.IGNORECASE):
+        return False
+    return True
+
+
 def _extract_short_subject_and_focus(clean_head: str, source_title: str, publisher: str) -> tuple[str, str]:
     base_txt = clean_head or re.split(r"\s*[|—–]\s*", str(source_title or ""), 1)[0].strip() or str(publisher or "Mzansi")
     base_txt = re.split(r"\s*[|—–]\s*", base_txt, 1)[0].strip()
+    if ":" in base_txt:
+        lhs_show, rhs_quote = [s.strip() for s in base_txt.split(":", 1)]
+        if lhs_show and rhs_quote and _is_show_or_publisher_name(lhs_show, publisher):
+            return lhs_show[:28].strip(), rhs_quote[:40].strip()
     stop_ent = {
         "the", "this", "that", "why", "who", "what", "how", "when", "where", "watch", "live",
         "shorts", "mzansi", "south", "africa", "will", "would", "can", "could", "did", "does",
@@ -1563,7 +1620,7 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
         "my", "your", "his", "her", "their", "our", "its", "an", "a",
         "roast", "writers", "writer", "host", "hosts", "guest", "guests", "material",
         "episode", "podcast", "clip", "story", "drama", "everyone", "someone", "nobody",
-    }
+    } | set(_NON_PERSON_TITLE_NOUNS)
     def _pick_entity_from(txt_in: str) -> str:
         t_clean = re.split(r"\s*[|—–]\s*", str(txt_in or ""), 1)[0].strip()
         if not t_clean:
@@ -1587,14 +1644,26 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
             if not parts:
                 continue
             cand_ent = re.sub(r"['’]s$", "", " ".join(parts).strip(), flags=re.I)
-            if cand_ent.casefold() in stop_ent:
+            if cand_ent.casefold() in stop_ent or all(p.casefold() in stop_ent for p in cand_ent.split()):
                 continue
             return cand_ent
         return ""
 
-    picked_ent = _pick_entity_from(base_txt) or _pick_entity_from(source_title)
+    base_ent = _pick_entity_from(base_txt)
+    picked_ent = base_ent or _pick_entity_from(source_title)
     if not picked_ent:
-        picked_ent = re.sub(r"\s+", " ", str(publisher or "Mzansi")).strip() or "Mzansi"
+        picked_ent = re.sub(r"\s+", " ", str(publisher or "")).strip()
+
+    ent_is_verified = bool(picked_ent) and (
+        any(re.search(rf"\b{re.escape(mw)}\b", picked_ent, re.I) for mw in _MULTI_WORD_SA_NAMES)
+        or any(re.search(rf"\b{re.escape(sw)}\b", picked_ent, re.I) for sw in _SINGLE_WORD_SA_ENTITIES)
+        or (bool(publisher) and picked_ent.casefold() == str(publisher).strip().casefold())
+    )
+    starts_base = bool(picked_ent) and base_txt.casefold().startswith(picked_ent.casefold())
+
+    if not picked_ent or (not base_ent) or (not starts_base and not ent_is_verified):
+        focus_intact = re.sub(r"\s+", " ", base_txt).strip()[:40].strip()
+        return picked_ent[:28].strip(), focus_intact
 
     tokens = [
         t for t in re.findall(r"[A-Za-z0-9%'’-]+", base_txt)
@@ -1698,6 +1767,7 @@ def _build_short_editorial_framing(
     focus_up = focus.upper()
     hay = f"{clean_head} {source_title}".casefold()
     sensitive = _is_sensitive_short_topic(f"{clean_head} {source_title} {segment_text}")
+    debate_subj_up = subj_up or "THIS"
 
     if sensitive:
         if any(k in hay for k in ("arrest", "court", "jail", "lawsuit", "sue", "case", "police")):
@@ -1709,21 +1779,25 @@ def _build_short_editorial_framing(
         debate_raw = "SENSITIVE STORY • SHARE THOUGHTS RESPECTFULLY"
     elif any(k in hay for k in ("expose", "exposed", "receipt", "lied", "lie", "proof", "scam", "fake")):
         lens = "RECEIPT CHECK"
-        debate_raw = f"DOES {subj_up} HAVE RECEIPTS? YES OR NO"
+        debate_raw = f"DOES {debate_subj_up} HAVE RECEIPTS? YES OR NO"
     elif any(k in hay for k in ("clap back", "responds", "response", "react", "defends", "apolog")):
         lens = "CLAPBACK CHECK"
-        debate_raw = f"WAS {subj_up}'S RESPONSE FAIR? COMMENT"
+        debate_raw = f"WAS {debate_subj_up}'S RESPONSE FAIR? COMMENT"
     elif any(k in hay for k in ("arrest", "court", "jail", "lawsuit", "sue", "case", "police")):
         lens = "CASE CHECK"
-        debate_raw = f"FAIR ON {subj_up} OR TOO FAR? COMMENT"
+        debate_raw = f"FAIR ON {debate_subj_up} OR TOO FAR? COMMENT"
     elif any(k in hay for k in ("beef", "feud", "clash", "attack", "fight", "shade", "callout", "calls out")):
         lens = "FEUD BREAKDOWN"
-        debate_raw = f"DID {subj_up} CROSS THE LINE? COMMENT"
+        debate_raw = f"DID {debate_subj_up} CROSS THE LINE? COMMENT"
     else:
         lens = "CLAIM CHECK"
         debate_raw = "DO YOU AGREE WITH THIS TAKE? COMMENT" if not focus_up else "FAIR OR UNFAIR? DROP YOUR VERDICT"
 
-    if focus_up:
+    quote_src_up = (focus_up if ":" in clean_head and _is_show_or_publisher_name(subject, publisher) else clean_head.upper()).strip() or focus_up
+    if not subject or (_is_show_or_publisher_name(subject, publisher) and quote_src_up):
+        cand_quote = f"{quote_src_up} • {lens}" if quote_src_up else f"{subj_up} • {lens}"
+        thesis_cand = cand_quote if len(cand_quote) <= 40 else _trim_phrase_cap(quote_src_up or f"{subj_up} • {lens}", 40)
+    elif focus_up:
         thesis_cand = f"{subj_up}: {focus_up} • {lens}"
         if len(thesis_cand) > 40:
             thesis_cand = f"{subj_up} • {focus_up}"
@@ -1742,13 +1816,18 @@ def _build_short_editorial_framing(
     else:
         thesis_cand = f"{subj_up} • {lens}"
 
+    final_thesis = _trim_phrase_cap(thesis_cand, 40)
+    if not _is_valid_short_thesis(final_thesis):
+        fb_quote = f"{(quote_src_up or clean_head.upper()).strip()} • {lens}"
+        final_thesis = fb_quote if len(fb_quote) <= 40 else _trim_phrase_cap(quote_src_up or clean_head.upper(), 40)
+
     callout_src = focus_up or subj_up
     if _short_callout_overlaps_topic(callout_src, clean_head, source_title):
         short_mid_callout = ""
     else:
         short_mid_callout = _trim_phrase_cap(f"KEY TAKEAWAY: {callout_src}", 44)
     return {
-        "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 40),
+        "short_editorial_thesis": final_thesis,
         "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
         "short_mid_callout": short_mid_callout,
     }
@@ -1955,6 +2034,7 @@ def _append_short_verdict_outro_card(
         p_cat = None
         if body_dur_s >= 2.0:
             xf_off = round(body_dur_s + 0.17, 3)
+            fade_st = max(0.0, body_dur_s - 0.22)
             p_cat = subprocess.run(
                 [
                     ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-threads", "1",
@@ -1964,7 +2044,7 @@ def _append_short_verdict_outro_card(
                     (
                         f"[0:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=0.35[bv];"
                         f"[1:v]setpts=PTS-STARTPTS,fps={fps_val},format=yuv420p,setsar=1[cv];"
-                        f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=pad_dur=0.35[ba];"
+                        f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,afade=t=out:st={fade_st:.3f}:d=0.20,apad=pad_dur=0.35[ba];"
                         f"[bv][cv]xfade=transition=fade:duration=0.18:offset={xf_off:.3f},format=yuv420p[vfin];"
                         f"[ba][1:a]acrossfade=d=0.18:c1=tri:c2=tri[afin]"
                     ),
@@ -2807,13 +2887,28 @@ def _run_short_watchdog_and_repair(
         publisher=str(src0.get("publisher") or ""),
         source_title=str(src0.get("public_title") or ""),
     )
-    short_wd_res = audit_fn(
-        media_path,
-        title=short_wd_title,
-        publisher=str(src0.get("publisher") or ""),
-        source_title=str(src0.get("public_title") or ""),
-        temp_dir=storage.temp_dir,
-    )
+    def _call_short_audit(t_path: Path, t_title: str, t_proj: dict[str, Any]) -> dict[str, Any]:
+        wd_kw: dict[str, Any] = {
+            "title": t_title,
+            "publisher": str(src0.get("publisher") or ""),
+            "source_title": str(src0.get("public_title") or ""),
+            "temp_dir": storage.temp_dir,
+        }
+        try:
+            import inspect as _ins_wd
+            _sig_p = _ins_wd.signature(audit_fn).parameters
+            _has_vk = any(p.kind == _ins_wd.Parameter.VAR_KEYWORD for p in _sig_p.values())
+            if _has_vk or "short_framing" in _sig_p:
+                wd_kw["short_framing"] = {
+                    "short_editorial_thesis": str(t_proj.get("short_editorial_thesis") or ""),
+                    "short_debate_prompt": str(t_proj.get("short_debate_prompt") or ""),
+                    "short_mid_callout": str(t_proj.get("short_mid_callout") or ""),
+                }
+        except Exception:
+            pass
+        return audit_fn(t_path, **wd_kw)
+
+    short_wd_res = _call_short_audit(media_path, short_wd_title, proj)
     print(
         f"[short-watchdog] vid={vid} passed={short_wd_res.get('passed')} "
         f"score={short_wd_res.get('watchability_score')} "
@@ -2853,13 +2948,7 @@ def _run_short_watchdog_and_repair(
                     publisher=str(src0.get("publisher") or ""),
                     source_title=str(src0.get("public_title") or ""),
                 )
-                short_wd_res = audit_fn(
-                    media_path,
-                    title=rep_title,
-                    publisher=str(src0.get("publisher") or ""),
-                    source_title=str(src0.get("public_title") or ""),
-                    temp_dir=storage.temp_dir,
-                )
+                short_wd_res = _call_short_audit(media_path, rep_title, proj)
                 print(
                     f"[short-self-repair] vid={vid} passed={short_wd_res.get('passed')} "
                     f"score={short_wd_res.get('watchability_score')} "

@@ -1649,6 +1649,173 @@ def _compute_caption_safe_y_ratio(observations):
     return round(min(0.73, max(0.61, p75 + 0.08)), 3)
 
 
+def detect_native_portrait_vertical_tile_band(frame_bgr):
+    """Return (y1, y2) of the cleanest middle tile when a portrait frame 3x-stacks wide panels."""
+    import cv2
+    import numpy as np
+
+    if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) < 2:
+        return None
+    h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    if h <= w or h < 200 or w < 100:
+        return None
+    dw, dh = 135, 240
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if len(frame_bgr.shape) == 3 else frame_bgr
+    small = cv2.resize(gray, (dw, dh), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    row_std = small.std(axis=1)
+    row_mean = small.mean(axis=1)
+    min_div_run = max(4, int(round(0.02 * dh)))
+    interior_lo = int(round(0.15 * dh))
+    interior_hi = int(round(0.85 * dh))
+
+    def _find_runs(mask):
+        runs = []
+        run_s = None
+        for idx in range(dh):
+            if mask[idx]:
+                if run_s is None:
+                    run_s = idx
+            elif run_s is not None:
+                if (idx - run_s) >= min_div_run:
+                    runs.append((run_s, idx - 1))
+                run_s = None
+        if run_s is not None and (dh - run_s) >= min_div_run:
+            runs.append((run_s, dh - 1))
+        return runs
+
+    white_runs = _find_runs((row_std < 12.0) & (row_mean > 232.0))
+    black_runs = _find_runs((row_std < 12.0) & (row_mean < 16.0))
+    if sum(1 for ds, de in white_runs if de >= interior_lo and ds <= interior_hi) >= 2:
+        div_runs = white_runs
+    elif sum(1 for ds, de in black_runs if de >= interior_lo and ds <= interior_hi) >= 2:
+        div_runs = black_runs
+    else:
+        div_runs = white_runs + black_runs
+
+    # Build content spans strictly outside detected horizontal divider runs
+    blocked = [False] * dh
+    for ds, de in div_runs:
+        for idx in range(ds, de + 1):
+            blocked[idx] = True
+    content_bands = []
+    band_s = None
+    min_band_h = int(round(0.18 * dh))
+    max_band_h = int(round(0.55 * dh))
+    for idx in range(dh):
+        if not blocked[idx]:
+            if band_s is None:
+                band_s = idx
+        elif band_s is not None:
+            bh = idx - band_s
+            if min_band_h <= bh <= max_band_h:
+                content_bands.append((band_s, idx - 1))
+            band_s = None
+    if band_s is not None:
+        bh = dh - band_s
+        if min_band_h <= bh <= max_band_h:
+            content_bands.append((band_s, dh - 1))
+
+    interior_divs = sum(1 for ds, de in div_runs if de >= interior_lo and ds <= interior_hi)
+
+    if len(content_bands) >= 2:
+        has_dup_bands = False
+        if interior_divs < 2:
+            for i_a in range(len(content_bands)):
+                bs_a, be_a = content_bands[i_a]
+                ha = be_a - bs_a + 1
+                patch_a = cv2.resize(small[bs_a : be_a + 1, :], (96, 48), interpolation=cv2.INTER_AREA)
+                if float(patch_a.std()) < 8.0:
+                    continue
+                for i_b in range(i_a + 1, len(content_bands)):
+                    bs_b, be_b = content_bands[i_b]
+                    hb = be_b - bs_b + 1
+                    if max(ha, hb) / float(max(1, min(ha, hb))) > 1.35:
+                        continue
+                    patch_b = cv2.resize(small[bs_b : be_b + 1, :], (96, 48), interpolation=cv2.INTER_AREA)
+                    if float(patch_b.std()) < 8.0:
+                        continue
+                    res = cv2.matchTemplate(patch_b, patch_a, cv2.TM_CCOEFF_NORMED)
+                    _, sim, _, _ = cv2.minMaxLoc(res)
+                    if float(sim) >= 0.65:
+                        has_dup_bands = True
+                        break
+                if has_dup_bands:
+                    break
+        if interior_divs >= 2 or has_dup_bands:
+            if len(content_bands) >= 3:
+                chosen = content_bands[len(content_bands) // 2]
+            else:
+                chosen = min(
+                    content_bands,
+                    key=lambda b: (abs(((b[0] + b[1]) * 0.5) - (dh * 0.5)), -(b[1] - b[0])),
+                )
+            y1 = max(0, int(round((chosen[0] / float(dh)) * h)))
+            y2 = min(h, int(round(((chosen[1] + 1) / float(dh)) * h)))
+            if (y2 - y1) >= int(round(0.18 * h)):
+                return (y1, y2)
+
+    # Method B: No-divider 3x vertical duplicate stack (upper third vs middle third)
+    t_h = dh // 3
+    top_third = small[0:t_h, :]
+    mid_win = small[max(0, t_h - 4) : min(dh, 2 * t_h + 4), :]
+    vdiff_std = float(np.std(np.diff(small, axis=0)))
+    if (
+        vdiff_std >= 2.0
+        and float(top_third.std()) >= 8.0
+        and float(mid_win.std()) >= 8.0
+        and mid_win.shape[0] >= top_third.shape[0]
+    ):
+        res_dup = cv2.matchTemplate(mid_win, top_third, cv2.TM_CCOEFF_NORMED)
+        _, dup_peak, _, max_loc = cv2.minMaxLoc(res_dup)
+        if float(dup_peak) >= 0.78:
+            matched_mid = mid_win[max_loc[1] : max_loc[1] + t_h, :]
+            if matched_mid.shape == top_third.shape and float(np.mean(np.abs(matched_mid - top_third))) <= 22.0:
+                return (h // 3, (2 * h) // 3)
+    return None
+
+
+def _detile_native_portrait_row(row, width, height):
+    """If a native portrait row has a detected vertical tile band, crop 9:16 strictly inside it."""
+    band = row.pop("_vertical_tile_band", None)
+    if not band or len(band) != 2:
+        return False
+    by1, by2 = max(0, int(band[0])), min(height, int(band[1]))
+    if (by2 - by1) < 64:
+        return False
+    filtered_samples = [
+        [face for face in sample if len(face) >= 4 and by1 <= (face[1] + face[3] * 0.5) <= by2]
+        for sample in (row.get("face_samples") or [])
+    ]
+    band_row = dict(row)
+    band_row["face_samples"] = filtered_samples
+    band_row["faces"] = filtered_samples[len(filtered_samples) // 2] if filtered_samples else []
+    band_faces = [face for sample in filtered_samples for face in sample]
+    picked_face = None
+    if band_faces:
+        picked_face, _ = _pick_active_speaker_face(band_row, width, height)
+        if picked_face is None:
+            picked_face = band_faces[0]
+    ch = ((by2 - by1) // 2) * 2
+    cw = (int(round(ch * 9.0 / 16.0)) // 2) * 2
+    if cw > width:
+        cw = (width // 2) * 2
+        ch = (int(round(cw * 16.0 / 9.0)) // 2) * 2
+    if cw < 64 or ch < 64 or ch > (by2 - by1):
+        return False
+    face_cx = (float(picked_face[0]) + float(picked_face[2]) * 0.5) if picked_face is not None else (width * 0.5)
+    cx0 = int(round(min(max(0.0, face_cx - cw * 0.5), float(max(0, width - cw))))) // 2 * 2
+    cy0 = (by1 // 2) * 2
+    if cy0 + ch > by2:
+        cy0 = max(0, ((by2 - ch) // 2) * 2)
+    row.update(
+        crop_pixels=[cx0, cy0, cw, ch],
+        tracked_faces=[picked_face] if picked_face is not None else [],
+        recovery="NATIVE_PORTRAIT_DETILED_SPEAKER",
+    )
+    return True
+
+
 def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path):
     import cv2
     from PIL import Image
@@ -1715,10 +1882,13 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
                 return (frame_batch[target] if batch_reader is not None else
                         read_interval_frame(camera, target, start + a, start + b))
             # Check both crop edges and the interior of each camera interval.
+            row_tile_band = None
             for fraction in (.05, .25, .5, .75, .95):
                 ok, frame, pts = read_sample(start + a + (b - a) * fraction)
                 if not ok:
                     break
+                if native_portrait and row_tile_band is None and abs(fraction - 0.5) < 0.01:
+                    row_tile_band = detect_native_portrait_vertical_tile_band(frame)
                 sample_pts.append(pts)
                 boxes, points, confidences = detect_faces(detector, frame, include_scores=True)
                 raw_detections.append([{"bbox": list(box), "score": confidences[box], "landmarks": points.get(box)} for box in boxes])
@@ -1810,7 +1980,8 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
                                  "face_samples": detections, "crop_pixels": crop,
                                  "tracked_faces": tracked if crop else [],
                                  "scene_id": sum(cut <= a + .001 for cut in scene_cuts),
-                                 "speech_observed": any(start + a <= edge <= start + b for edge in word_edges)})
+                                 "speech_observed": any(start + a <= edge <= start + b for edge in word_edges),
+                                 "_vertical_tile_band": row_tile_band})
     finally:
         camera.release()
     if fail_fast_failure:
@@ -1846,6 +2017,8 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
                 _filter_static_scene_tracks(observations, width, height)
                 desk_free = os.environ.get("SA_BOT_KLIPPINGSA_DESK_FREE_PORTRAIT") == "1"
                 for row in observations:
+                    if _detile_native_portrait_row(row, width, height):
+                        continue
                     wide_crop, wide_tracked = _native_portrait_wide_target(row, width, height)
                     if wide_crop is not None:
                         row.update(crop_pixels=wide_crop, tracked_faces=wide_tracked,
@@ -1908,13 +2081,20 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
                                     break
                         if reused is not None:
                             row.update(crop_pixels=reused, recovery="NATIVE_PORTRAIT_DESK_FREE_REUSED")
+            else:
+                for row in observations:
+                    _detile_native_portrait_row(row, width, height)
         else:
             for row in observations:
+                if _detile_native_portrait_row(row, width, height):
+                    continue
                 if valid_face_samples(row["face_samples"]):
                     all_faces = [face for sample in row["face_samples"] for face in sample]
                     row.update(crop_pixels=[0, 0, width, height], tracked_faces=all_faces,
                                recovery="NATIVE_PORTRAIT_PASSTHROUGH")
     else:
+        for row in observations:
+            row.pop("_vertical_tile_band", None)
         if active_framing:
             _filter_static_scene_tracks(observations, width, height)
         recover_intervals(observations, width, height)

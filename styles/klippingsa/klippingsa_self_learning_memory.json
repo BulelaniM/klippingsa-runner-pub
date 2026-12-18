@@ -1,6 +1,6 @@
 {
   "schema": "KLIPPINGSA_SELF_LEARNING_MEMORY_V1",
-  "updated_at": "2026-12-18T12:15:00+00:00",
+  "updated_at": "2026-12-18T21:15:00+00:00",
   "entity_mismatches": {
     "shabba": [
       "shabba ranks",
@@ -47,7 +47,11 @@
   "asr_corrections": {
     "Shaba": "Shabba",
     "Melisa": "Moet",
-    "we arise": "we realize"
+    "we arise": "we realize",
+    "brindi": "Brandy",
+    "patoria": "Pretoria",
+    "banelinda": "Banele Ndaba",
+    "bantubico": "Bantu Biko"
   },
   "banned_callout_patterns": [
     "what happened next",
@@ -65,7 +69,11 @@
     "Block unrelated clickbait YouTube thumbnails (the da outsmarted, botswana politics/sports) and require topic keyword overlap before Ken-Burns fallback.",
     "Deduplicate verified_social_cards and viral_inserts strictly by sha256/path/normalized content so no fan comment or slang card repeats.",
     "Lock show host identities (Phil Mphela is Read The Room co-host; MacG/Sol/Shabba are Podcast And Chill hosts) so hosts are never framed as outsiders.",
-    "Suppress KlippingSA body word captions whenever a Short already has burned-in bottom-third subtitles to prevent double subtitles."
+    "Suppress KlippingSA body word captions whenever a Short already has burned-in bottom-third subtitles to prevent double subtitles.",
+    "Never chop callout card headlines mid-word or clip right edges; wrap headlines up to 2 lines with auto-shrinking font.",
+    "Strip multi-topic roundup celebrity titles (e.g. Pearl Thusi inside a Brandy episode) before rendering editorial/viewpoint cards.",
+    "Never invert common nouns into Short top thesis tags (e.g. ENEMY: MY IS POVERTY); keep the full phrase intact.",
+    "Detect and detile 3-panel vertically stacked native-portrait wide shots to focus cleanly on the single middle speaker frame."
   ],
   "audit_history": []
 }

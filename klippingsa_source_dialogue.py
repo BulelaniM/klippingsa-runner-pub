@@ -972,6 +972,8 @@ def proofread_sa_transcript_words(
                 _apply_tok(i, f"{extra_map[core_low[:-2]]}{poss_sfx}")
 
     # Deterministic baseline SA spelling & homophone guardrails
+    from difflib import SequenceMatcher
+
     title_low = f"{title} {topic}".casefold()
     protect_ltido = bool(re.search(r"\b(?:l[\s-]*tido|tido|nota|hip[\s-]*hop)\b", title_low))
     protect_juju = bool(re.search(r"\b(?:juju|julius|malema|eff|parliament|state\s+capture)\b", title_low)) or (
@@ -982,6 +984,31 @@ def proofread_sa_transcript_words(
         cue in title_low or cue in raw_lows for cue in _NON_POLITICAL_SA_CREATOR_CUES
     )
     _MALE_SA_ARTISTS = frozenset({"maphorisa", "phori", "porry", "kabza", "zaba", "macg", "sonwabile", "phenduka", "thukzin"})
+    _COMMON_ENGLISH_GUARD = frozenset({
+        "brand", "party", "story", "video", "music", "money", "world", "people", "sound",
+        "stage", "crowd", "night", "south", "black", "white", "right", "light", "first",
+        "after", "about", "their", "there", "where", "could", "would", "should", "every",
+        "never", "under", "again", "being", "doing", "going", "thank", "thanks", "great",
+        "happy", "sorry", "funny", "crazy", "today", "month", "years", "times", "place",
+        "start", "point", "group", "check", "watch", "speak", "spoke", "heard", "voice",
+        "album", "shows", "songs", "broke", "claim", "claims", "phone", "water", "power",
+        "peace", "fight", "heart", "truth", "house", "court", "judge", "woman", "women",
+        "young", "thing", "things", "these", "those", "which", "while", "other", "still",
+        "before", "during", "between", "through", "another", "someone", "nothing", "everyone",
+        "africa", "shorts", "podcast", "concert", "facing", "massive", "backlash", "breaks",
+        "silence", "emotional", "interview",
+    })
+    _anchor_map: list[tuple[str, str, str]] = []
+    _seen_anchors: set[str] = set()
+    for raw_anc in re.findall(r"\b[A-Z][A-Za-z'’-]{4,}\b", f"{title} {topic}"):
+        anc_clean = re.sub(r"['’]s$", "", raw_anc).strip()
+        anc_low = anc_clean.casefold()
+        if len(anc_clean) < 5 or anc_low in _seen_anchors or anc_low in _COMMON_ENGLISH_GUARD:
+            continue
+        _seen_anchors.add(anc_low)
+        anc_skel = re.sub(r"[aeiou]", "", anc_low)
+        _anchor_map.append((anc_clean, anc_low, anc_skel))
+
     for i, row in enumerate(words):
         old = str(row.get("word") or row.get("text") or "").strip()
         if not old:
@@ -994,10 +1021,22 @@ def proofread_sa_transcript_words(
         old = str(row.get("word") or row.get("text") or "").strip()
         core = re.sub(r"^[^\w*]+|[^\w*]+$", "", old)
         core_low = core.casefold()
+        has_poss = core_low.endswith(("'s", "’s"))
+        base_core = core[:-2] if has_poss else core
+        poss_sfx = core[-2:] if has_poss else ""
+        base_low = base_core.casefold()
         prev_t = raw_lows[i - 1] if i > 0 else ""
         nxt_t = raw_lows[i + 1] if i + 1 < len(raw_lows) else ""
         win = set(raw_lows[max(0, i - 8) : min(len(raw_lows), i + 9)])
-        if core_low == "gay" and has_sa_ctx:
+        if base_low == "patoria":
+            _apply_tok(i, f"Pretoria{poss_sfx}")
+        elif base_low in {"bantubico", "bantubiko"}:
+            _apply_tok(i, f"Bantu Biko{poss_sfx}")
+        elif base_low == "banelinda":
+            _apply_tok(i, f"Banele Ndaba{poss_sfx}")
+        elif base_low == "brindi" and "brandy" in title_low:
+            _apply_tok(i, f"Brandy{poss_sfx}")
+        elif core_low == "gay" and has_sa_ctx:
             if prev_t in {"ne", "mo", "ya", "hola", "bro", "ntwana", "le", "so"} or nxt_t in {"le", "mo", "wena", "bro", "ntwana", "manje"}:
                 _apply_tok(i, "ke")
         elif not protect_ltido and re.fullmatch(r"l[\s-]*tido", core_low):
@@ -1016,7 +1055,7 @@ def proofread_sa_transcript_words(
                 and not win.intersection({"witchcraft", "muthi", "voodoo", "spell"})
                 and (has_creator_ctx or "dudu" in win or (core[:1].isupper() and ("shabba" in title_low or "shabba" in win)))
             ):
-                _apply_tok(i, "Dudu's" if core_low.endswith(("'s", "’s")) else "Dudu")
+                _apply_tok(i, "Dudu's" if has_poss else "Dudu")
         elif core_low == "melissa" and not protect_melissa:
             if win.intersection(_MOET_CTX_WORDS) or any(w_k in title_low for w_k in ("bottle", "champagne", "club", "moët", "moet")):
                 _apply_tok(i, "Moët")
@@ -1031,6 +1070,21 @@ def proofread_sa_transcript_words(
                 _apply_tok(i, "sexual")
         elif core_low == "arise" and prev_t == "we" and nxt_t in _WE_ARISE_CLAUSE_NEXT:
             _apply_tok(i, "realize")
+        elif (
+            _anchor_map
+            and len(base_core) >= 5
+            and base_core.isalpha()
+            and not (base_core.islower() and base_low in _COMMON_ENGLISH_GUARD)
+            and base_low not in _COMMON_ENGLISH_GUARD
+        ):
+            base_skel = re.sub(r"[aeiou]", "", base_low)
+            for anc_clean, anc_low, anc_skel in _anchor_map:
+                if base_low == anc_low or base_low[0] != anc_low[0]:
+                    continue
+                ratio = SequenceMatcher(None, base_low, anc_low).ratio()
+                if (base_skel == anc_skel and ratio >= 0.66) or ratio >= 0.80:
+                    _apply_tok(i, f"{anc_clean}{poss_sfx}")
+                    break
 
     # Deterministic joined-token glitch splits + stray mid-clause comma cleanup (runs before LLM step too)
     _MERGED_TOKEN_SPLITS = {

@@ -2428,6 +2428,24 @@ def plan_and_verify_fan_contradictions(
     return out_cards
 
 
+def _clean_headline_words(text: str, max_len: int = 40) -> str:
+    """Truncate a headline cleanly on word boundaries without chopping mid-word or leaving trailing punctuation."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip().rstrip(":-•,; ")
+    if not s or max_len <= 0:
+        return ""
+    if len(s) <= max_len:
+        return s
+    kept: list[str] = []
+    for w in s.split(" "):
+        cand = " ".join([*kept, w]) if kept else w
+        if len(cand) <= max_len:
+            kept.append(w)
+        else:
+            break
+    out = " ".join(kept) if kept else s[:max_len]
+    return out.rstrip(":-•,; ")
+
+
 def render_context_callout_card_png(
     card: dict[str, Any],
     *,
@@ -2440,8 +2458,9 @@ def render_context_callout_card_png(
     sf = max(0.85, min(1.25, float(scale_factor or 1.0)))
     w = int(round(680 * sf)) // 2 * 2
     pad = max(14, int(round(18 * sf)))
-    badge = _strip_unsupported_emoji(_clean_text(card.get("badge_tag") or "SLANG GUIDE", 22).upper())
-    headline = _strip_unsupported_emoji(_clean_text(card.get("headline") or "CONTEXT", 32).upper())
+    avail_w = w - 2 * pad - 56
+    badge = _strip_unsupported_emoji(_clean_text(card.get("badge_tag") or "SLANG GUIDE", 24).upper())
+    headline = _strip_unsupported_emoji(_clean_headline_words(card.get("headline") or "CONTEXT", 40).upper())
     body = _strip_unsupported_emoji(_clean_text(card.get("body") or "", 175))
     if any(k in badge for k in ("CONTRADICTION", "PUSH BACK", "DISPUTED")):
         accent = (244, 63, 94, 255)
@@ -2454,20 +2473,51 @@ def render_context_callout_card_png(
 
     tmp_img = Image.new("RGBA", (w, 10), (0, 0, 0, 0))
     tmp_draw = ImageDraw.Draw(tmp_img)
-    f_badge = _load_font(int(round(26 * sf)), bold=True)
-    f_head = _load_font(int(round(38 * sf)), bold=True)
+
+    badge_sz = int(round(26 * sf))
+    badge_min = max(12, int(round(18 * sf)))
+    f_badge = _load_font(badge_sz, bold=True)
+    while badge_sz > badge_min and tmp_draw.textlength(badge, font=f_badge) > avail_w:
+        badge_sz -= 1
+        f_badge = _load_font(badge_sz, bold=True)
+
+    head_min = max(14, int(round(26 * sf)))
+    head_sz = max(head_min, int(round(36 * sf)))
+    head_font = _load_font(head_sz, bold=True)
+    while head_sz > head_min and tmp_draw.textlength(headline, font=head_font) > avail_w:
+        head_sz = max(head_min, head_sz - 2)
+        head_font = _load_font(head_sz, bold=True)
+
+    if tmp_draw.textlength(headline, font=head_font) <= avail_w:
+        head_lines = [headline] if headline else ["CONTEXT"]
+    else:
+        wrap_min = max(14, int(round(24 * sf)))
+        wrap_sz = max(wrap_min, int(round(28 * sf)))
+        head_font = _load_font(wrap_sz, bold=True)
+        head_lines = _wrap_text_lines(tmp_draw, headline, head_font, avail_w, max_lines=2)
+        while wrap_sz > wrap_min and any(tmp_draw.textlength(hl, font=head_font) > avail_w for hl in head_lines):
+            wrap_sz = max(wrap_min, wrap_sz - 2)
+            head_font = _load_font(wrap_sz, bold=True)
+            head_lines = _wrap_text_lines(tmp_draw, headline, head_font, avail_w, max_lines=2)
+
+    head_step = int(round(34 * sf))
+    head_block_h = max(1, len(head_lines)) * head_step
+
     f_body = _load_font(int(round(36 * sf)), bold=True)
     line_step = int(round(44 * sf))
-    lines = _wrap_text_lines(tmp_draw, body, f_body, w - 2 * pad - 48, max_lines=6)
+    lines = _wrap_text_lines(tmp_draw, body, f_body, avail_w, max_lines=6)
     body_h = max(int(round(46 * sf)), len(lines) * line_step)
-    h = int(round(118 * sf)) + body_h + 2 * pad
+    h = int(round(68 * sf)) + head_block_h + body_h + 2 * pad
 
     canvas, x0, y0, x1, y1 = _draw_rounded_card_base(w, h, pad, 16, border_rgba=accent)
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle([x0 + 14, y0 + 12, x0 + 21, y1 - 12], radius=3, fill=accent)
     draw.text((x0 + 36, y0 + 14), badge, font=f_badge, fill=accent)
-    draw.text((x0 + 36, y0 + int(round(48 * sf))), headline, font=f_head, fill=(255, 255, 255, 255))
-    y_cur = y0 + int(round(98 * sf))
+    y_head = y0 + int(round(48 * sf))
+    for hln in head_lines:
+        draw.text((x0 + 36, y_head), hln, font=head_font, fill=(255, 255, 255, 255))
+        y_head += head_step
+    y_cur = y0 + int(round(52 * sf)) + head_block_h + int(round(10 * sf))
     for ln in lines:
         draw.text((x0 + 36, y_cur), ln, font=f_body, fill=(255, 255, 255, 255))
         y_cur += line_step

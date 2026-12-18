@@ -321,6 +321,47 @@ def _is_circular_callout_question(
     return False
 
 
+def _trim_words_clean(text: str, max_len: int = 34) -> str:
+    """Truncate text cleanly on word boundaries without chopping mid-word."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip().rstrip(":-•,; ")
+    if not s or max_len <= 0:
+        return ""
+    if len(s) <= max_len:
+        return s
+    kept: list[str] = []
+    for w in s.split(" "):
+        cand = " ".join([*kept, w]) if kept else w
+        if len(cand) <= max_len:
+            kept.append(w)
+        else:
+            break
+    out = " ".join(kept) if kept else s[:max_len]
+    return out.rstrip(":-•,; ")
+
+
+def _extract_relevant_title_segment(
+    raw_title: str,
+    *,
+    topic_anchor: str,
+    transcript_text: str,
+) -> str:
+    """Split multi-topic titles (|, •, //, —, -) and return the first segment relevant to topic_anchor/transcript."""
+    raw = re.sub(r"\s+", " ", str(raw_title or "")).strip()
+    if not raw:
+        return ""
+    segments = [
+        seg.strip(" |•/-—")
+        for seg in re.split(r"\s*(?:\||•|//|\s+—\s+|\s+-\s+)\s*", raw)
+        if seg and seg.strip(" |•/-—")
+    ]
+    if not segments:
+        segments = [raw]
+    for seg in segments:
+        if _is_callout_topic_relevant(seg, topic_anchor=topic_anchor, transcript_text=transcript_text):
+            return seg
+    return ""
+
+
 def _is_callout_topic_relevant(
     text: str,
     *,
@@ -682,6 +723,16 @@ _KNOWN_SA_ENTITIES: tuple[str, ...] = (
     "Berita", "DJ Zinhle", "Prince Kaybee", "Kabza De Small", "Inno Morolong",
     "Naledi Mallela", "Zillewizzy", "DJ Myztro", "Patrice Motsepe", "Musa Khawula",
     "Somizi", "Don Design", "AKA", "Sfiso Ndlovu", "K.O", "Thakgi",
+    "Pearl Thusi", "Banele Ndaba", "Steve Biko", "Steve Bantu Biko", "Brandy",
+    "DJ Shimza", "Shimza", "Sjava", "Makhadzi", "Boity Thulo", "Boity",
+    "Khanyi Mbau", "Kelly Khumalo", "Nadia Nakai", "Priddy Ugly", "Bontle Modiselle",
+    "Mihlali Ndamase", "Tyla", "Nasty C", "A-Reece", "Emtee", "Big Zulu", "Kwesta",
+    "Focalistic", "DBN Gogo", "Uncle Waffles", "Kelvin Momo", "Oscar Mbo",
+    "Young Stunna", "Zee Nxumalo", "Robot Boii", "Sizwe Dhlomo", "Anele Mdoda",
+    "Pabi Cooper", "Dineo Ranaka", "Thando Thabethe", "Gogo Maweni", "Faith Nketsi",
+    "Ntsiki Mazwai", "Phil Mphela", "Seemah", "Yanda Woods", "Mohau",
+    "Lamiez Holworthy", "Khuli Chana", "Black Coffee", "Enhle Mbali",
+    "Lerato Kganyago", "Moozlie", "Kamo Mphela",
 )
 
 _SA_CELEB_ALIASES: dict[str, str] = {
@@ -3001,21 +3052,41 @@ def ensure_transformative_pacing_coverage(
         return list(social_cards), list(zoom_windows)
 
     resolved_hosts = list(show_hosts or _resolve_show_hosts(None, publishers=publishers))
-    out_cards = [
-        c
-        for c in (social_cards or ())
-        if not (
-            str(c.get("card_kind") or "") == "editorial_callout"
-            and (
-                _is_circular_callout_question(
-                    str(c.get("body") or ""),
-                    topic_anchor=topic_anchor,
-                    claim=str(c.get("headline") or ""),
-                )
-                or _violates_host_identity_lock(f"{c.get('headline', '')} {c.get('body', '')}", show_hosts=resolved_hosts)
+    ctx_known_blob = f"{topic_anchor} {transcript_text}".strip().casefold()
+
+    def _has_unrelated_known_entity(text_val: str) -> bool:
+        if not ctx_known_blob or not str(text_val or "").strip():
+            return False
+        txt_low = str(text_val).casefold()
+        for known in _KNOWN_SA_ENTITIES:
+            k_low = known.casefold()
+            if (
+                len(k_low) >= 4
+                and re.search(rf"\b{re.escape(k_low)}\b", txt_low)
+                and not re.search(rf"\b{re.escape(k_low)}\b", ctx_known_blob)
+            ):
+                return True
+        return False
+
+    out_cards: list[dict[str, Any]] = []
+    for c in (social_cards or ()):
+        if not isinstance(c, dict):
+            continue
+        ck = str(c.get("card_kind") or "")
+        card_blob = f"{c.get('headline', '')} {c.get('title', '')} {c.get('author', '')} {c.get('body', '')} {c.get('text', '')}"
+        if ck == "editorial_callout" and (
+            _is_circular_callout_question(
+                str(c.get("body") or ""),
+                topic_anchor=topic_anchor,
+                claim=str(c.get("headline") or ""),
             )
-        )
-    ]
+            or _violates_host_identity_lock(card_blob, show_hosts=resolved_hosts)
+        ):
+            continue
+        if ck in ("editorial_callout", "context_callout", "tweet_receipt") and ctx_known_blob:
+            if _has_unrelated_known_entity(card_blob):
+                continue
+        out_cards.append(c)
     out_zooms = list(zoom_windows or ())
 
     # Compute structural gaps ONLY from surviving visual/editorial overlays (not emphasis zoom pulses).
@@ -3037,7 +3108,7 @@ def ensure_transformative_pacing_coverage(
             if not isinstance(sn, dict):
                 continue
             src_lbl = _clean_text(sn.get("source") or "SA PRESS REPORT", 24).upper()
-            head_s = _clean_text(sn.get("title") or "BACKSTORY", 32).upper()
+            head_s = _trim_words_clean(sn.get("title") or "BACKSTORY", 34).upper()
             body_s = _clean_text(sn.get("snippet") or sn.get("title") or "", 155)
             if head_s and body_s:
                 if not _is_callout_topic_relevant(
@@ -3054,7 +3125,7 @@ def ensure_transformative_pacing_coverage(
             if not isinstance(ang, dict):
                 continue
             a_t = str(ang.get("angle_type") or "backstory").upper().replace("_", " ")
-            head_s = _clean_text(ang.get("target_person") or "STORY CHECK", 32).upper()
+            head_s = _trim_words_clean(ang.get("target_person") or "STORY CHECK", 34).upper()
             body_s = _clean_text(ang.get("question") or ang.get("claim_in_clip") or "", 155)
             claim_c = _clean_text(ang.get("claim_in_clip") or "", 155)
             if body_s and _is_circular_callout_question(body_s, topic_anchor=topic_anchor, claim=claim_c):
@@ -3069,16 +3140,37 @@ def ensure_transformative_pacing_coverage(
             ):
                 inv_pool.append((a_t, head_s, body_s))
             lore_c = _clean_text(ang.get("lore_caption") or "", 120)
-            if lore_c and lore_c.casefold() != body_s.casefold() and not _is_circular_callout_question(lore_c, topic_anchor=topic_anchor, claim=claim_c):
+            if (
+                lore_c
+                and lore_c.casefold() != body_s.casefold()
+                and not _is_circular_callout_question(lore_c, topic_anchor=topic_anchor, claim=claim_c)
+                and _is_callout_topic_relevant(
+                    f"{head_s} {lore_c}",
+                    topic_anchor=topic_anchor,
+                    transcript_text=transcript_text,
+                )
+            ):
                 inv_pool.append(("LORE CALLBACK", head_s, lore_c))
-            elif claim_c and claim_c.casefold() != body_s.casefold():
+            elif (
+                claim_c
+                and claim_c.casefold() != body_s.casefold()
+                and _is_callout_topic_relevant(
+                    f"{head_s} {claim_c}",
+                    topic_anchor=topic_anchor,
+                    transcript_text=transcript_text,
+                )
+            ):
                 inv_pool.append(("CLAIM VS RECEIPT", head_s, claim_c))
         for tw in (investigative_dossier.get("verified_tweets") or [])[:5]:
             if not isinstance(tw, dict):
                 continue
             tw_auth = _clean_text(tw.get("author") or "SOCIAL REACTION", 24).upper()
             tw_txt = _clean_text(tw.get("text") or "", 155)
-            if tw_txt:
+            if tw_txt and _is_callout_topic_relevant(
+                f"{tw_auth} {tw_txt}",
+                topic_anchor=topic_anchor,
+                transcript_text=transcript_text,
+            ):
                 inv_pool.append(("X RECEIPT", tw_auth, tw_txt))
 
     pub_label = ", ".join(str(p).strip() for p in (publishers or []) if str(p).strip()) or "the creators"
@@ -3095,10 +3187,23 @@ def ensure_transformative_pacing_coverage(
                 act.get("publisher") or act.get("creator") or act.get("channel_title") or act.get("channel") or act.get("speaker") or "",
                 28,
             )
-            act_title = _clean_text(
-                act.get("title") or act.get("source_title") or act.get("public_title") or act.get("headline") or act.get("topic_anchor") or act.get("topic") or "",
-                48,
+            raw_act_title = (
+                act.get("title")
+                or act.get("source_title")
+                or act.get("public_title")
+                or act.get("headline")
+                or act.get("topic_anchor")
+                or act.get("topic")
+                or ""
             )
+            act_title = _extract_relevant_title_segment(
+                str(raw_act_title),
+                topic_anchor=topic_anchor or clean_topic,
+                transcript_text=transcript_text,
+            )
+            if not act_title:
+                act_title = clean_topic
+            act_title = _clean_text(act_title, 48)
             act_claim = _clean_text(
                 act.get("claim")
                 or act.get("evidence_quote")
@@ -3129,17 +3234,27 @@ def ensure_transformative_pacing_coverage(
             act_windows.append((win_s, win_e, act_num, act_pub or f"Act {act_num}"))
 
             pub_upper = (act_pub or f"CLIP {act_num}").upper()
-            head_claim = _clean_text(f"{pub_upper} • ACT {act_num}", 38).upper()
+            head_claim = _trim_words_clean(f"{pub_upper} • ACT {act_num}", 34).upper()
             body_claim = _clean_text(f"{act_pub or f'Act {act_num}'}: {act_claim}", 155)
-            act_pool.append((f"ACT {act_num} CLAIM", head_claim, body_claim))
+            if _is_callout_topic_relevant(
+                f"{head_claim} {body_claim}",
+                topic_anchor=topic_anchor,
+                transcript_text=transcript_text,
+            ):
+                act_pool.append((f"ACT {act_num} CLAIM", head_claim, body_claim))
 
-            head_view = _clean_text(f"ANGLE {act_num} • {pub_upper}", 38).upper()
-            view_focus = _clean_text(act_title or act_claim, 85)
+            head_view = _trim_words_clean(f"ANGLE {act_num} • {pub_upper}", 34).upper()
+            view_focus = _clean_text(act_title or clean_topic, 85)
             body_view = _clean_text(
                 f"Compare {act_pub or f'Clip {act_num}'} on {view_focus or clean_topic} against the competing receipts.",
                 155,
             )
-            act_pool.append((f"VIEWPOINT {act_num}", head_view, body_view))
+            if _is_callout_topic_relevant(
+                f"{head_view} {body_view}",
+                topic_anchor=topic_anchor,
+                transcript_text=transcript_text,
+            ):
+                act_pool.append((f"VIEWPOINT {act_num}", head_view, body_view))
 
     raw_inv_entries: list[tuple[str, str, str]] = []
     max_len = max(len(inv_pool), len(act_pool))
@@ -3214,7 +3329,7 @@ def ensure_transformative_pacing_coverage(
             return None
 
         cand_badge = _clean_text(raw_badge, 24).upper()
-        cand_head = _clean_text(raw_head, 38).upper()
+        cand_head = _trim_words_clean(raw_head, 34).upper()
         cand_body = _clean_text(raw_body, 155)
         h_n = _norm_txt(cand_head)
         b_n = _norm_txt(cand_body)
@@ -3224,15 +3339,17 @@ def ensure_transformative_pacing_coverage(
 
         act_lbl = _act_label_for_time(trig_t)
         ts_lbl = f"{int(max(0.0, trig_t)) // 60}:{int(max(0.0, trig_t)) % 60:02d}"
-        head_root = _clean_text(raw_head, 16).upper() or "STORY CHECK"
+        head_root = _trim_words_clean(raw_head, 16).upper() or "STORY CHECK"
+        short_lens_tokens = ("AUDIT", "CONTEXT", "TIMELINE", "COUNTER", "PROOF", "FALLOUT", "RECORD", "TURNING")
         for attempt in range(len(perspective_lenses) * 2):
             lens_badge, lens_head, lens_lead = perspective_lenses[(idx + attempt) % len(perspective_lenses)]
             cand_badge = _clean_text(lens_badge, 24).upper()
             if attempt < len(perspective_lenses):
-                cand_head = _clean_text(f"{head_root} • {lens_head}", 38).upper()
+                cand_head = _trim_words_clean(f"{head_root} • {lens_head}", 34).upper()
                 cand_body = _clean_text(f"{lens_lead} ({act_lbl}) {raw_body}", 155)
             else:
-                cand_head = _clean_text(f"{head_root} • {lens_head[:11]} {ts_lbl}", 38).upper()
+                short_tok = short_lens_tokens[(idx + attempt) % len(short_lens_tokens)]
+                cand_head = _trim_words_clean(f"{head_root} • {short_tok} {ts_lbl}", 34).upper()
                 cand_body = _clean_text(f"{lens_lead} [{act_lbl} @ {ts_lbl}] {raw_body}", 155)
             h_n = _norm_txt(cand_head)
             b_n = _norm_txt(cand_body)
@@ -3241,7 +3358,7 @@ def ensure_transformative_pacing_coverage(
                 return cand_badge, cand_head, cand_body, is_inv
 
         cand_badge = _clean_text(f"AUDIT {idx + 1}", 24).upper()
-        cand_head = _clean_text(f"{head_root} • PT {idx + 1} {ts_lbl}", 38).upper()
+        cand_head = _trim_words_clean(f"{head_root} • PT {idx + 1} {ts_lbl}", 34).upper()
         cand_body = _clean_text(f"[{ts_lbl} • Pt {idx + 1}] {raw_body}", 155)
         return cand_badge, cand_head, cand_body, is_inv
 

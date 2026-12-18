@@ -1700,9 +1700,18 @@ def _apply_sa_slang_proofread_and_sync(
         and float(w_obj.get("start", 0.0)) <= p_e_pr + 0.1
     ]
     pr_slice = [dict(raw_words_all[idx_w]) for idx_w in pr_idxs]
+    pr_title_parts = list(dict.fromkeys(
+        p for p in (
+            str(passage.get("video_title") or "").strip(),
+            str(src_entry.get("public_title") or "").strip(),
+        )
+        if p
+    ))
+    pr_title = " | ".join(pr_title_parts)
+    pr_topic = str(passage.get("topic_anchor") or passage.get("video_title") or src_entry.get("public_title") or "").strip()
     pr_kw: dict[str, Any] = {
-        "title": str(passage.get("video_title") or src_entry.get("public_title") or ""),
-        "topic": str(passage.get("topic_anchor") or ""),
+        "title": pr_title,
+        "topic": pr_topic,
         "api_key": api_key,
         "gemini_fn": gemini_fn,
     }
@@ -5787,7 +5796,16 @@ def _prepare_and_hash_story_clip_transcript(
         for w in raw_words
     )
     work_words = [dict(w) for w in raw_words if isinstance(w, dict)]
-    pr_kw: dict[str, Any] = {"title": title, "topic": topic, "api_key": api_key}
+    pr_title_parts = list(dict.fromkeys(
+        p for p in (
+            str(title or "").strip(),
+            str(src_entry.get("public_title") or "").strip(),
+        )
+        if p
+    ))
+    pr_title = " | ".join(pr_title_parts)
+    pr_topic = str(topic or title or src_entry.get("public_title") or "").strip()
+    pr_kw: dict[str, Any] = {"title": pr_title, "topic": pr_topic, "api_key": api_key}
     if extra_asr_corrections and "extra_asr_corrections" in inspect.signature(proofread_sa_transcript_words).parameters:
         pr_kw["extra_asr_corrections"] = dict(extra_asr_corrections)
     pr_fixes = 0
@@ -5957,12 +5975,20 @@ def _build_trending_story_job(
         if cl_eval["hard_reject_reason"] or cl_eval["source_score"] < 0.45:
             continue
         cl_words = _extract_word_list(Path(src_entry["transcript_path"]))
+        cl_title_ctx = " | ".join(
+            p for p in dict.fromkeys([
+                str(src_entry.get("public_title") or "").strip(),
+                str(cl_title_hint or "").strip(),
+                str(cand.get("topic") or "").strip(),
+            ])
+            if p
+        )
         cl_words = _prepare_and_hash_story_clip_transcript(
             src_entry,
             cl_words,
             vid=cl_vid,
-            title=str(src_entry.get("public_title") or cl_title_hint),
-            topic=str(cand.get("topic") or ""),
+            title=cl_title_ctx,
+            topic=str(cand.get("topic") or src_entry.get("public_title") or cl_title_hint or ""),
             api_key=gem_key_boot,
             extra_asr_corrections=extra_asr_corrections,
         )
@@ -6382,6 +6408,164 @@ def _filter_manifest_by_self_learning(
     return repaired
 
 
+def _build_full_ep_transcript_and_act_summaries(
+    *,
+    cand_story_mode: str,
+    project_cfg: dict[str, Any],
+    split_acts: list[dict[str, Any]],
+    passage: dict[str, Any],
+    src_entry: dict[str, Any],
+    display_publisher: str,
+    vid: str,
+    receipts_engine: Any = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Build combined multi-act transcript and topic-sanitized act_summaries for pacing & watchdog QA."""
+    ep_topic = str(passage.get("topic_anchor") or passage.get("video_title") or "").strip()
+    act_summaries: list[dict[str, Any]] = []
+    if cand_story_mode == "trending_story":
+        cur_a_t = 0.0
+        for a_i, a_seg in enumerate(project_cfg.get("segments") or [], start=1):
+            if not isinstance(a_seg, dict) or a_seg.get("narration_path"):
+                continue
+            a_d = max(0.5, float(a_seg.get("source_end", 0.0)) - float(a_seg.get("source_start", 0.0)))
+            act_summaries.append({
+                "act_idx": a_i,
+                "act_label": str(a_seg.get("act_label") or f"Act {a_i}"),
+                "publisher": str(a_seg.get("evidence_attribution") or display_publisher),
+                "source_id": str(a_seg.get("source_id") or vid),
+                "start": round(cur_a_t, 2),
+                "end": round(cur_a_t + a_d, 2),
+                "duration": round(a_d, 2),
+                "text": str(a_seg.get("text") or ""),
+                "evidence_quote": str(a_seg.get("evidence_quote") or ""),
+                "source_title": str(a_seg.get("source_title") or ""),
+                "topic_anchor": ep_topic,
+            })
+            cur_a_t += a_d
+    elif split_acts:
+        cur_a_t = 0.0
+        for a_i, a_row in enumerate(split_acts, start=1):
+            a_d = float(a_row.get("duration") or max(0.5, float(a_row.get("end", 0.0)) - float(a_row.get("start", 0.0))))
+            act_summaries.append({
+                "act_idx": a_i,
+                "act_label": f"Act {a_i}",
+                "publisher": display_publisher,
+                "source_id": vid,
+                "start": round(cur_a_t, 2),
+                "end": round(cur_a_t + a_d, 2),
+                "duration": round(a_d, 2),
+                "text": str(a_row.get("text") or ""),
+                "evidence_quote": str(a_row.get("evidence_quote") or ""),
+                "source_title": str(src_entry.get("public_title") or ""),
+                "topic_anchor": ep_topic,
+            })
+            cur_a_t += a_d
+
+    text_chunks: list[str] = []
+    seen_chunks: set[str] = set()
+    for raw_chunk in (
+        str(passage.get("text") or "").strip(),
+        *(str(a.get("text") or "").strip() for a in act_summaries),
+    ):
+        if raw_chunk and raw_chunk not in seen_chunks:
+            seen_chunks.add(raw_chunk)
+            text_chunks.append(raw_chunk)
+    full_ep_transcript = " ".join(text_chunks).strip()
+
+    extract_fn = getattr(receipts_engine, "_extract_relevant_title_segment", None) if receipts_engine is not None else None
+    topic_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]+", ep_topic.casefold())
+        if len(tok) >= 4 and tok not in {"south", "africa", "podcast", "video", "interview", "episode", "trending", "story"}
+    }
+    for a in act_summaries:
+        raw_st = str(a.get("source_title") or "").strip()
+        if not raw_st:
+            continue
+        if callable(extract_fn):
+            a["source_title"] = str(
+                extract_fn(raw_st, topic_anchor=ep_topic, transcript_text=full_ep_transcript) or ""
+            ).strip()
+        elif topic_tokens:
+            parts = [p.strip() for p in re.split(r"\s*(?:\||•|//|—| - )\s*", raw_st) if p.strip()]
+            if len(parts) > 1:
+                matched = next((p for p in parts if any(tok in p.casefold() for tok in topic_tokens)), "")
+                a["source_title"] = matched
+            elif not any(tok in raw_st.casefold() for tok in topic_tokens):
+                a["source_title"] = ""
+    return full_ep_transcript, act_summaries
+
+
+def _filter_offtopic_social_cards(
+    social_cards: list[dict[str, Any]],
+    *,
+    topic_anchor: str,
+    transcript_text: str,
+    receipts_engine: Any,
+) -> list[dict[str, Any]]:
+    """Final entity-leak guard dropping off-topic editorial/context/tweet cards before story_first.run()."""
+    if not (topic_anchor.strip() or transcript_text.strip()):
+        return list(social_cards or [])
+    rel_fn = getattr(receipts_engine, "_is_callout_topic_relevant", None) if receipts_engine is not None else None
+    if not callable(rel_fn):
+        return list(social_cards or [])
+    kept: list[dict[str, Any]] = []
+    for sc in (social_cards or []):
+        if not isinstance(sc, dict):
+            continue
+        c_kind = str(sc.get("card_kind") or "").strip().casefold()
+        if c_kind in {"editorial_callout", "context_callout", "tweet_receipt"}:
+            probe_txt = " ".join(
+                str(sc.get(k) or "").strip()
+                for k in ("badge_tag", "author", "headline", "text", "body")
+                if str(sc.get(k) or "").strip()
+            )
+            if probe_txt and not rel_fn(probe_txt, topic_anchor=topic_anchor, transcript_text=transcript_text):
+                continue
+        kept.append(sc)
+    return kept
+
+
+def _invoke_long_watchdog_audit(
+    audit_fn: Any,
+    media_path: Path,
+    *,
+    title: str,
+    publisher: str,
+    source_titles: list[str],
+    story_mode: str,
+    distinct_source_count: int,
+    temp_dir: Path,
+    cards_meta: list[dict[str, Any]] | None = None,
+    topic_anchor: str = "",
+    transcript_text: str = "",
+) -> dict[str, Any]:
+    """Invoke long-form watchdog audit_fn passing Wave 11 card/topic/transcript QA kwargs when supported."""
+    import inspect as _wd_inspect
+
+    kw: dict[str, Any] = {
+        "title": title,
+        "publisher": publisher,
+        "source_titles": source_titles,
+        "story_mode": story_mode,
+        "distinct_source_count": distinct_source_count,
+        "temp_dir": temp_dir,
+    }
+    try:
+        sig = _wd_inspect.signature(audit_fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == _wd_inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_varkw = False
+    if has_varkw or "cards_meta" in params:
+        kw["cards_meta"] = list(cards_meta or [])
+    if has_varkw or "topic_anchor" in params:
+        kw["topic_anchor"] = str(topic_anchor or "")
+    if has_varkw or "transcript_text" in params:
+        kw["transcript_text"] = str(transcript_text or "")
+    return audit_fn(media_path, **kw)
+
+
 def _attempt_long_self_repair(
     *,
     vid: str,
@@ -6484,7 +6668,19 @@ def _attempt_long_self_repair(
         return fail_wd, sl_mem, None
 
     rep_media_path = Path(rep_rendered[0]["path"])
-    rep_wd = audit_fn(
+    rep_proj0 = (repaired_manifest.get("projects") or [{}])[0] if isinstance(repaired_manifest, dict) else {}
+    rep_topic_anchor = str(
+        (tts_resynth_ctx or {}).get("topic_anchor")
+        or repaired_manifest.get("topic_anchor")
+        or title
+    )
+    rep_transcript_text = " ".join(
+        str(s.get("text") or "").strip()
+        for s in (rep_proj0.get("segments") or [])
+        if isinstance(s, dict) and not s.get("narration_path") and str(s.get("text") or "").strip()
+    )
+    rep_wd = _invoke_long_watchdog_audit(
+        audit_fn,
         rep_media_path,
         title=title,
         publisher=publisher,
@@ -6492,6 +6688,9 @@ def _attempt_long_self_repair(
         story_mode=story_mode_val,
         distinct_source_count=distinct_source_count,
         temp_dir=temp_dir,
+        cards_meta=list(repaired_manifest.get("verified_social_cards") or []),
+        topic_anchor=rep_topic_anchor,
+        transcript_text=rep_transcript_text,
     )
     print(
         f"[long-self-repair] vid={vid} passed={rep_wd.get('passed')} score={rep_wd.get('watchability_score')} "
@@ -7203,6 +7402,7 @@ def execute_long_cloud_cycle(
                         act_spans.append((cum_pre, cum_pre + a_dur_p, Path(src_entry["path"]), float(a_row["start"])))
                         cum_pre += a_dur_p
             investigative_dossier: dict[str, Any] = {}
+            full_ep_transcript = str(passage.get("text") or "").strip()
             if v2_receipts:
                 try:
                     import klippingsa_receipts_engine as receipts_engine
@@ -7506,50 +7706,24 @@ def execute_long_cloud_cycle(
                         zoom_windows = []
                     import inspect as _pacing_inspect
 
-                    act_summaries: list[dict[str, Any]] = []
-                    if cand_story_mode == "trending_story":
-                        cur_a_t = 0.0
-                        for a_i, a_seg in enumerate(project_cfg.get("segments") or [], start=1):
-                            if not isinstance(a_seg, dict) or a_seg.get("narration_path"):
-                                continue
-                            a_d = max(0.5, float(a_seg.get("source_end", 0.0)) - float(a_seg.get("source_start", 0.0)))
-                            act_summaries.append({
-                                "act_idx": a_i,
-                                "act_label": str(a_seg.get("act_label") or f"Act {a_i}"),
-                                "publisher": str(a_seg.get("evidence_attribution") or display_publisher),
-                                "source_id": str(a_seg.get("source_id") or vid),
-                                "start": round(cur_a_t, 2),
-                                "end": round(cur_a_t + a_d, 2),
-                                "duration": round(a_d, 2),
-                                "text": str(a_seg.get("text") or ""),
-                                "evidence_quote": str(a_seg.get("evidence_quote") or ""),
-                                "source_title": str(a_seg.get("source_title") or ""),
-                            })
-                            cur_a_t += a_d
-                    elif split_acts:
-                        cur_a_t = 0.0
-                        for a_i, a_row in enumerate(split_acts, start=1):
-                            a_d = float(a_row.get("duration") or max(0.5, float(a_row.get("end", 0.0)) - float(a_row.get("start", 0.0))))
-                            act_summaries.append({
-                                "act_idx": a_i,
-                                "act_label": f"Act {a_i}",
-                                "publisher": display_publisher,
-                                "source_id": vid,
-                                "start": round(cur_a_t, 2),
-                                "end": round(cur_a_t + a_d, 2),
-                                "duration": round(a_d, 2),
-                                "text": str(a_row.get("text") or ""),
-                                "evidence_quote": str(a_row.get("evidence_quote") or ""),
-                                "source_title": str(src_entry.get("public_title") or ""),
-                            })
-                            cur_a_t += a_d
+                    ep_topic_anchor = str(passage.get("topic_anchor") or passage.get("video_title") or "").strip()
+                    full_ep_transcript, act_summaries = _build_full_ep_transcript_and_act_summaries(
+                        cand_story_mode=cand_story_mode,
+                        project_cfg=project_cfg,
+                        split_acts=split_acts if cand_story_mode == "single_clip" else [],
+                        passage=passage,
+                        src_entry=src_entry,
+                        display_publisher=display_publisher,
+                        vid=vid,
+                        receipts_engine=receipts_engine,
+                    )
                     pacing_kw: dict[str, Any] = {
                         "duration": body_dur_est,
                         "video_receipts": verified_receipts,
                         "social_cards": social_cards,
                         "person_cutouts": verified_cutouts,
                         "zoom_windows": zoom_windows,
-                        "topic_anchor": str(passage.get("topic_anchor") or ""),
+                        "topic_anchor": ep_topic_anchor,
                         "publishers": list(dict.fromkeys([display_publisher, *(a["publisher"] for a in act_summaries if a.get("publisher"))])),
                         "work_dir": rc_dir,
                         "max_gap_s": 26.0,
@@ -7559,8 +7733,8 @@ def execute_long_cloud_cycle(
                     pacing_sig = _pacing_inspect.signature(receipts_engine.ensure_transformative_pacing_coverage).parameters
                     if "act_summaries" in pacing_sig and act_summaries:
                         pacing_kw["act_summaries"] = act_summaries
-                    if "transcript_text" in pacing_sig and passage.get("text"):
-                        pacing_kw["transcript_text"] = str(passage.get("text") or "")
+                    if "transcript_text" in pacing_sig and full_ep_transcript:
+                        pacing_kw["transcript_text"] = full_ep_transcript
                     social_cards, zoom_windows = receipts_engine.ensure_transformative_pacing_coverage(**pacing_kw)
                     if v3_masterclass:
                         social_cards = [
@@ -7569,6 +7743,12 @@ def execute_long_cloud_cycle(
                             and (sc.get("card_kind") != "editorial_callout" or sc.get("is_investigative") is True)
                         ]
                     social_cards = _deduplicate_social_cards(social_cards)
+                    social_cards = _filter_offtopic_social_cards(
+                        social_cards,
+                        topic_anchor=ep_topic_anchor,
+                        transcript_text=full_ep_transcript,
+                        receipts_engine=receipts_engine,
+                    )
                     if act_spans and cand_story_mode == "single_clip":
                         for sc_row in social_cards:
                             if isinstance(sc_row, dict) and sc_row.get("source_trigger_s") is None:
@@ -8082,7 +8262,16 @@ def execute_long_cloud_cycle(
             ]
             if src_entry.get("public_title") and src_entry["public_title"] not in wd_src_titles:
                 wd_src_titles.insert(0, str(src_entry["public_title"]))
-            wd_res = klippingsa_external_watchdog.audit_rendered_long_video(
+            wd_topic_anchor = str(passage.get("topic_anchor") or passage.get("video_title") or "").strip()
+            if not full_ep_transcript:
+                full_ep_transcript = " ".join(
+                    str(s.get("text") or "").strip()
+                    for s in ((manifest.get("projects") or [{}])[0].get("segments") or [])
+                    if isinstance(s, dict) and not s.get("narration_path") and str(s.get("text") or "").strip()
+                ) or str(passage.get("text") or "")
+            wd_cards_meta = list(manifest.get("verified_social_cards") or [])
+            wd_res = _invoke_long_watchdog_audit(
+                klippingsa_external_watchdog.audit_rendered_long_video,
                 media_path,
                 title=passage["video_title"],
                 publisher=display_publisher,
@@ -8090,6 +8279,9 @@ def execute_long_cloud_cycle(
                 story_mode=cand_story_mode,
                 distinct_source_count=max(1, len(distinct_source_ids)),
                 temp_dir=storage.temp_dir,
+                cards_meta=wd_cards_meta,
+                topic_anchor=wd_topic_anchor,
+                transcript_text=full_ep_transcript,
             )
             print(
                 f"[external-watchdog] vid={vid} passed={wd_res.get('passed')} "
@@ -8121,6 +8313,21 @@ def execute_long_cloud_cycle(
                     if cand_story_mode == "single_clip"
                     else None
                 )
+                def _wd_repair_audit(mp: Path, **wd_kw: Any) -> dict[str, Any]:
+                    return _invoke_long_watchdog_audit(
+                        klippingsa_external_watchdog.audit_rendered_long_video,
+                        mp,
+                        title=str(wd_kw.get("title") or passage["video_title"]),
+                        publisher=str(wd_kw.get("publisher") or display_publisher),
+                        source_titles=list(wd_kw.get("source_titles") or wd_src_titles),
+                        story_mode=str(wd_kw.get("story_mode") or cand_story_mode),
+                        distinct_source_count=int(wd_kw.get("distinct_source_count") or max(1, len(distinct_source_ids))),
+                        temp_dir=Path(wd_kw.get("temp_dir") or storage.temp_dir),
+                        cards_meta=list(wd_kw.get("cards_meta") if wd_kw.get("cards_meta") is not None else wd_cards_meta),
+                        topic_anchor=str(wd_kw.get("topic_anchor") or wd_topic_anchor),
+                        transcript_text=str(wd_kw.get("transcript_text") or full_ep_transcript),
+                    )
+
                 wd_res, sl_mem, rep_out = _attempt_long_self_repair(
                     vid=vid,
                     wd_res=wd_res,
@@ -8129,7 +8336,7 @@ def execute_long_cloud_cycle(
                     state_dir=state_dir,
                     nd_mod=nd,
                     render_fn=story_first.run,
-                    audit_fn=klippingsa_external_watchdog.audit_rendered_long_video,
+                    audit_fn=_wd_repair_audit,
                     title=passage["video_title"],
                     publisher=display_publisher,
                     source_titles=wd_src_titles,

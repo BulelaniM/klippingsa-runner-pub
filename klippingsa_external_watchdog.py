@@ -143,6 +143,165 @@ def _cleanup_uploaded_files(uploaded_by_key: dict[str, dict[str, Any]]) -> None:
             pass
 
 
+_SHORT_THESIS_NOUN_INVERSION_RE = re.compile(
+    r"\b(?:MY|YOUR|HIS|HER|THEIR|OUR)\s+(?:IS|ARE|WAS|WERE)\b",
+    re.IGNORECASE,
+)
+_SHORT_THESIS_BROKEN_PREFIX_RE = re.compile(
+    r"^\s*(?:ENEMY|POVERTY|MONEY|LOVE|DRAMA|STORY|TRUTH|LIFE|TIME|ROAST)\s*[:•]",
+    re.IGNORECASE,
+)
+_CHOPPED_HEADLINE_FRAGMENTS = frozenset({
+    "THI", "THIN", "SEQUENC", "SEQUE", "SEQ", "PERSPECTI", "PERSPEC",
+    "CORROBOR", "CORROBORAT", "CORROBORATI", "CONTRADIC", "CONTRADICT",
+    "TIMEL", "TIMELI", "BACKST", "BACKSTO", "BREAKD", "BREAKDO",
+    "RECEIP", "COMMENTA", "INVESTIG", "STORYLI", "REACTION", "AUDI",
+})
+_VALID_SHORT_TAIL_TOKENS = frozenset({
+    "SA", "ZA", "X", "TV", "DJ", "PT", "VS", "UK", "US", "NO", "OK",
+    "ON", "IN", "AT", "TO", "BY", "UP", "SO", "IT", "IS", "OF", "OR",
+    "IF", "AS", "MY", "HE", "WE", "GO", "DO", "BE",
+})
+_FALLBACK_SA_ENTITIES: tuple[str, ...] = (
+    "Nota Baloyi", "MacG", "Sol Phenduka", "Cyan Boujee", "Ghost Hlubi",
+    "Shebeshxt", "Lasizwe", "Cassper Nyovest", "DJ Maphorisa", "Minnie Dlamini",
+    "Bonang Matheba", "L-Tido", "Sonwabile", "Slik Talk", "Mpho Popps",
+    "Berita", "DJ Zinhle", "Prince Kaybee", "Kabza De Small", "Pearl Thusi",
+    "Banele Ndaba", "Steve Biko", "Steve Bantu Biko", "Brandy", "DJ Shimza",
+    "Shimza", "Sjava", "Makhadzi", "Boity Thulo", "Boity", "Khanyi Mbau",
+    "Kelly Khumalo", "Nadia Nakai", "Priddy Ugly", "Bontle Modiselle",
+    "Mihlali Ndamase", "Tyla", "Nasty C", "A-Reece", "Emtee", "Big Zulu",
+    "Kwesta", "Focalistic", "DBN Gogo", "Uncle Waffles", "Kelvin Momo",
+    "Oscar Mbo", "Young Stunna", "Zee Nxumalo", "Robot Boii", "Sizwe Dhlomo",
+    "Anele Mdoda", "Pabi Cooper", "Dineo Ranaka", "Thando Thabethe",
+    "Gogo Maweni", "Faith Nketsi", "Ntsiki Mazwai", "Phil Mphela", "Seemah",
+    "Yanda Woods", "Mohau", "Lamiez Holworthy", "Khuli Chana", "Black Coffee",
+    "Enhle Mbali", "Lerato Kganyago", "Moozlie", "Kamo Mphela",
+)
+
+
+def run_deterministic_pre_watchdog_qa(
+    *,
+    is_short: bool,
+    title: str = "",
+    topic_anchor: str = "",
+    transcript_text: str = "",
+    cards_meta: list[dict[str, Any]] | None = None,
+    short_framing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministic pre-watchdog QA catching cross-topic entity leaks, mid-word card clips, corrupt PNGs, and Short thesis inversions."""
+    try:
+        from klippingsa_receipts_engine import _KNOWN_SA_ENTITIES as _engine_entities
+        known_entities = tuple(_engine_entities)
+    except Exception:
+        known_entities = _FALLBACK_SA_ENTITIES
+
+    has_wrong_entity = False
+    has_ui_collision = False
+    has_bad_attr_tone = False
+    findings: list[dict[str, Any]] = []
+    failure_codes: list[str] = []
+    repair_hint = "none"
+
+    if is_short:
+        thesis = ""
+        if isinstance(short_framing, dict):
+            thesis = str(short_framing.get("short_editorial_thesis") or "").strip()
+        if thesis and (
+            _SHORT_THESIS_NOUN_INVERSION_RE.search(thesis)
+            or _SHORT_THESIS_BROKEN_PREFIX_RE.search(thesis)
+        ):
+            has_ui_collision = True
+            has_bad_attr_tone = True
+            repair_hint = "strip_inserts_and_rerender"
+            findings.append({
+                "timestamp_s": 0.0,
+                "issue": f"Broken Short top thesis grammar/inversion detected: '{thesis}'.",
+            })
+    else:
+        ctx_blob = f"{title} {topic_anchor} {transcript_text}".strip().casefold()
+        for idx, card in enumerate(cards_meta or ()):
+            if not isinstance(card, dict):
+                continue
+            trig = float(card.get("trigger_time_s", 0.0) or 0.0)
+            head_raw = str(card.get("headline") or card.get("title") or "").strip()
+            body_raw = str(card.get("body") or card.get("text") or "").strip()
+            card_blob = f"{head_raw} {body_raw}".casefold()
+
+            if ctx_blob and card_blob.strip():
+                for ent in known_entities:
+                    e_low = ent.casefold()
+                    if (
+                        len(e_low) >= 4
+                        and re.search(rf"\b{re.escape(e_low)}\b", card_blob)
+                        and not re.search(rf"\b{re.escape(e_low)}\b", ctx_blob)
+                    ):
+                        has_wrong_entity = True
+                        repair_hint = "drop_bad_receipts_and_rerender"
+                        findings.append({
+                            "timestamp_s": round(trig, 2),
+                            "issue": f"Cross-topic celebrity leak '{ent}' in card #{idx + 1}: '{head_raw or body_raw[:60]}'.",
+                        })
+                        break
+
+            if head_raw:
+                last_tok = re.split(r"\s+", head_raw.strip())[-1] if head_raw.strip() else ""
+                last_alpha = re.sub(r"[^A-Za-z0-9]", "", last_tok).upper()
+                trailing_punct = bool(re.search(r"[:\-•,;]\s*$", head_raw))
+                chopped_frag = last_alpha in _CHOPPED_HEADLINE_FRAGMENTS
+                suspicious_stub = (
+                    len(head_raw) >= 30
+                    and len(last_alpha) in (1, 2)
+                    and not last_alpha.isdigit()
+                    and last_alpha not in _VALID_SHORT_TAIL_TOKENS
+                )
+                if trailing_punct or chopped_frag or suspicious_stub:
+                    has_ui_collision = True
+                    if repair_hint == "none":
+                        repair_hint = "drop_bad_receipts_and_rerender"
+                    findings.append({
+                        "timestamp_s": round(trig, 2),
+                        "issue": f"Truncated/mid-word card headline detected: '{head_raw}'.",
+                    })
+
+            c_path_str = str(card.get("card_path") or "").strip()
+            if c_path_str:
+                c_path = Path(c_path_str)
+                bad_png = (not c_path.is_file()) or (c_path.stat().st_size < 64)
+                if not bad_png:
+                    try:
+                        from PIL import Image
+                        with Image.open(c_path) as im_chk:
+                            im_chk.verify()
+                    except Exception:
+                        bad_png = True
+                if bad_png:
+                    has_ui_collision = True
+                    if repair_hint == "none":
+                        repair_hint = "drop_bad_receipts_and_rerender"
+                    findings.append({
+                        "timestamp_s": round(trig, 2),
+                        "issue": f"Missing or corrupt rendered card PNG: '{c_path_str}'.",
+                    })
+
+    if has_wrong_entity:
+        failure_codes.append("WATCHDOG_WRONG_ENTITY_OR_RECEIPT")
+    if has_ui_collision:
+        failure_codes.append("WATCHDOG_UI_TRUNCATION_OR_COLLISION")
+    if has_bad_attr_tone:
+        failure_codes.append("WATCHDOG_BAD_ATTRIBUTION_OR_TONE")
+
+    return {
+        "passed": len(failure_codes) == 0,
+        "has_wrong_entity_or_bad_receipt": has_wrong_entity,
+        "has_truncated_ui_or_text_collision": has_ui_collision,
+        "has_bad_attribution_or_tone_mismatch": has_bad_attr_tone,
+        "repair_hint": repair_hint,
+        "findings": findings[:8],
+        "failure_codes": failure_codes,
+    }
+
+
 def audit_rendered_long_video(
     video_path: Path,
     *,
@@ -153,6 +312,10 @@ def audit_rendered_long_video(
     distinct_source_count: int = 1,
     temp_dir: Path | None = None,
     avoid_key: str | None = None,
+    cards_meta: list[dict[str, Any]] | None = None,
+    topic_anchor: str = "",
+    transcript_text: str = "",
+    short_framing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run an independent adversarial cold-viewer, YPP Reused Content, & copyright/sponsor audit on the rendered MP4."""
     src_path = Path(video_path)
@@ -198,6 +361,7 @@ def audit_rendered_long_video(
                 + (f"Original Video Title: {src_ctx}\n" if src_ctx else "")
                 + "\nWatch AND listen to the ENTIRE 9:16 Vertical Short from 0:00 to the very end and return JSON ONLY.\n"
                 "IMPORTANT CONTEXT FOR 9:16 SHORTS: A vertical Short focuses on ONE single creator's hot take/moment and does NOT need multiple acts or multi-video cutaways. "
+                "ZERO voiceover/narration on Shorts is an INTENTIONAL KlippingSA editorial requirement — DO NOT penalize absence of voiceover. "
                 "9:16 active speaker reframing + top editorial thesis hook & closing debate prompt + kinetic word-level captions + pop-up reaction/context graphic inserts count as ALLOWED transformative commentary.\n"
                 "REJECT immediately (set boolean flag true and approved=false) ONLY if ANY of these occur:\n"
                 "1) has_copyright_network_or_netflix_footage (boolean): True ONLY for copyrighted TV/streaming shows, soapies, movies, or official music videos (Netflix, Showmax, DStv, Mzansi Magic, Moja Love, 1Magic, e.tv, SABC). SA YouTube podcasts/streamers are ALLOWED.\n"
@@ -213,10 +377,10 @@ def audit_rendered_long_video(
                 "11) receipts_quality_score (integer 0-10): score graphic cards, B-roll/photo receipts, emojis/fonts, and overlay clarity (0-5 = sloppy/off-topic/broken tofu glyphs/wrong faces; 6-10 = clean/accurate).\n"
                 "ADVERSARIAL QUALITY & ENTITY DEFECT GATES (set true + explain in findings + suggest learned fixes whenever spotted):\n"
                 "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY photo/cutout/badge/insert/card shows the wrong person/namesake (e.g. Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, random unidentified man, fake 'Account Verified' badge, generic stock protest), DUPLICATE cards/comments appearing more than once, OR unrelated clickbait YouTube flashback thumbnails (e.g. political/sports banners like THE DA OUTSMARTED or BOTSWANA on entertainment drama).\n"
-                "13) has_truncated_ui_or_text_collision (boolean): true if card/banner text clips mid-word/box edge, contains '[]' tofu emoji boxes, collides over embedded tweets/faces, OR shows double/stacked subtitles (burning KlippingSA body captions over burned-in source captions).\n"
-                "14) has_bad_attribution_or_tone_mismatch (boolean): true if show attribution or host identity is wrong (e.g. 'Spreading Humours' on a MacG Podcast and Chill/Roast clip, framing show host as an outsider, calling non-speaker Shabba the speaker), tautology card repeats headline verbatim, or sensitive story has jokey 'FAIR OR CAP?' outro.\n"
+                "13) has_truncated_ui_or_text_collision (boolean): true if card/banner text clips mid-word/box edge, contains '[]' tofu emojis, collides over embedded tweets/faces, shows double/stacked subtitles (burning KlippingSA body captions over burned-in source captions), OR displays broken top gold-tag grammar like 'ENEMY: MY IS POVERTY'.\n"
+                "14) has_bad_attribution_or_tone_mismatch (boolean): true if show attribution or host identity is wrong (e.g. 'Spreading Humours' on a MacG Podcast and Chill/Roast clip, framing show host as an outsider, calling non-speaker Shabba the speaker), top thesis has broken noun inversion like 'ENEMY: MY IS POVERTY', tautology card repeats headline verbatim, or sensitive story has jokey 'FAIR OR CAP?' outro.\n"
                 "15) has_desynced_captions_or_midword_cut (boolean): true if subtitles are out-of-sync, misspell SA names (e.g. Shaba vs Shabba, Juju vs Dudu, Melisa vs Moet), or audio starts/ends mid-thought or mid-word.\n"
-                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if 9:16 crop drifts onto empty desk/table logo instead of the active speaker's face (especially tail frames), or narrator/VO mispronounces SA names.\n"
+                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if 9:16 crop drifts onto empty desk/table logo instead of the active speaker's face (especially tail frames), shows 3-panel vertically tiled duplicate frames with white/black horizontal divider bars, or narrator/VO mispronounces SA names.\n"
                 "17) watchability_score (integer 0-100): score harshly as a real Mzansi Shorts viewer (>=76 ONLY if sharp hook, clean framing on active speaker, synced accurate captions, accurate attribution/outro, and clean inserts).\n"
                 "Required JSON keys: approved (boolean), watchability_score (integer), receipts_quality_score (integer 0-10), "
                 "has_copyright_network_or_netflix_footage (boolean), has_copyrighted_music_or_song_playback (boolean), "
@@ -263,8 +427,8 @@ def audit_rendered_long_video(
                 "10) title_matches_content (boolean): true ONLY if the video actually delivers what the Published Title promises.\n"
                 "11) receipts_quality_score (integer 0-10): score cutaway receipts, cutouts, tweet cards, and press snippets (0-5 if off-topic promo like Chillers Lager, wrong person like Shabba Ranks or random yellow-tie man, circular filler questions, tofu boxes, or colliding overlays; >=6 if accurate and grounded).\n"
                 "ADVERSARIAL QUALITY & ENTITY DEFECT GATES (set true + explain + suggest learned fixes whenever spotted):\n"
-                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY receipt/cutout/card shows the wrong person/namesake (Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, wrong Eddie Murphy headshot), DUPLICATE fan comments or duplicate slang/callout cards appearing twice in the video (WATCHDOG_WRONG_ENTITY_OR_RECEIPT), off-topic promo snippets, unrelated clickbait YouTube flashback thumbnails (e.g. 'THE DA OUTSMARTED EVERYONE!', 'BOTSWANA', political/sports banners on entertainment drama), fake 'Account Verified', or stock protest photos.\n"
-                "13) has_truncated_ui_or_text_collision (boolean): true if Analyst Desk card text truncates mid-sentence or overflows its box, tweet cards have '[]' tofu emojis, cards collide over embedded tweets/faces, OR double/stacked subtitles appear.\n"
+                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY receipt/cutout/card shows the wrong person/namesake (Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, wrong Eddie Murphy headshot), unrelated SA celebrity names inside VIEWPOINT/ANGLE cards (e.g. Pearl Thusi inside a Brandy episode), DUPLICATE fan comments or duplicate slang/callout cards appearing twice in the video (WATCHDOG_WRONG_ENTITY_OR_RECEIPT), off-topic promo snippets, unrelated clickbait YouTube flashback thumbnails (e.g. 'THE DA OUTSMARTED EVERYONE!', 'BOTSWANA', political/sports banners on entertainment drama), fake 'Account Verified', or stock protest photos.\n"
+                "13) has_truncated_ui_or_text_collision (boolean): true if Analyst Desk or callout card text clips on the right edge or chops mid-word/sentence (e.g. '5 THI', 'SEQUENC') or overflows its box, tweet cards have '[]' tofu emojis, cards collide over embedded tweets/faces, OR double/stacked subtitles appear.\n"
                 "14) has_bad_attribution_or_tone_mismatch (boolean): true if publisher attribution is wrong, show hosts are misidentified/treated as outsiders (e.g. treating Read The Room host Phil Mphela as an outsider), or editorial cards ask empty circular questions.\n"
                 "15) has_desynced_captions_or_midword_cut (boolean): true if captions desync, misspell SA names, or speakers are cut mid-sentence / mid-word before commentary bridge chapter breaks.\n"
                 "16) has_tts_mispronunciation_or_bad_crop (boolean): true if host commentary TTS mispronounces SA names/titles (e.g. 'Mackie' for 'MacG', 'Whitney Y AI', 'leddy') or focus crops drift onto empty desk/miss speakers.\n"
@@ -286,7 +450,38 @@ def audit_rendered_long_video(
                 "findings (array of {timestamp_s: number, issue: string}), summary (string <= 200 chars)."
             )
 
+        _WD_MODEL_ORDER = (
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash",
+        )
+
         pairs = klippingsa_gemini_pool.iter_active_pairs()
+        has_non_lite_flash = any(
+            "flash-lite" not in str(m or "").lower()
+            and any(pref == str(m or "").strip().lower() for pref in _WD_MODEL_ORDER)
+            for m, _k, _i in (pairs or ())
+        )
+        if not has_non_lite_flash and not os.environ.get("PYTEST_CURRENT_TEST"):
+            cooldown_map = getattr(klippingsa_gemini_pool, "_COOLDOWN_MODEL_KEY", None)
+            get_active_fn = getattr(klippingsa_gemini_pool, "get_active_api_keys", None)
+            if isinstance(cooldown_map, dict) and callable(get_active_fn):
+                active_keys = get_active_fn() or []
+                now_wd = time.monotonic()
+                shortest_wait: float | None = None
+                for m_pref in _WD_MODEL_ORDER:
+                    for k_chk in active_keys:
+                        u_chk = float(cooldown_map.get((m_pref, k_chk), 0.0) or 0.0)
+                        rem = u_chk - now_wd
+                        if 0.0 < rem <= 25.0 and (shortest_wait is None or rem < shortest_wait):
+                            shortest_wait = rem
+                if shortest_wait is not None:
+                    time.sleep(min(22.0, shortest_wait + 0.5))
+                    pairs = klippingsa_gemini_pool.iter_active_pairs()
+
         if not pairs:
             return {
                 "passed": False,
@@ -297,15 +492,6 @@ def audit_rendered_long_video(
                 "summary": "No active Gemini pool keys available for external watchdog audit.",
                 "model_used": None,
             }
-
-        _WD_MODEL_ORDER = (
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
-            "gemini-3-flash-preview",
-            "gemini-2.5-flash",
-        )
 
         def _wd_pair_rank(row: tuple[str, str, int]) -> tuple[int, int]:
             m_low = str(row[0] or "").strip().lower()
@@ -480,6 +666,23 @@ def audit_rendered_long_video(
         raw_lrules = parsed_resp.get("learned_editorial_rules")
         learned_rules = [str(x).strip() for x in raw_lrules if str(x or "").strip()] if isinstance(raw_lrules, list) else []
 
+        pre_qa = run_deterministic_pre_watchdog_qa(
+            is_short=is_short_audit,
+            title=title,
+            topic_anchor=topic_anchor,
+            transcript_text=transcript_text,
+            cards_meta=cards_meta,
+            short_framing=short_framing,
+        )
+        if not pre_qa["passed"]:
+            if pre_qa["has_wrong_entity_or_bad_receipt"]:
+                has_wrong_entity = True
+            if pre_qa["has_truncated_ui_or_text_collision"]:
+                has_ui_collision = True
+            if pre_qa["has_bad_attribution_or_tone_mismatch"]:
+                has_bad_attr_tone = True
+            approved = False
+
         failure_codes: list[str] = []
         if has_copy:
             failure_codes.append("WATCHDOG_COPYRIGHT_NETWORK_FOOTAGE")
@@ -519,6 +722,8 @@ def audit_rendered_long_video(
         if not approved and not failure_codes:
             failure_codes.append("WATCHDOG_NOT_APPROVED")
 
+        if repair_hint == "none" and not pre_qa["passed"] and pre_qa.get("repair_hint") != "none":
+            repair_hint = str(pre_qa["repair_hint"])
         if repair_hint == "none" and failure_codes:
             if has_wrong_entity or (raw_rq is not None and receipts_score < 6):
                 repair_hint = "drop_bad_receipts_and_rerender"
@@ -527,6 +732,7 @@ def audit_rendered_long_video(
             elif has_ui_collision:
                 repair_hint = "strip_inserts_and_rerender"
 
+        merged_findings = list(pre_qa.get("findings") or []) + list(parsed_resp.get("findings") or [])
         passed = bool(approved and score >= min_score and (raw_rq is None or receipts_score >= 6) and not failure_codes)
         return {
             "passed": passed,
@@ -554,7 +760,7 @@ def audit_rendered_long_video(
             "learned_asr_corrections": learned_asr,
             "learned_editorial_rules": learned_rules,
             "failure_codes": failure_codes,
-            "findings": list(parsed_resp.get("findings") or [])[:8],
+            "findings": merged_findings[:8],
             "summary": str(parsed_resp.get("summary") or "")[:240],
             "model_used": used_model,
         }
@@ -706,6 +912,9 @@ def audit_rendered_short_video(
     source_title: str = "",
     temp_dir: Path | None = None,
     avoid_key: str | None = None,
+    topic_anchor: str = "",
+    transcript_text: str = "",
+    short_framing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Audit a rendered 9:16 Short via the external Gemini watchdog for commercial music, minor/ad suitability, and YPP risk."""
     res = audit_rendered_long_video(
@@ -717,6 +926,9 @@ def audit_rendered_short_video(
         distinct_source_count=1,
         temp_dir=temp_dir,
         avoid_key=avoid_key,
+        topic_anchor=topic_anchor,
+        transcript_text=transcript_text,
+        short_framing=short_framing,
     )
     if res.get("failure_codes") == ["WATCHDOG_AUDIT_UNAVAILABLE"]:
         return res
