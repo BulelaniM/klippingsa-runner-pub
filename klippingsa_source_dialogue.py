@@ -906,6 +906,7 @@ def proofread_sa_transcript_words(
     topic: str = "",
     api_key: str = "",
     gemini_fn=None,
+    extra_asr_corrections: dict[str, str] | None = None,
 ) -> int:
     """Single-call $0 Gemini SA slang/isiZulu/proper-noun subtitle proofread pass (in-place, preserves timestamps)."""
     import json
@@ -948,6 +949,27 @@ def proofread_sa_transcript_words(
             fixes += 1
             return True
         return False
+
+    # Deterministic learned whole-word ASR corrections (applied before built-in & Gemini rules)
+    extra_map: dict[str, str] = {}
+    if isinstance(extra_asr_corrections, dict):
+        for raw_k, raw_v in extra_asr_corrections.items():
+            k_cf = re.sub(r"^[^\w*]+|[^\w*]+$", "", str(raw_k or "").strip()).casefold()
+            v_cln = re.sub(r"\s+", " ", str(raw_v or "").strip())
+            if k_cf and v_cln and k_cf != v_cln.casefold():
+                extra_map[k_cf] = v_cln
+    if extra_map:
+        for i, row in enumerate(words):
+            old = str(row.get("word") or row.get("text") or "").strip()
+            if not old:
+                continue
+            core = re.sub(r"^[^\w*]+|[^\w*]+$", "", old)
+            core_low = core.casefold()
+            if core_low in extra_map:
+                _apply_tok(i, extra_map[core_low])
+            elif core_low.endswith(("'s", "’s")) and core_low[:-2] in extra_map:
+                poss_sfx = core[-2:]
+                _apply_tok(i, f"{extra_map[core_low[:-2]]}{poss_sfx}")
 
     # Deterministic baseline SA spelling & homophone guardrails
     title_low = f"{title} {topic}".casefold()

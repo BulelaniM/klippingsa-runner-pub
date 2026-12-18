@@ -1678,8 +1678,10 @@ def _apply_sa_slang_proofread_and_sync(
     vid: str,
     api_key: str = "",
     gemini_fn=None,
+    extra_asr_corrections: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Run SA slang proofreading on the selected passage slice and sync transcript JSON + passage fields."""
+    import inspect
     from klippingsa_source_dialogue import proofread_sa_transcript_words
 
     p_s_pr = float(passage["start"])
@@ -1691,13 +1693,15 @@ def _apply_sa_slang_proofread_and_sync(
         and float(w_obj.get("start", 0.0)) <= p_e_pr + 0.1
     ]
     pr_slice = [dict(raw_words_all[idx_w]) for idx_w in pr_idxs]
-    pr_fixes = proofread_sa_transcript_words(
-        pr_slice,
-        title=str(passage.get("video_title") or src_entry.get("public_title") or ""),
-        topic=str(passage.get("topic_anchor") or ""),
-        api_key=api_key,
-        gemini_fn=gemini_fn,
-    )
+    pr_kw: dict[str, Any] = {
+        "title": str(passage.get("video_title") or src_entry.get("public_title") or ""),
+        "topic": str(passage.get("topic_anchor") or ""),
+        "api_key": api_key,
+        "gemini_fn": gemini_fn,
+    }
+    if extra_asr_corrections and "extra_asr_corrections" in inspect.signature(proofread_sa_transcript_words).parameters:
+        pr_kw["extra_asr_corrections"] = dict(extra_asr_corrections)
+    pr_fixes = proofread_sa_transcript_words(pr_slice, **pr_kw)
     if pr_fixes > 0:
         for idx_w, fixed_w in zip(pr_idxs, pr_slice):
             tok_fixed = str(fixed_w.get("word") or fixed_w.get("text") or "").strip()
@@ -1771,8 +1775,11 @@ _SA_TTS_LEXICON: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def _apply_sa_pronunciation_lexicon(text: str) -> str:
-    """Apply SA phonetic respellings and punctuation/contraction cleanup strictly for Lwazi TTS input."""
+def _apply_sa_pronunciation_lexicon(
+    text: str,
+    extra_pronunciations: dict[str, str] | None = None,
+) -> str:
+    """Apply SA phonetic respellings (static + learned) and punctuation cleanup strictly for Lwazi TTS input."""
     spoken = str(text or "")
     if not spoken.strip():
         return ""
@@ -1788,6 +1795,17 @@ def _apply_sa_pronunciation_lexicon(text: str) -> str:
     )
     spoken = re.sub(r"\bA\.?I\.?\b", "A I", spoken)
     spoken = re.sub(r"\s+", " ", spoken).strip()
+    if isinstance(extra_pronunciations, dict):
+        for raw_term, raw_phon in sorted(
+            extra_pronunciations.items(),
+            key=lambda kv: len(str(kv[0] or "")),
+            reverse=True,
+        ):
+            term_s = re.sub(r"\s+", " ", str(raw_term or "")).strip()
+            phon_s = re.sub(r"\s+", " ", str(raw_phon or "")).strip()
+            if not term_s or not phon_s:
+                continue
+            spoken = re.sub(rf"\b{re.escape(term_s)}\b", phon_s, spoken, flags=re.I)
     for pat, repl in _SA_TTS_LEXICON:
         spoken = pat.sub(repl, spoken)
     return re.sub(r"\s{2,}", " ", spoken).strip()
@@ -1806,6 +1824,8 @@ def _synthesize_lwazi_voice_wav(
     api_key: str = "",
     total_chars_before: int = 0,
     vc_generate_fn=None,
+    extra_pronunciations: dict[str, str] | None = None,
+    force_resynthesize: bool = False,
 ) -> tuple[Path, str, Path, str, dict[str, Any], float] | None:
     """Synthesize Lwazi's host narration via $0 Gemini/Edge guide + cached ChatterboxVC + tight pacing."""
     import asyncio
@@ -1816,19 +1836,25 @@ def _synthesize_lwazi_voice_wav(
     nar_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     txt_sha = hashlib.sha256(text_line.encode("utf-8")).hexdigest()
-    wav_path = nar_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.lwazi.wav"
+    spoken_tts = _apply_sa_pronunciation_lexicon(text_line, extra_pronunciations=extra_pronunciations)
+    spoken_sha = hashlib.sha256(spoken_tts.encode("utf-8")).hexdigest()[:8]
+    wav_tag = f"{vid}_{role_tag}_{txt_sha[:10]}" if not extra_pronunciations else f"{vid}_{role_tag}_{txt_sha[:8]}_{spoken_sha[:6]}"
+    wav_path = nar_dir / f"{wav_tag}.lwazi.wav"
     rec_path = wav_path.with_suffix(".receipt.json")
-    if wav_path.is_file() and rec_path.is_file():
+    if not force_resynthesize and wav_path.is_file() and rec_path.is_file():
         try:
             rec_ex = json.loads(rec_path.read_text("utf-8"))
-            if rec_ex.get("status") == "PASS" and rec_ex.get("text_sha256") == txt_sha:
+            if (
+                rec_ex.get("status") == "PASS"
+                and rec_ex.get("text_sha256") == txt_sha
+                and rec_ex.get("spoken_tts", spoken_tts) == spoken_tts
+            ):
                 dur_ex = float(rec_ex.get("duration_seconds") or 6.0)
                 return wav_path, base._file_sha(wav_path), rec_path, base._file_sha(rec_path), rec_ex, dur_ex
         except Exception:
             pass
 
-    spoken_tts = _apply_sa_pronunciation_lexicon(text_line)
-    guide_wav = tmp_dir / f"{vid}_{role_tag}_{txt_sha[:10]}.guide.wav"
+    guide_wav = tmp_dir / f"{wav_tag}.guide.wav"
     stage1_engine = ""
 
     # Stage 1 Tier-1: $0 Gemini 2.5 Flash Preview TTS (Orus) -> conversational Joburg cadence
@@ -1972,6 +1998,7 @@ def _synthesize_lwazi_voice_wav(
             "voice": "en-ZA-LeahNeural" if (lwazi_ref or vc_generate_fn is not None) else "en-ZA-LukeNeural",
             "text_sha256": txt_sha,
             "source_text_sha256": txt_sha,
+            "spoken_tts": spoken_tts,
             "wav_sha256": wav_sha,
             "output_sha256": wav_sha,
             "output_path": str(wav_path),
@@ -1993,6 +2020,7 @@ def _synthesize_lwazi_voice_wav(
             "voice": "lwazi" if final_engine == "lwazi_vc" else "Orus",
             "text_sha256": txt_sha,
             "source_text_sha256": txt_sha,
+            "spoken_tts": spoken_tts,
             "wav_sha256": wav_sha,
             "output_sha256": wav_sha,
             "output_path": str(wav_path),
@@ -2356,6 +2384,7 @@ def _generate_four_bridge_scripts_and_tone(
     api_key: str = "",
     gemini_fn=None,
     investigative_dossier: dict[str, Any] | None = None,
+    learned_rules: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate 4 tone-accurate investigative Lwazi commentary bridges + accurate title + chapter labels in 1 Gemini JSON call."""
     clean_pub = re.sub(r"\s+", " ", str(publisher or "this podcast")).strip()[:40]
@@ -2403,6 +2432,13 @@ def _generate_four_bridge_scripts_and_tone(
             if dossier_lines
             else "\n"
         )
+        learned_block = (
+            "\n\nLEARNED EDITORIAL RULES (from prior watchdog & viewer critiques — MUST FOLLOW):\n"
+            + "\n".join(f"- {str(r).strip()}" for r in (learned_rules or [])[:8] if str(r or "").strip())
+            + "\n"
+            if learned_rules
+            else ""
+        )
         prompt = (
             "You are Lwazi, the sharp, conversational Johannesburg South African entertainment journalist & investigative host of KlippingSA.\n"
             f"Source Show: {clean_pub}\nSource Title: {str(source_title or '')[:120]}\n"
@@ -2421,6 +2457,7 @@ def _generate_four_bridge_scripts_and_tone(
             "'The guy makes it clear...', 'LOVE RELATIONSHIPS ARE TOUGH', 'That wraps the...', or 'weigh both sides'. Sound like Lwazi talking straight to SA YouTube viewers!\n\n"
             + act_snips
             + dossier_block
+            + learned_block
         )
         schema = {
             "type": "object",
@@ -2891,6 +2928,8 @@ def _synthesize_four_bridge_segments(
     ffmpeg_bin: str = "ffmpeg",
     api_key: str = "",
     vc_generate_fn=None,
+    extra_pronunciations: dict[str, str] | None = None,
+    force_resynthesize: bool = False,
 ) -> list[dict[str, Any]]:
     """Synthesize $0 Lwazi (Gemini/Edge + ChatterboxVC + tight pacing) 4 commentary bridges + 16:9 cards."""
     if os.environ.get("SA_BOT_KLIPPINGSA_SINGLE_CLIP_BRIDGE", "1") != "1" or not acts:
@@ -2930,6 +2969,8 @@ def _synthesize_four_bridge_segments(
                 api_key=api_key,
                 total_chars_before=total_chars,
                 vc_generate_fn=vc_generate_fn,
+                extra_pronunciations=extra_pronunciations,
+                force_resynthesize=force_resynthesize,
             )
             if synth is None:
                 return []
@@ -5895,6 +5936,259 @@ def _select_auto_story_candidates(
     return ranked_bundles + list(single_cands)
 
 
+_LONG_REPAIRABLE_CODES = frozenset({
+    "WATCHDOG_WRONG_ENTITY_OR_RECEIPT",
+    "WATCHDOG_TTS_MISPRONUNCIATION_OR_BAD_CROP",
+    "WATCHDOG_UI_TRUNCATION_OR_COLLISION",
+})
+_LONG_REPAIR_HINTS = frozenset({
+    "drop_bad_receipts_and_rerender",
+    "resynthesize_tts_and_rerender",
+    "strip_inserts_and_rerender",
+})
+
+
+def _merge_learned_rules(*rule_lists: list[str] | None) -> list[str]:
+    """Deduplicate and merge editorial rule strings preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for lst in rule_lists:
+        for item in (lst or []):
+            clean = re.sub(r"\s+", " ", str(item or "")).strip()
+            if not clean:
+                continue
+            key = clean.casefold()
+            if key not in seen:
+                seen.add(key)
+                out.append(clean)
+    return out
+
+
+def _is_long_wd_repairable(wd_res: dict[str, Any]) -> bool:
+    """Return True when a failing watchdog result can be autonomously repaired in 1 retry."""
+    if not isinstance(wd_res, dict) or wd_res.get("passed"):
+        return False
+    hint = str(wd_res.get("repair_hint") or "none").strip()
+    if hint == "reject_clip":
+        return False
+    codes = {str(c or "").strip() for c in (wd_res.get("failure_codes") or []) if str(c or "").strip()}
+    return bool(codes & _LONG_REPAIRABLE_CODES) or hint in _LONG_REPAIR_HINTS
+
+
+def _filter_manifest_by_self_learning(
+    manifest: dict[str, Any],
+    *,
+    sl_mem: dict[str, Any],
+    wd_res: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a deep-copied manifest stripped of learned entity mismatches and flagged overlays."""
+    import copy
+
+    repaired = copy.deepcopy(manifest)
+    codes = {str(c or "").strip() for c in (wd_res.get("failure_codes") or []) if str(c or "").strip()}
+    hint = str(wd_res.get("repair_hint") or "none").strip()
+    entity_mismatches = sl_mem.get("entity_mismatches") if isinstance(sl_mem, dict) else {}
+    if not isinstance(entity_mismatches, dict):
+        entity_mismatches = {}
+
+    def _matches_learned_mismatch(item: dict[str, Any]) -> bool:
+        if not isinstance(item, dict) or not entity_mismatches:
+            return False
+        lbl_blob = " ".join(
+            str(item.get(k) or "")
+            for k in ("display_label", "label", "subject", "author", "entity", "query")
+        ).casefold()
+        full_blob = " ".join(
+            str(item.get(k) or "")
+            for k in (
+                "display_label", "label", "subject", "author", "entity", "query",
+                "source_title", "reason", "extract", "text", "snippet", "title", "url",
+            )
+        ).casefold()
+        for ent_key, banned_terms in entity_mismatches.items():
+            ent_l = str(ent_key or "").strip().casefold()
+            if not ent_l:
+                continue
+            if ent_l in lbl_blob or ent_l in full_blob:
+                for bt in (banned_terms or []):
+                    bt_l = str(bt or "").strip().casefold()
+                    if bt_l and bt_l in full_blob:
+                        return True
+        return False
+
+    drop_receipts = "WATCHDOG_WRONG_ENTITY_OR_RECEIPT" in codes or hint == "drop_bad_receipts_and_rerender"
+    strip_ui = "WATCHDOG_UI_TRUNCATION_OR_COLLISION" in codes or hint == "strip_inserts_and_rerender"
+
+    orig_vr = list(repaired.get("video_receipts") or [])
+    orig_co = list(repaired.get("verified_person_cutouts") or [])
+    orig_sc = list(repaired.get("verified_social_cards") or [])
+
+    kept_vr = [r for r in orig_vr if not _matches_learned_mismatch(r)]
+    kept_co = [c for c in orig_co if not _matches_learned_mismatch(c)]
+    kept_sc = [s for s in orig_sc if not _matches_learned_mismatch(s)]
+
+    removed_by_mem = (len(kept_vr) < len(orig_vr)) or (len(kept_co) < len(orig_co)) or (len(kept_sc) < len(orig_sc))
+    if drop_receipts and not removed_by_mem:
+        kept_vr = []
+        kept_co = []
+    if strip_ui:
+        kept_sc = []
+
+    repaired["video_receipts"] = kept_vr
+    repaired["verified_person_cutouts"] = kept_co
+    repaired["verified_social_cards"] = kept_sc
+
+    projs = repaired.get("projects") or []
+    if projs and isinstance(projs[0], dict):
+        proj0 = projs[0]
+        if isinstance(proj0.get("thumbnail_verified_subjects"), list):
+            kept_subs = [sub for sub in proj0["thumbnail_verified_subjects"] if not _matches_learned_mismatch(sub)]
+            if drop_receipts and len(kept_subs) == len(proj0["thumbnail_verified_subjects"]) and not removed_by_mem:
+                kept_subs = []
+            if kept_subs:
+                proj0["thumbnail_verified_subjects"] = kept_subs
+            else:
+                proj0.pop("thumbnail_verified_subjects", None)
+                proj0.pop("thumbnail_target", None)
+
+    if isinstance(repaired.get("editorial_brief"), dict):
+        eb = repaired["editorial_brief"]
+        eb["receipts"] = kept_vr
+        eb["cutouts"] = kept_co
+        eb["social_cards"] = kept_sc
+    return repaired
+
+
+def _attempt_long_self_repair(
+    *,
+    vid: str,
+    wd_res: dict[str, Any],
+    manifest: dict[str, Any],
+    run_cfg: dict[str, Any],
+    state_dir: Path,
+    nd_mod,
+    render_fn,
+    audit_fn,
+    title: str,
+    publisher: str,
+    source_titles: list[str],
+    story_mode_val: str,
+    distinct_source_count: int,
+    temp_dir: Path,
+    min_av_score: float = 70.0,
+    tts_resynth_ctx: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """Run max-1 autonomous self-repair render + watchdog re-audit when repairable defects fire."""
+    sl_mem = (
+        nd_mod.load_self_learning_memory(state_dir)
+        if hasattr(nd_mod, "load_self_learning_memory")
+        else {}
+    )
+    if not _is_long_wd_repairable(wd_res):
+        return wd_res, sl_mem, None
+
+    repaired_manifest = _filter_manifest_by_self_learning(manifest, sl_mem=sl_mem, wd_res=wd_res)
+    codes = {str(c or "").strip() for c in (wd_res.get("failure_codes") or []) if str(c or "").strip()}
+    hint = str(wd_res.get("repair_hint") or "none").strip()
+
+    if (
+        ("WATCHDOG_TTS_MISPRONUNCIATION_OR_BAD_CROP" in codes or hint == "resynthesize_tts_and_rerender")
+        and isinstance(tts_resynth_ctx, dict)
+        and tts_resynth_ctx.get("story_mode") == "single_clip"
+        and len(tts_resynth_ctx.get("split_acts") or []) == 3
+        and len((tts_resynth_ctx.get("tone_pkg") or {}).get("bridges") or []) == 4
+    ):
+        new_pron = sl_mem.get("tts_pronunciations") if isinstance(sl_mem, dict) else None
+        new_bridges = _synthesize_four_bridge_segments(
+            vid=vid,
+            publisher=publisher,
+            topic_anchor=str(tts_resynth_ctx.get("topic_anchor") or title),
+            source_sha256=str(tts_resynth_ctx.get("source_sha256") or ""),
+            acts=tts_resynth_ctx["split_acts"],
+            bridges_spec=tts_resynth_ctx["tone_pkg"]["bridges"],
+            raw_words_all=tts_resynth_ctx["raw_words_all"],
+            storage=tts_resynth_ctx["storage"],
+            api_key=str(tts_resynth_ctx.get("api_key") or ""),
+            extra_pronunciations=new_pron if isinstance(new_pron, dict) else None,
+            force_resynthesize=True,
+        )
+        if len(new_bridges) == 4:
+            pub_date = tts_resynth_ctx.get("published") or ""
+            for br in new_bridges:
+                br["published"] = pub_date
+            projs = repaired_manifest.get("projects") or []
+            if projs and isinstance(projs[0], dict):
+                act_rows = [
+                    s for s in (projs[0].get("segments") or [])
+                    if isinstance(s, dict) and not s.get("narration_path")
+                ]
+                if len(act_rows) == 3:
+                    projs[0]["segments"] = [
+                        new_bridges[0],
+                        act_rows[0],
+                        new_bridges[1],
+                        act_rows[1],
+                        new_bridges[2],
+                        act_rows[2],
+                        new_bridges[3],
+                    ]
+
+    rep_res = render_fn(APP_ROOT, manifest=repaired_manifest, config=run_cfg) or {}
+    rep_rendered = rep_res.get("rendered") or []
+    rep_thumb = rep_res.get("thumbnail") or {}
+    rep_qr = rep_res.get("quality_review") or {}
+    rep_qr0 = (rep_qr.get("media") or [{}])[0] if isinstance(rep_qr.get("media"), list) and rep_qr.get("media") else {}
+    rep_mm = rep_qr0.get("multimodal_review") or {}
+    rep_av_score = rep_mm.get("total")
+    if (
+        not rep_rendered
+        or rep_res.get("production_ready") is not True
+        or rep_thumb.get("status") == "HOLD"
+        or not rep_thumb.get("path")
+        or float(rep_av_score or 0) < min_av_score
+    ):
+        fail_wd = {
+            **wd_res,
+            "passed": False,
+            "failure_codes": list(wd_res.get("failure_codes") or []) + ["SELF_REPAIR_RENDER_FAILED"],
+        }
+        if hasattr(nd_mod, "ingest_watchdog_learning"):
+            sl_mem = nd_mod.ingest_watchdog_learning(state_dir, fail_wd, kind="long", vid=vid, auto_repaired=True)
+        print(
+            f"[long-self-repair] vid={vid} passed=False score={rep_av_score} stage=render_or_av",
+            flush=True,
+        )
+        return fail_wd, sl_mem, None
+
+    rep_media_path = Path(rep_rendered[0]["path"])
+    rep_wd = audit_fn(
+        rep_media_path,
+        title=title,
+        publisher=publisher,
+        source_titles=source_titles,
+        story_mode=story_mode_val,
+        distinct_source_count=distinct_source_count,
+        temp_dir=temp_dir,
+    )
+    print(
+        f"[long-self-repair] vid={vid} passed={rep_wd.get('passed')} score={rep_wd.get('watchability_score')} "
+        f"codes={rep_wd.get('failure_codes')}",
+        flush=True,
+    )
+    if hasattr(nd_mod, "ingest_watchdog_learning"):
+        sl_mem = nd_mod.ingest_watchdog_learning(state_dir, rep_wd, kind="long", vid=vid, auto_repaired=True)
+    return rep_wd, sl_mem, {
+        "res": rep_res,
+        "rendered": rep_rendered,
+        "media_path": rep_media_path,
+        "media_sha": str(rep_rendered[0].get("sha256") or ""),
+        "thumb_path": Path(rep_thumb["path"]) if isinstance(rep_thumb.get("path"), str) else None,
+        "av_score": rep_av_score,
+        "mm": rep_mm,
+        "manifest": repaired_manifest,
+    }
+
+
 def execute_long_cloud_cycle(
     *,
     seed_video_id: str | None = None,
@@ -5942,22 +6236,41 @@ def execute_long_cloud_cycle(
     clipped_dna = nd.study_clipped_sa_channel(yt, state_dir, api_key=gem_key_boot)
     yt_sync_res = nd.sync_youtube_performance_rewards(yt, CHANNEL_ID, state_dir, dna=clipped_dna)
     director = nd.KlippingSANeuralDirector(state_dir, dna=clipped_dna)
-    learned_rules = nd.get_learned_editorial_rules(state_dir)
+    sl_mem: dict[str, Any] = (
+        nd.load_self_learning_memory(state_dir)
+        if hasattr(nd, "load_self_learning_memory")
+        else {}
+    )
+    comment_sync_res: dict[str, Any] = (
+        nd.sync_live_comment_critiques(yt, CHANNEL_ID, state_dir, api_key=gem_key_boot)
+        if hasattr(nd, "sync_live_comment_critiques")
+        else {"checked_videos": 0, "critique_comments": 0, "rules_added": 0}
+    )
+    if int((comment_sync_res or {}).get("rules_added") or 0) > 0 and hasattr(nd, "load_self_learning_memory"):
+        sl_mem = nd.load_self_learning_memory(state_dir)
+    learned_rules = _merge_learned_rules(
+        nd.get_learned_editorial_rules(state_dir),
+        sl_mem.get("editorial_rules") if isinstance(sl_mem, dict) else [],
+    )
+    learned_lessons: list[str] = list(learned_rules)
     neural_summary: dict[str, Any] = {
         "clipped_sa_dna_samples": int(clipped_dna.get("sample_count") or 0),
         "clipped_sa_median_dur_s": clipped_dna.get("median_duration_s"),
         "clipped_sa_median_vel": clipped_dna.get("median_views_per_hour"),
         "yt_rewards_synced": yt_sync_res,
+        "comment_critiques_synced": comment_sync_res,
         "director_episodes": director.editorial_mlp.episodes,
         "learned_rules_count": len(learned_rules),
     }
     print(
         f"[neural-director] init episodes={director.editorial_mlp.episodes} dna_samples={clipped_dna.get('sample_count')} "
-        f"med_dur={clipped_dna.get('median_duration_s')}s yt_synced={yt_sync_res.get('updated', 0)} rules={len(learned_rules)}",
+        f"med_dur={clipped_dna.get('median_duration_s')}s yt_synced={yt_sync_res.get('updated', 0)} "
+        f"comments_rules={comment_sync_res.get('rules_added', 0)} rules={len(learned_rules)}",
         flush=True,
     )
 
-    if not dry_run and not seed_video_id:
+    ignore_cooldown = os.environ.get("KLIPPINGSA_IGNORE_COOLDOWN") == "1"
+    if not dry_run and not seed_video_id and not ignore_cooldown:
         hours_since = _hours_since_last_public_long(yt, ch_item)
         if hours_since is not None and hours_since < 6.0:
             print(f"[cloud-long] cooldown_skip hours_since_last_public_long={hours_since:.2f} (< 6.0h)", flush=True)
@@ -6413,6 +6726,7 @@ def execute_long_cloud_cycle(
                         raw_words_all,
                         vid=vid,
                         api_key=gem_key_boot,
+                        extra_asr_corrections=(sl_mem.get("asr_corrections") if isinstance(sl_mem, dict) else None),
                     )
                     if pr_fixes > 0:
                         raw_words_all = _extract_word_list(Path(src_entry["transcript_path"]))
@@ -6938,6 +7252,7 @@ def execute_long_cloud_cycle(
                     )
                 except Exception as v2_exc:
                     print(f"[v2_receipts] warn vid={vid} err={type(v2_exc).__name__}: {str(v2_exc)[:180]}", flush=True)
+            tone_pkg: dict[str, Any] = {}
             if cand_story_mode == "single_clip":
                 tone_pkg = _generate_four_bridge_scripts_and_tone(
                     split_acts if split_acts else [{"act_idx": 1, "start": passage["start"], "end": passage["end"], "duration": float(passage["end"]) - float(passage["start"]), "text": passage["text"]}],
@@ -6947,6 +7262,7 @@ def execute_long_cloud_cycle(
                     video_title=passage["video_title"],
                     api_key=gem_key_boot,
                     investigative_dossier=investigative_dossier or None,
+                    learned_rules=learned_rules,
                 )
                 if tone_pkg.get("tone_accurate_title"):
                     passage["video_title"] = tone_pkg["tone_accurate_title"]
@@ -6963,6 +7279,7 @@ def execute_long_cloud_cycle(
                         raw_words_all=raw_words_all,
                         storage=storage,
                         api_key=gem_key_boot,
+                        extra_pronunciations=(sl_mem.get("tts_pronunciations") if isinstance(sl_mem, dict) else None),
                     )
                     if len(four_bridges) == 4:
                         for br in four_bridges:
@@ -7389,10 +7706,67 @@ def execute_long_cloud_cycle(
             )
             print(
                 f"[external-watchdog] vid={vid} passed={wd_res.get('passed')} "
-                f"score={wd_res.get('watchability_score')} model={wd_res.get('model_used')} "
+                f"score={wd_res.get('watchability_score')} receipts={wd_res.get('receipts_quality_score')} "
+                f"repair_hint={wd_res.get('repair_hint')} model={wd_res.get('model_used')} "
                 f"codes={wd_res.get('failure_codes')} summary={str(wd_res.get('summary') or '')!r}",
                 flush=True,
             )
+            if hasattr(nd, "ingest_watchdog_learning"):
+                sl_mem = nd.ingest_watchdog_learning(state_dir, wd_res, kind="long", vid=vid, auto_repaired=False)
+                learned_rules = _merge_learned_rules(
+                    learned_rules,
+                    sl_mem.get("editorial_rules") if isinstance(sl_mem, dict) else [],
+                )
+                learned_lessons = list(learned_rules)
+            if not wd_res.get("passed") and _is_long_wd_repairable(wd_res):
+                tts_ctx = (
+                    {
+                        "story_mode": cand_story_mode,
+                        "split_acts": split_acts,
+                        "tone_pkg": tone_pkg,
+                        "topic_anchor": passage.get("topic_anchor") or passage["video_title"],
+                        "source_sha256": src_entry.get("media_sha256") or "",
+                        "raw_words_all": raw_words_all,
+                        "storage": storage,
+                        "api_key": gem_key_boot,
+                        "published": src_entry.get("published") or "",
+                    }
+                    if cand_story_mode == "single_clip"
+                    else None
+                )
+                wd_res, sl_mem, rep_out = _attempt_long_self_repair(
+                    vid=vid,
+                    wd_res=wd_res,
+                    manifest=manifest,
+                    run_cfg=run_cfg,
+                    state_dir=state_dir,
+                    nd_mod=nd,
+                    render_fn=story_first.run,
+                    audit_fn=klippingsa_external_watchdog.audit_rendered_long_video,
+                    title=passage["video_title"],
+                    publisher=display_publisher,
+                    source_titles=wd_src_titles,
+                    story_mode_val=cand_story_mode,
+                    distinct_source_count=max(1, len(distinct_source_ids)),
+                    temp_dir=storage.temp_dir,
+                    min_av_score=min_av_score,
+                    tts_resynth_ctx=tts_ctx,
+                )
+                learned_rules = _merge_learned_rules(
+                    learned_rules,
+                    sl_mem.get("editorial_rules") if isinstance(sl_mem, dict) else [],
+                )
+                learned_lessons = list(learned_rules)
+                if rep_out is not None:
+                    res = rep_out["res"]
+                    rendered = rep_out["rendered"]
+                    media_path = rep_out["media_path"]
+                    media_sha = rep_out["media_sha"]
+                    thumb_path = rep_out["thumb_path"]
+                    av_score = rep_out["av_score"]
+                    manifest = rep_out["manifest"]
+                    if thumb_path and thumb_path.is_file():
+                        shutil.copy2(thumb_path, persist / "state/latest_long_thumbnail.jpg")
             if not wd_res.get("passed"):
                 wd_codes = list(wd_res.get("failure_codes") or ["WATCHDOG_HOLD"])
                 wd_reason = ",".join(str(c) for c in wd_codes)

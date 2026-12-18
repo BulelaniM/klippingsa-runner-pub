@@ -1,0 +1,56 @@
+{
+  "schema": "KLIPPINGSA_SELF_LEARNING_MEMORY_V1",
+  "updated_at": "2026-12-18T00:00:00+00:00",
+  "entity_mismatches": {
+    "shabba": [
+      "shabba ranks",
+      "jamaican dancehall",
+      "kingston",
+      "reggae"
+    ],
+    "prince akeem": [
+      "prince kaybee",
+      "kabelo motsamai"
+    ],
+    "eddie murphy": [
+      "unknown man in yellow tie",
+      "charlie murphy"
+    ],
+    "sol": [
+      "chillers lager",
+      "namibia beer launch"
+    ]
+  },
+  "tts_pronunciations": {
+    "Shabba": "Shah-bah",
+    "Tyla": "Tie-lah",
+    "Sy'Rai": "Sigh-Rye",
+    "MacG": "Mac-Gee",
+    "Sol Phenduka": "Sol Pen-doo-kah",
+    "Sonwabile": "Son-wah-bee-leh",
+    "Maphorisa": "Mah-poh-ree-sah",
+    "Phori": "Poh-ree",
+    "Mzansi": "Em-zahn-zee",
+    "Ayanda": "Ah-yahn-dah",
+    "Bonita": "Boh-nee-tah"
+  },
+  "asr_corrections": {
+    "Shaba": "Shabba",
+    "Melisa": "Moet",
+    "we arise": "we realize"
+  },
+  "banned_callout_patterns": [
+    "what happened next",
+    "did you catch what",
+    "chillers lager",
+    "notice how the key claims"
+  ],
+  "editorial_rules": [
+    "Block ambiguous single-token SA nicknames (shabba, sol, ghost, zille, yanda, mohau, seemo, bonita) from unpaired Wikipedia image search.",
+    "Require press snippets and investigative callouts to share entity and topic keywords with topic_anchor/transcript and ban circular questions.",
+    "Strip unsupported emojis before Pillow draw.text() and place Tweet cards away from busy embedded-tweet halves.",
+    "Suppress hallucinated Account Verified badges and unverified stock protest inserts.",
+    "Finish Analyst Desk commentary cards cleanly on full sentences with automatic font step-down."
+  ],
+  "audit_history": []
+}

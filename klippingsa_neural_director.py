@@ -1124,3 +1124,386 @@ def sync_youtube_performance_rewards(
         return {"updated": updated, "checked": len(vids)}
     except Exception:
         return {"updated": 0, "checked": 0}
+
+
+_SL_MEMORY_SCHEMA = "KLIPPINGSA_SELF_LEARNING_MEMORY_V1"
+_SEEDED_SL_MEMORY_PATH = APP_ROOT / "styles" / "klippingsa" / "klippingsa_self_learning_memory.json"
+
+
+def _empty_sl_memory() -> dict[str, Any]:
+    return {
+        "schema": _SL_MEMORY_SCHEMA,
+        "updated_at": "",
+        "entity_mismatches": {},
+        "tts_pronunciations": {},
+        "asr_corrections": {},
+        "banned_callout_patterns": [],
+        "editorial_rules": [],
+        "audit_history": [],
+    }
+
+
+def _merge_sl_memories(base: dict[str, Any], overlay: dict[str, Any] | None) -> dict[str, Any]:
+    out = _empty_sl_memory()
+    for src in (base or {}, overlay or {}):
+        if not isinstance(src, dict):
+            continue
+        em_src = src.get("entity_mismatches")
+        if isinstance(em_src, dict):
+            for ent_k, vals in em_src.items():
+                ek = re.sub(r"\s+", " ", str(ent_k or "")).strip().casefold()
+                if not ek:
+                    continue
+                cur_list = out["entity_mismatches"].setdefault(ek, [])
+                seq = vals if isinstance(vals, list) else [vals]
+                for item in seq:
+                    v_low = re.sub(r"\s+", " ", str(item or "")).strip().casefold()
+                    if v_low and v_low not in cur_list:
+                        cur_list.append(v_low)
+        for map_key in ("tts_pronunciations", "asr_corrections"):
+            mp = src.get(map_key)
+            if isinstance(mp, dict):
+                for k, v in mp.items():
+                    ks = re.sub(r"\s+", " ", str(k or "")).strip()
+                    vs = re.sub(r"\s+", " ", str(v or "")).strip()
+                    if ks and vs:
+                        out[map_key][ks] = vs
+        for list_key in ("banned_callout_patterns", "editorial_rules"):
+            raw_l = src.get(list_key)
+            if isinstance(raw_l, list):
+                seen_norm = {re.sub(r"\W+", "", x.casefold())[:72] for x in out[list_key]}
+                for item in raw_l:
+                    s_val = re.sub(r"\s+", " ", str(item or "")).strip()
+                    if not s_val:
+                        continue
+                    norm = re.sub(r"\W+", "", s_val.casefold())[:72]
+                    if norm and norm not in seen_norm:
+                        seen_norm.add(norm)
+                        out[list_key].append(s_val)
+        hist = src.get("audit_history")
+        if isinstance(hist, list):
+            for row in hist:
+                if isinstance(row, dict):
+                    out["audit_history"].append(dict(row))
+        if src.get("updated_at"):
+            out["updated_at"] = str(src["updated_at"])
+        if src.get("last_comment_sync_at"):
+            out["last_comment_sync_at"] = str(src["last_comment_sync_at"])
+    out["editorial_rules"] = out["editorial_rules"][-24:]
+    out["banned_callout_patterns"] = out["banned_callout_patterns"][-30:]
+    out["audit_history"] = out["audit_history"][-30:]
+    return out
+
+
+def load_self_learning_memory(state_dir: Path | None = None) -> dict[str, Any]:
+    """Load seeded KLIPPINGSA_SELF_LEARNING_MEMORY_V1 merged with persisted state_dir overrides."""
+    seeded = _load_json_dict(_SEEDED_SL_MEMORY_PATH, default=_empty_sl_memory())
+    persisted: dict[str, Any] | None = None
+    if state_dir is not None:
+        p_path = Path(state_dir) / "klippingsa_self_learning_memory.json"
+        if p_path.is_file():
+            persisted = _load_json_dict(p_path, default={})
+    return _merge_sl_memories(seeded, persisted)
+
+
+def save_self_learning_memory(state_dir: Path, mem: dict[str, Any]) -> Path:
+    """Persist normalized self-learning memory cleanly under state_dir."""
+    sd_path = Path(state_dir)
+    sd_path.mkdir(parents=True, exist_ok=True)
+    normalized = _merge_sl_memories({}, mem)
+    normalized["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    out_path = sd_path / "klippingsa_self_learning_memory.json"
+    out_path.write_text(json.dumps(normalized, indent=2) + "\n", encoding="utf-8")
+    return out_path
+
+
+def _absorb_learned_pairs(target: dict[str, str], raw_pairs: Any) -> None:
+    if isinstance(raw_pairs, dict):
+        for k, v in raw_pairs.items():
+            ks = re.sub(r"\s+", " ", str(k or "")).strip()
+            vs = re.sub(r"\s+", " ", str(v or "")).strip()
+            if ks and vs:
+                target[ks] = vs
+    elif isinstance(raw_pairs, list):
+        for row in raw_pairs:
+            if isinstance(row, dict):
+                ks = re.sub(r"\s+", " ", str(row.get("wrong") or row.get("term") or row.get("from") or "")).strip()
+                vs = re.sub(r"\s+", " ", str(row.get("right") or row.get("pronunciation") or row.get("to") or "")).strip()
+                if ks and vs:
+                    target[ks] = vs
+            elif isinstance(row, str):
+                m = re.split(r"\s*(?:->|=>|=|:)\s*", row.strip(), maxsplit=1)
+                if len(m) == 2 and m[0] and m[1]:
+                    target[m[0].strip()] = m[1].strip()
+
+
+def ingest_watchdog_learning(
+    state_dir: Path,
+    wd_res: dict[str, Any],
+    *,
+    kind: str,
+    vid: str = "",
+    auto_repaired: bool = False,
+) -> dict[str, Any]:
+    """Ingest watchdog findings, entity mismatches, ASR/TTS fixes, and rules into persisted memory."""
+    sd_path = Path(state_dir)
+    mem = load_self_learning_memory(sd_path)
+    if not isinstance(wd_res, dict):
+        return mem
+
+    raw_em = wd_res.get("learned_entity_mismatches")
+    if isinstance(raw_em, dict):
+        for ent_k, bad_vals in raw_em.items():
+            ek = re.sub(r"\s+", " ", str(ent_k or "")).strip().casefold()
+            if not ek:
+                continue
+            cur = mem["entity_mismatches"].setdefault(ek, [])
+            seq = bad_vals if isinstance(bad_vals, list) else [bad_vals]
+            for b in seq:
+                bl = re.sub(r"\s+", " ", str(b or "")).strip().casefold()
+                if bl and bl not in cur:
+                    cur.append(bl)
+    elif isinstance(raw_em, list):
+        for item in raw_em:
+            if isinstance(item, dict):
+                ek = re.sub(r"\s+", " ", str(item.get("entity") or item.get("target") or "")).strip().casefold()
+                bl = re.sub(r"\s+", " ", str(item.get("wrong") or item.get("mismatch") or "")).strip().casefold()
+                if ek and bl:
+                    cur = mem["entity_mismatches"].setdefault(ek, [])
+                    if bl not in cur:
+                        cur.append(bl)
+            elif isinstance(item, str) and ":" in item:
+                ek, bl = item.split(":", 1)
+                ek_s, bl_s = ek.strip().casefold(), bl.strip().casefold()
+                if ek_s and bl_s:
+                    cur = mem["entity_mismatches"].setdefault(ek_s, [])
+                    if bl_s not in cur:
+                        cur.append(bl_s)
+
+    _absorb_learned_pairs(mem["tts_pronunciations"], wd_res.get("learned_pronunciations"))
+    _absorb_learned_pairs(mem["asr_corrections"], wd_res.get("learned_asr_corrections"))
+
+    seen_rules = {re.sub(r"\W+", "", r.casefold())[:72] for r in mem["editorial_rules"]}
+    new_rules: list[str] = []
+    for r in (wd_res.get("learned_editorial_rules") or []):
+        rs = re.sub(r"\s+", " ", str(r or "")).strip()[:160]
+        if rs:
+            new_rules.append(rs)
+    for code in (wd_res.get("failure_codes") or []):
+        cs = str(code or "").strip()
+        if cs and cs != "WATCHDOG_AUDIT_UNAVAILABLE":
+            new_rules.append(f"Prevent {cs}: {(wd_res.get('summary') or cs)[:110]}")
+    for rule_txt in new_rules:
+        rk = re.sub(r"\W+", "", rule_txt.casefold())[:72]
+        if rk and rk not in seen_rules:
+            seen_rules.add(rk)
+            mem["editorial_rules"].append(rule_txt)
+    mem["editorial_rules"] = mem["editorial_rules"][-24:]
+
+    for bp in (wd_res.get("banned_callout_patterns") or []):
+        bs = re.sub(r"\s+", " ", str(bp or "")).strip().casefold()
+        if bs and bs not in mem["banned_callout_patterns"]:
+            mem["banned_callout_patterns"].append(bs)
+    mem["banned_callout_patterns"] = mem["banned_callout_patterns"][-30:]
+
+    obs_lessons = [
+        {"severity": "high", "corrective_action": str((f.get("issue") if isinstance(f, dict) else f) or "")[:160]}
+        for f in (wd_res.get("findings") or [])
+        if str((f.get("issue") if isinstance(f, dict) else f) or "").strip()
+    ]
+    for lr in (wd_res.get("learned_editorial_rules") or []):
+        lrs = str(lr or "").strip()
+        if lrs:
+            obs_lessons.append({"severity": "high", "corrective_action": lrs[:160]})
+    fail_list = [str(c) for c in (wd_res.get("failure_codes") or []) if str(c) != "WATCHDOG_AUDIT_UNAVAILABLE"]
+    if obs_lessons or fail_list:
+        record_critique_lessons(sd_path, observations=obs_lessons, hard_gate_failures=fail_list)
+
+    mem["audit_history"].append({
+        "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "kind": str(kind or "long"),
+        "vid": str(vid or ""),
+        "passed": bool(wd_res.get("passed")),
+        "watchability_score": int(wd_res.get("watchability_score") or 0),
+        "receipts_quality_score": int(wd_res.get("receipts_quality_score") or 0),
+        "failure_codes": list(wd_res.get("failure_codes") or []),
+        "repair_hint": str(wd_res.get("repair_hint") or "none"),
+        "auto_repaired": bool(auto_repaired),
+        "summary": str(wd_res.get("summary") or "")[:160],
+    })
+    mem["audit_history"] = mem["audit_history"][-30:]
+    save_self_learning_memory(sd_path, mem)
+    return mem
+
+
+_CRITIQUE_COMMENT_RE = re.compile(
+    r"\b(?:wrong\s+(?:person|guy|photo|picture|clip|show|podcast)|not\s+[a-z0-9]+|"
+    r"shabba\s+ranks|prince\s+kaybee|mispronounc|pronounc|spelled?\s+wrong|misspell|"
+    r"typo|subtitle|caption|cut\s*off|truncated|freeze|robotic|ai\s+voice|fake\s+badge)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_deterministic_comment_critiques(comments: list[str]) -> dict[str, Any]:
+    """Extract deterministic entity mismatch, ASR, pronunciation, and editorial lessons from viewer critique comments."""
+    em: dict[str, list[str]] = {}
+    asr: dict[str, str] = {}
+    tts: dict[str, str] = {}
+    rules: list[str] = []
+    for txt in comments:
+        low = txt.casefold()
+        if "shabba ranks" in low:
+            em.setdefault("shabba", []).append("shabba ranks")
+            rules.append("Viewer critique: never show Shabba Ranks on SA Shabba clips.")
+        if "prince kaybee" in low and ("akeem" in low or "wrong" in low):
+            em.setdefault("prince akeem", []).append("prince kaybee")
+            rules.append("Viewer critique: never confuse Prince Akeem with Prince Kaybee.")
+        m_spell = re.search(r"\b([A-Za-z'’-]{3,20})\s+not\s+([A-Za-z'’-]{3,20})\b", txt)
+        if m_spell:
+            right_w, wrong_w = m_spell.group(1).strip(), m_spell.group(2).strip()
+            if wrong_w.casefold() != right_w.casefold() and wrong_w.casefold() not in {"that", "this", "what"}:
+                asr[wrong_w] = right_w
+                rules.append(f"Viewer critique: spell {right_w} properly instead of {wrong_w}.")
+        m_not = re.search(r"\bwrong\s+(?:person|photo|pic|image|clip)\s+for\s+([A-Za-z0-9\s]{3,24})", txt, re.I)
+        if m_not:
+            ent = re.sub(r"\s+", " ", m_not.group(1)).strip().casefold()
+            if ent:
+                rules.append(f"Viewer critique: double-check visual identity for {ent}.")
+        clean_line = re.sub(r"\s+", " ", txt).strip()[:120]
+        if any(k in low for k in ("mispronounc", "pronounc", "said ", "ai voice")):
+            rules.append(f"Viewer critique audio/TTS: {clean_line}")
+        elif any(k in low for k in ("cut off", "truncated", "caption", "subtitle", "typo", "wrong show")):
+            rules.append(f"Viewer critique visual/caption: {clean_line}")
+    return {"entity_mismatches": em, "asr_corrections": asr, "tts_pronunciations": tts, "editorial_rules": rules}
+
+
+def sync_live_comment_critiques(
+    yt,
+    channel_id: str,
+    state_dir: Path,
+    *,
+    api_key: str = "",
+    refresh_hours: float = 12.0,
+) -> dict[str, Any]:
+    """Scan recent @klippingsa YouTube comments for viewer-reported entity/caption/audio mistakes into memory."""
+    sd_path = Path(state_dir)
+    sd_path.mkdir(parents=True, exist_ok=True)
+    sync_meta_path = sd_path / "comment_critique_sync.json"
+    if sync_meta_path.is_file() and refresh_hours > 0:
+        try:
+            meta = json.loads(sync_meta_path.read_text(encoding="utf-8-sig"))
+            last_dt = dt.datetime.fromisoformat(str(meta.get("synced_at") or "").replace("Z", "+00:00"))
+            age_h = (dt.datetime.now(dt.timezone.utc) - last_dt).total_seconds() / 3600.0
+            if age_h < refresh_hours:
+                return {"checked_videos": 0, "critique_comments": 0, "rules_added": 0}
+        except Exception:
+            pass
+
+    if yt is None or not channel_id:
+        return {"checked_videos": 0, "critique_comments": 0, "rules_added": 0}
+
+    checked_videos = 0
+    critique_comments = 0
+    rules_added = 0
+    try:
+        ch_resp = yt.channels().list(part="contentDetails", id=channel_id).execute()
+        ch_items = ch_resp.get("items") or []
+        uploads_pl = (
+            ((ch_items[0].get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")
+            if ch_items
+            else ""
+        )
+        if not uploads_pl:
+            return {"checked_videos": 0, "critique_comments": 0, "rules_added": 0}
+        pl_resp = yt.playlistItems().list(part="contentDetails", playlistId=uploads_pl, maxResults=5).execute()
+        vids = [
+            str((it.get("contentDetails") or {}).get("videoId") or "").strip()
+            for it in (pl_resp.get("items") or [])
+        ]
+        vids = [v for v in vids if v][:5]
+        crit_texts: list[str] = []
+        for vid in vids:
+            checked_videos += 1
+            try:
+                ct_resp = yt.commentThreads().list(
+                    part="snippet",
+                    videoId=vid,
+                    order="relevance",
+                    maxResults=25,
+                    textFormat="plainText",
+                ).execute()
+            except Exception:
+                continue
+            for item in (ct_resp.get("items") or []):
+                top = ((item.get("snippet") or {}).get("topLevelComment") or {}).get("snippet") or {}
+                raw_txt = re.sub(r"\s+", " ", str(top.get("textDisplay") or "")).strip()
+                if not raw_txt or len(raw_txt) > 360:
+                    continue
+                if _CRITIQUE_COMMENT_RE.search(raw_txt):
+                    critique_comments += 1
+                    crit_texts.append(raw_txt)
+
+        if crit_texts:
+            mem = load_self_learning_memory(sd_path)
+            before_rules = len(mem["editorial_rules"]) + sum(len(v) for v in mem["entity_mismatches"].values()) + len(mem["asr_corrections"]) + len(mem["tts_pronunciations"])
+            det = _extract_deterministic_comment_critiques(crit_texts)
+            if api_key and not os.environ.get("PYTEST_CURRENT_TEST"):
+                try:
+                    import klippingsa_gemini_pool
+
+                    prompt = (
+                        "Extract concrete factual, entity-photo, ASR spelling, or TTS pronunciation corrections reported by viewers in these @klippingsa YouTube comments.\n"
+                        "Return JSON only with keys: entity_mismatches (object mapping entity->array of wrong subjects), "
+                        "asr_corrections (object wrong->right), tts_pronunciations (object word->phonetic), editorial_rules (array of short rules).\n"
+                        "Comments:\n" + "\n".join(f"- {c}" for c in crit_texts[:20])
+                    )
+                    schema = {
+                        "type": "OBJECT",
+                        "properties": {
+                            "editorial_rules": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        },
+                    }
+                    raw_g, _, _ = klippingsa_gemini_pool.generate_content(
+                        {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json", "responseJsonSchema": schema}},
+                        primary_key=api_key,
+                        timeout=30.0,
+                    )
+                    txt_g = klippingsa_gemini_pool.extract_text(raw_g)
+                    parsed_g = json.loads(txt_g) if txt_g else {}
+                    if isinstance(parsed_g, dict):
+                        for r in (parsed_g.get("editorial_rules") or []):
+                            rs = re.sub(r"\s+", " ", str(r or "")).strip()[:160]
+                            if rs:
+                                det["editorial_rules"].append(rs)
+                except Exception:
+                    pass
+            updated = ingest_watchdog_learning(
+                sd_path,
+                {
+                    "passed": True,
+                    "watchability_score": 0,
+                    "receipts_quality_score": 0,
+                    "learned_entity_mismatches": det["entity_mismatches"],
+                    "learned_asr_corrections": det["asr_corrections"],
+                    "learned_pronunciations": det["tts_pronunciations"],
+                    "learned_editorial_rules": det["editorial_rules"],
+                    "summary": f"comment_critiques:{critique_comments}",
+                },
+                kind="comment_critique",
+                vid=",".join(vids[:3]),
+            )
+            after_rules = len(updated["editorial_rules"]) + sum(len(v) for v in updated["entity_mismatches"].values()) + len(updated["asr_corrections"]) + len(updated["tts_pronunciations"])
+            rules_added = max(0, after_rules - before_rules)
+
+        sync_meta_path.write_text(
+            json.dumps({
+                "synced_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "checked_videos": checked_videos,
+                "critique_comments": critique_comments,
+                "rules_added": rules_added,
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return {"checked_videos": checked_videos, "critique_comments": critique_comments, "rules_added": rules_added}
+    except Exception:
+        return {"checked_videos": checked_videos, "critique_comments": critique_comments, "rules_added": rules_added}

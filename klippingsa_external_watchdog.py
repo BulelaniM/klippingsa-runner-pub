@@ -16,9 +16,38 @@ from typing import Any
 import klippingsa_gemini_pool
 
 
+def _probe_video_dimensions(video_path: Path) -> tuple[int, int]:
+    """Probe width and height via ffprobe; return (0, 0) cleanly if unavailable."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json", str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            streams = data.get("streams") or []
+            if streams:
+                w = int(streams[0].get("width") or 0)
+                h = int(streams[0].get("height") or 0)
+                if w > 0 and h > 0:
+                    return w, h
+    except Exception:
+        pass
+    return 0, 0
+
+
 def _build_watchdog_proxy(video_path: Path, *, temp_dir: Path | None = None) -> tuple[Path, bool]:
-    """Encode a compact 360p 12fps 64kbps-audio proxy for full-episode multimodal watchdog review."""
+    """Encode an orientation-aware crisp 480p 10fps 96kbps-audio proxy for watchdog inspection."""
     src = Path(video_path)
+    src_w, src_h = _probe_video_dimensions(src)
+    is_portrait = src_h > src_w > 0
+    pw, ph = (480, 854) if is_portrait else (854, 480)
     out_dir = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
     out_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix="klippingsa_wd_", suffix=".mp4", dir=str(out_dir))
@@ -28,11 +57,11 @@ def _build_watchdog_proxy(video_path: Path, *, temp_dir: Path | None = None) -> 
         [
             "ffmpeg", "-nostdin", "-y", "-v", "error",
             "-i", str(src),
-            "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:black",
-            "-r", "12",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
-            "-maxrate", "450k", "-bufsize", "900k",
-            "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+            "-vf", f"scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black",
+            "-r", "10",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+            "-maxrate", "700k", "-bufsize", "1400k",
+            "-c:a", "aac", "-b:a", "96k", "-ac", "1",
             "-movflags", "+faststart",
             str(proxy),
         ],
@@ -132,6 +161,17 @@ def audit_rendered_long_video(
             "passed": False,
             "approved": False,
             "watchability_score": 0,
+            "receipts_quality_score": 0,
+            "has_wrong_entity_or_bad_receipt": False,
+            "has_truncated_ui_or_text_collision": False,
+            "has_bad_attribution_or_tone_mismatch": False,
+            "has_desynced_captions_or_midword_cut": False,
+            "has_tts_mispronunciation_or_bad_crop": False,
+            "repair_hint": "reject_clip",
+            "learned_entity_mismatches": {},
+            "learned_pronunciations": {},
+            "learned_asr_corrections": {},
+            "learned_editorial_rules": [],
             "failure_codes": ["WATCHDOG_MISSING_VIDEO"],
             "findings": [],
             "summary": "Rendered video file does not exist.",
@@ -170,13 +210,28 @@ def audit_rendered_long_video(
                 "8) has_product_promo_or_sponsor_read (boolean): True if the creator pitches skincare/wigs/merch/promo codes.\n"
                 "9) has_raw_youtuber_intro_or_off_topic_filler (boolean): True ONLY if it opens with 'Hey guys welcome back to my channel' or >8s dead silence/filler.\n"
                 "10) title_matches_content (boolean): true if the spoken clip matches the Published Short Title hook (ignore '#Shorts' tag).\n"
-                "11) watchability_score (integer 0-100): score as a real Mzansi Shorts viewer (>=70 if sharp hook immediately, clear captions, active framing + inserts, engaging debate/drama).\n"
-                "Required JSON keys: approved (boolean), watchability_score (integer), "
+                "11) receipts_quality_score (integer 0-10): score graphic cards, B-roll/photo receipts, emojis/fonts, and overlay clarity (0-5 = sloppy/off-topic/broken tofu glyphs/wrong faces; 6-10 = clean/accurate).\n"
+                "ADVERSARIAL QUALITY & ENTITY DEFECT GATES (set true + explain in findings + suggest learned fixes whenever spotted):\n"
+                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY photo/cutout/badge/insert shows the wrong person/namesake (e.g. Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, random unidentified man, fake 'Account Verified' badge, generic stock protest).\n"
+                "13) has_truncated_ui_or_text_collision (boolean): true if card/banner text clips mid-word/box edge, contains '[]' tofu emoji boxes, or collides over embedded source tweets/faces.\n"
+                "14) has_bad_attribution_or_tone_mismatch (boolean): true if show attribution is wrong (e.g. 'Spreading Humours' on a MacG Podcast and Chill/Roast clip), tautology card repeats headline verbatim, or sensitive abuse/assault story has jokey 'FAIR OR CAP?' outro.\n"
+                "15) has_desynced_captions_or_midword_cut (boolean): true if subtitles are out-of-sync, misspell SA names (e.g. Shaba vs Shabba, Juju vs Dudu, Melisa vs Moet), or audio starts/ends mid-thought or mid-word.\n"
+                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if 9:16 crop focuses on empty desk/table logo instead of the active speaker's face, or narrator/VO mispronounces SA names.\n"
+                "17) watchability_score (integer 0-100): score harshly as a real Mzansi Shorts viewer (>=76 ONLY if sharp hook, clean framing on active speaker, synced accurate captions, accurate attribution/outro, and clean inserts).\n"
+                "Required JSON keys: approved (boolean), watchability_score (integer), receipts_quality_score (integer 0-10), "
                 "has_copyright_network_or_netflix_footage (boolean), has_copyrighted_music_or_song_playback (boolean), "
                 "has_clipper_hub_or_reupload_branding (boolean), reused_content_risk (boolean), fails_mute_test (boolean), "
                 "max_uninterrupted_source_clip_s (number), has_minor_or_ad_suitability_risk (boolean), "
                 "has_product_promo_or_sponsor_read (boolean), has_raw_youtuber_intro_or_off_topic_filler (boolean), "
-                "title_matches_content (boolean), findings (array of {timestamp_s: number, issue: string}), summary (string <= 200 chars)."
+                "title_matches_content (boolean), has_wrong_entity_or_bad_receipt (boolean), "
+                "has_truncated_ui_or_text_collision (boolean), has_bad_attribution_or_tone_mismatch (boolean), "
+                "has_desynced_captions_or_midword_cut (boolean), has_tts_mispronunciation_or_bad_crop (boolean), "
+                "repair_hint (one of: 'none', 'drop_bad_receipts_and_rerender', 'resynthesize_tts_and_rerender', 'strip_inserts_and_rerender', 'reject_clip'), "
+                "learned_entity_mismatches (object mapping entity->array of wrong subjects spotted), "
+                "learned_pronunciations (object mapping word->phonetic spelling), "
+                "learned_asr_corrections (object mapping wrong_caption->right_caption), "
+                "learned_editorial_rules (array of short preventive rules), "
+                "findings (array of {timestamp_s: number, issue: string}), summary (string <= 200 chars)."
             )
         else:
             mode_ctx = f"Story Mode: {story_mode} | Distinct Sources: {max(1, int(distinct_source_count or 1))}\n" if story_mode else ""
@@ -206,15 +261,29 @@ def audit_rendered_long_video(
                 "9) has_raw_youtuber_intro_or_off_topic_filler (boolean): ANY clip opening with raw 'Hey guys welcome back to my channel', "
                 "vlog errands, incoherent gibberish, >25s dead boring filler, OR stitched clips talking about unrelated subjects.\n"
                 "10) title_matches_content (boolean): true ONLY if the video actually delivers what the Published Title promises.\n"
-                "11) watchability_score (integer 0-100): harsh score as a real Mzansi viewer clicking from Home/Browse "
-                "(>=74 ONLY if sharp hook, zero promos, zero broadcast copyright footage, transformative multi-source/receipt breakdown, engaging drama/debate, clean pacing & captions; "
-                "score < 55 for faceless robotic text-to-speech (TTS) narration over screen-recorded TikTok lives).\n"
-                "Required JSON keys: approved (boolean), watchability_score (integer), "
+                "11) receipts_quality_score (integer 0-10): score cutaway receipts, cutouts, tweet cards, and press snippets (0-5 if off-topic promo like Chillers Lager, wrong person like Shabba Ranks or random yellow-tie man, circular filler questions, tofu boxes, or colliding overlays; >=6 if accurate and grounded).\n"
+                "ADVERSARIAL QUALITY & ENTITY DEFECT GATES (set true + explain + suggest learned fixes whenever spotted):\n"
+                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY receipt/cutout/card shows the wrong person/namesake (Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, wrong Eddie Murphy headshot), off-topic promo snippets, fake 'Account Verified', or unrelated stock protest photos.\n"
+                "13) has_truncated_ui_or_text_collision (boolean): true if Analyst Desk card text truncates mid-sentence or overflows its box, tweet cards have '[]' tofu emojis, or cards collide over embedded tweets/faces.\n"
+                "14) has_bad_attribution_or_tone_mismatch (boolean): true if publisher attribution is wrong or editorial cards ask empty circular questions.\n"
+                "15) has_desynced_captions_or_midword_cut (boolean): true if captions desync, misspell SA names, or 3-act splits slice mid-word before commentary bridges.\n"
+                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if host commentary TTS mispronounces SA names/titles (e.g. 'Whitney Y AI', 'leddy', broken SA names) or focus crops miss speakers.\n"
+                "17) watchability_score (integer 0-100): harsh score as a real Mzansi viewer clicking from Home/Browse "
+                "(>=78 ONLY if sharp hook, zero promos, zero broadcast copyright footage, transformative multi-source/receipt breakdown with accurate entities & crisp TTS/captions, and receipts_quality_score >= 6).\n"
+                "Required JSON keys: approved (boolean), watchability_score (integer), receipts_quality_score (integer 0-10), "
                 "has_copyright_network_or_netflix_footage (boolean), has_copyrighted_music_or_song_playback (boolean), "
                 "has_clipper_hub_or_reupload_branding (boolean), reused_content_risk (boolean), fails_mute_test (boolean), "
                 "max_uninterrupted_source_clip_s (number), has_minor_or_ad_suitability_risk (boolean), "
                 "has_product_promo_or_sponsor_read (boolean), has_raw_youtuber_intro_or_off_topic_filler (boolean), "
-                "title_matches_content (boolean), findings (array of {timestamp_s: number, issue: string}), summary (string <= 200 chars)."
+                "title_matches_content (boolean), has_wrong_entity_or_bad_receipt (boolean), "
+                "has_truncated_ui_or_text_collision (boolean), has_bad_attribution_or_tone_mismatch (boolean), "
+                "has_desynced_captions_or_midword_cut (boolean), has_tts_mispronunciation_or_bad_crop (boolean), "
+                "repair_hint (one of: 'none', 'drop_bad_receipts_and_rerender', 'resynthesize_tts_and_rerender', 'strip_inserts_and_rerender', 'reject_clip'), "
+                "learned_entity_mismatches (object mapping entity->array of wrong subjects), "
+                "learned_pronunciations (object mapping word->phonetic), "
+                "learned_asr_corrections (object mapping wrong_caption->right_caption), "
+                "learned_editorial_rules (array of short preventive rules), "
+                "findings (array of {timestamp_s: number, issue: string}), summary (string <= 200 chars)."
             )
 
         pairs = klippingsa_gemini_pool.iter_active_pairs()
@@ -269,7 +338,7 @@ def audit_rendered_long_video(
                 "responseMimeType": "application/json",
             }
             if model not in ("gemini-3.8-flash", "gemini-3.7-flash"):
-                gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "MEDIUM"}
 
             req_timeout = 45.0 if model in ("gemini-3.8-flash", "gemini-3.7-flash") else 120.0
             body_obj = {
@@ -326,6 +395,17 @@ def audit_rendered_long_video(
                 "passed": False,
                 "approved": False,
                 "watchability_score": 0,
+                "receipts_quality_score": 0,
+                "has_wrong_entity_or_bad_receipt": False,
+                "has_truncated_ui_or_text_collision": False,
+                "has_bad_attribution_or_tone_mismatch": False,
+                "has_desynced_captions_or_midword_cut": False,
+                "has_tts_mispronunciation_or_bad_crop": False,
+                "repair_hint": "none",
+                "learned_entity_mismatches": {},
+                "learned_pronunciations": {},
+                "learned_asr_corrections": {},
+                "learned_editorial_rules": [],
                 "failure_codes": ["WATCHDOG_AUDIT_UNAVAILABLE"],
                 "findings": [],
                 "summary": "All external watchdog model/key attempts failed.",
@@ -334,6 +414,14 @@ def audit_rendered_long_video(
 
         approved = bool(parsed_resp.get("approved") is True)
         score = int(parsed_resp.get("watchability_score") or 0)
+        raw_rq = parsed_resp.get("receipts_quality_score")
+        if raw_rq is not None:
+            try:
+                receipts_score = max(0, min(10, int(round(float(raw_rq)))))
+            except (TypeError, ValueError):
+                receipts_score = 0
+        else:
+            receipts_score = 8 if score >= 70 else 5
         has_copy = bool(parsed_resp.get("has_copyright_network_or_netflix_footage") is True)
         has_music = bool(parsed_resp.get("has_copyrighted_music_or_song_playback") is True)
         has_clipper_brand = bool(parsed_resp.get("has_clipper_hub_or_reupload_branding") is True)
@@ -347,6 +435,30 @@ def audit_rendered_long_video(
         has_promo = bool(parsed_resp.get("has_product_promo_or_sponsor_read") is True)
         has_intro = bool(parsed_resp.get("has_raw_youtuber_intro_or_off_topic_filler") is True)
         title_ok = bool(parsed_resp.get("title_matches_content") is not False)
+        has_wrong_entity = bool(parsed_resp.get("has_wrong_entity_or_bad_receipt") is True)
+        has_ui_collision = bool(parsed_resp.get("has_truncated_ui_or_text_collision") is True)
+        has_bad_attr_tone = bool(parsed_resp.get("has_bad_attribution_or_tone_mismatch") is True)
+        has_desync_cut = bool(parsed_resp.get("has_desynced_captions_or_midword_cut") is True)
+        has_tts_crop = bool(parsed_resp.get("has_tts_mispronunciation_or_bad_crop") is True)
+
+        _valid_hints = {
+            "none",
+            "drop_bad_receipts_and_rerender",
+            "resynthesize_tts_and_rerender",
+            "strip_inserts_and_rerender",
+            "reject_clip",
+        }
+        repair_hint = str(parsed_resp.get("repair_hint") or "none").strip().lower()
+        if repair_hint not in _valid_hints:
+            repair_hint = "none"
+        raw_lem = parsed_resp.get("learned_entity_mismatches")
+        learned_em = raw_lem if isinstance(raw_lem, (dict, list)) else {}
+        raw_lp = parsed_resp.get("learned_pronunciations")
+        learned_prons = raw_lp if isinstance(raw_lp, (dict, list)) else {}
+        raw_lasr = parsed_resp.get("learned_asr_corrections")
+        learned_asr = raw_lasr if isinstance(raw_lasr, (dict, list)) else {}
+        raw_lrules = parsed_resp.get("learned_editorial_rules")
+        learned_rules = [str(x).strip() for x in raw_lrules if str(x or "").strip()] if isinstance(raw_lrules, list) else []
 
         failure_codes: list[str] = []
         if has_copy:
@@ -369,16 +481,38 @@ def audit_rendered_long_video(
             failure_codes.append("WATCHDOG_RAW_INTRO_OR_FILLER")
         if not title_ok:
             failure_codes.append("WATCHDOG_TITLE_MISMATCH")
-        if score < 74:
+        if has_wrong_entity:
+            failure_codes.append("WATCHDOG_WRONG_ENTITY_OR_RECEIPT")
+        if has_ui_collision:
+            failure_codes.append("WATCHDOG_UI_TRUNCATION_OR_COLLISION")
+        if has_bad_attr_tone:
+            failure_codes.append("WATCHDOG_BAD_ATTRIBUTION_OR_TONE")
+        if has_desync_cut:
+            failure_codes.append("WATCHDOG_DESYNCED_CAPTIONS_OR_MIDWORD_CUT")
+        if has_tts_crop:
+            failure_codes.append("WATCHDOG_TTS_MISPRONUNCIATION_OR_BAD_CROP")
+        min_score = 76 if is_short_audit else 78
+        if score < min_score:
             failure_codes.append(f"WATCHDOG_LOW_WATCHABILITY_{score}")
+        if raw_rq is not None and receipts_score < 6:
+            failure_codes.append(f"WATCHDOG_LOW_RECEIPTS_QUALITY_{receipts_score}")
         if not approved and not failure_codes:
             failure_codes.append("WATCHDOG_NOT_APPROVED")
 
-        passed = bool(approved and score >= 74 and not failure_codes)
+        if repair_hint == "none" and failure_codes:
+            if has_wrong_entity or (raw_rq is not None and receipts_score < 6):
+                repair_hint = "drop_bad_receipts_and_rerender"
+            elif has_tts_crop:
+                repair_hint = "resynthesize_tts_and_rerender"
+            elif has_ui_collision:
+                repair_hint = "strip_inserts_and_rerender"
+
+        passed = bool(approved and score >= min_score and (raw_rq is None or receipts_score >= 6) and not failure_codes)
         return {
             "passed": passed,
             "approved": approved,
             "watchability_score": score,
+            "receipts_quality_score": receipts_score,
             "has_copyright_network_or_netflix_footage": has_copy,
             "has_copyrighted_music_or_song_playback": has_music,
             "has_clipper_hub_or_reupload_branding": has_clipper_brand,
@@ -389,6 +523,16 @@ def audit_rendered_long_video(
             "has_product_promo_or_sponsor_read": has_promo,
             "has_raw_youtuber_intro_or_off_topic_filler": has_intro,
             "title_matches_content": title_ok,
+            "has_wrong_entity_or_bad_receipt": has_wrong_entity,
+            "has_truncated_ui_or_text_collision": has_ui_collision,
+            "has_bad_attribution_or_tone_mismatch": has_bad_attr_tone,
+            "has_desynced_captions_or_midword_cut": has_desync_cut,
+            "has_tts_mispronunciation_or_bad_crop": has_tts_crop,
+            "repair_hint": repair_hint,
+            "learned_entity_mismatches": learned_em,
+            "learned_pronunciations": learned_prons,
+            "learned_asr_corrections": learned_asr,
+            "learned_editorial_rules": learned_rules,
             "failure_codes": failure_codes,
             "findings": list(parsed_resp.get("findings") or [])[:8],
             "summary": str(parsed_resp.get("summary") or "")[:240],
@@ -562,12 +706,12 @@ def audit_rendered_short_video(
         and not c.startswith("WATCHDOG_LOW_WATCHABILITY_")
     ]
     score = int(res.get("watchability_score") or 0)
-    if score < 70:
+    if score < 76:
         short_codes.append(f"WATCHDOG_LOW_WATCHABILITY_{score}")
     if not res.get("approved") and not short_codes:
         short_codes.append("WATCHDOG_NOT_APPROVED")
     return {
         **res,
         "failure_codes": short_codes,
-        "passed": bool(res.get("approved") and score >= 70 and not short_codes),
+        "passed": bool(res.get("approved") and score >= 76 and not short_codes),
     }

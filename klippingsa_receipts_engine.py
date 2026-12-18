@@ -247,13 +247,63 @@ _OFFTOPIC_SNIPPET_RE = re.compile(
 )
 
 
-def _is_circular_callout_question(text: str, *, topic_anchor: str = "", claim: str = "") -> bool:
+def _load_sl_mem_safe(state_dir: Path | None = None) -> dict[str, Any]:
+    try:
+        from klippingsa_neural_director import load_self_learning_memory
+
+        eff_sd = state_dir or (Path(os.environ["KLIPPINGSA_STATE_DIR"]) if os.environ.get("KLIPPINGSA_STATE_DIR") else None)
+        return load_self_learning_memory(eff_sd)
+    except Exception:
+        return {}
+
+
+def _find_learned_mismatch_hit(
+    cand_text: str,
+    entity_text: str,
+    *,
+    ctx_text: str = "",
+    state_dir: Path | None = None,
+) -> str | None:
+    mem = _load_sl_mem_safe(state_dir)
+    em_map = mem.get("entity_mismatches") if isinstance(mem, dict) else None
+    if not isinstance(em_map, dict) or not em_map:
+        return None
+    ent_low = re.sub(r"\s+", " ", str(entity_text or "")).strip().casefold()
+    ent_toks = set(re.findall(r"[a-z0-9]{3,}", ent_low))
+    cand_low = str(cand_text or "").casefold()
+    ctx_low = str(ctx_text or "").casefold()
+    for key, bad_list in em_map.items():
+        k_low = re.sub(r"\s+", " ", str(key or "")).strip().casefold()
+        if not k_low:
+            continue
+        k_toks = set(re.findall(r"[a-z0-9]{3,}", k_low))
+        if not (k_low == "*" or k_low in ent_low or (k_toks and (k_toks & ent_toks))):
+            continue
+        for bad in (bad_list if isinstance(bad_list, list) else [bad_list]):
+            b_low = re.sub(r"\s+", " ", str(bad or "")).strip().casefold()
+            if b_low and b_low in cand_low and b_low not in ctx_low:
+                return b_low
+    return None
+
+
+def _is_circular_callout_question(
+    text: str,
+    *,
+    topic_anchor: str = "",
+    claim: str = "",
+    state_dir: Path | None = None,
+) -> bool:
     """Reject circular questions merely asking what the clip just showed or echoing the topic anchor."""
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return False
     if _CIRCULAR_QUESTION_RE.search(raw):
         return True
+    raw_low = raw.casefold()
+    for bp in (_load_sl_mem_safe(state_dir).get("banned_callout_patterns") or []):
+        bs = re.sub(r"\s+", " ", str(bp or "")).strip().casefold()
+        if bs and bs in raw_low:
+            return True
     if "?" not in raw or _EXTERNAL_EVIDENCE_CUE_RE.search(raw):
         return False
     anchor_blob = re.sub(r"\s+", " ", f"{topic_anchor} {claim}".strip()).casefold()
@@ -810,6 +860,7 @@ def plan_long_editorial_enhancements(
     max_receipts_override: int | None = None,
     max_cutouts_override: int | None = None,
     learned_rules: list[str] | None = None,
+    state_dir: Path | None = None,
     gemini_fn: Callable[[list[dict[str, Any]], dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Identify evidence receipts, named public figures, and rare shock reveals relative to long-body start."""
@@ -832,9 +883,20 @@ def plan_long_editorial_enhancements(
     meta = source_meta or {}
     r_cap = max(1, min(5, int(max_receipts_override))) if max_receipts_override is not None else (4 if v3_mode else MAX_RECEIPTS_PER_EPISODE)
     p_cap = max(1, min(6, int(max_cutouts_override))) if max_cutouts_override is not None else (6 if v3_mode else MAX_CUTOUTS_PER_EPISODE)
+    sl_mem = _load_sl_mem_safe(state_dir)
+    merged_rules = [str(r) for r in (learned_rules or []) if str(r or "").strip()]
+    for sr in (sl_mem.get("editorial_rules") or []):
+        srs = str(sr or "").strip()
+        if srs and srs not in merged_rules:
+            merged_rules.append(srs)
+    em_items = sl_mem.get("entity_mismatches") or {}
+    if isinstance(em_items, dict) and em_items:
+        em_str = "; ".join(f"{k} != {'/'.join(v[:3])}" for k, v in list(em_items.items())[:6] if v)
+        if em_str:
+            merged_rules.append(f"Avoid known entity mismatches ({em_str}).")
     rules_block = ""
-    if learned_rules:
-        rules_block = "\nSELF-IMPROVING LEARNED LESSONS FROM PAST CRITIQUES:\n- " + "\n- ".join(str(r) for r in learned_rules[:6]) + "\n"
+    if merged_rules:
+        rules_block = "\nSELF-IMPROVING LEARNED LESSONS FROM PAST CRITIQUES:\n- " + "\n- ".join(merged_rules[:8]) + "\n"
     prompt = (
         "You are an investigative South African pop-culture, streamer, celebrity, YouTuber, and podcast journalist & producer "
         "investigating claims, contradictions, breakup/drama backstories, and viral lore callbacks for a 16:9 breakdown.\n"
@@ -1682,7 +1744,20 @@ def _default_verify_receipt(
     cand_meta: dict[str, Any],
     *,
     api_key: str = "",
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
+    cand_blob = f"{cand_meta.get('title', '')} {cand_meta.get('channel', '')} {cand_meta.get('url', '')}"
+    entity_blob = f"{req.get('display_label', '')} {req.get('search_query', '')}"
+    claim_blob = f"{req.get('claim_summary', '')} {req.get('verification_question', '')}"
+    bad_hit = _find_learned_mismatch_hit(cand_blob, entity_blob, ctx_text=claim_blob, state_dir=state_dir)
+    if bad_hit:
+        return {
+            "verified_match": False,
+            "topic_relevant": False,
+            "confidence": 0.05,
+            "best_frame_index": 0,
+            "reason": f"Learned entity mismatch rejected deterministically: {bad_hit}",
+        }
     prompt = (
         "STRICT VISUAL + TOPIC PROOF GATE.\n"
         f"Referenced claim: {req.get('claim_summary', '')}\n"
@@ -3457,6 +3532,7 @@ def build_verified_person_cutouts(
     tilt_degrees: float = 0.0,
     v3_card: bool = False,
     fallback_photo_receipts: list[dict[str, Any]] | None = None,
+    state_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch, Gemini-verify, segment foreground, Stage-2 cutout-verify, white-outline, and cache real SA public figure cutouts."""
     out_dir = Path(work_dir) / "person_cutouts"
@@ -3668,6 +3744,10 @@ def build_verified_person_cutouts(
                     continue
                 if strict_identity and not _candidate_matches_person(cand, person):
                     continue
+                cand_m_blob = f"{cand.get('title') or ''} {cand.get('channel') or ''} {cand.get('thumbnail_url') or ''}"
+                if _find_learned_mismatch_hit(cand_m_blob, person, ctx_text=note, state_dir=state_dir):
+                    print(f"[cutout_dbg] person={person!r} c_idx={c_idx} drop=learned_entity_mismatch", flush=True)
+                    continue
                 thumb_url = str(cand.get("thumbnail_url") or "").strip()
                 raw_img = fetcher(thumb_url, out_dir / f"raw_{idx}_{c_idx}.jpg")
                 if raw_img is None or not Path(raw_img).exists():
@@ -3695,6 +3775,9 @@ def build_verified_person_cutouts(
 
                 if not web_mod.is_ambiguous_sa_nickname_query(person):
                     for wp in web_mod.search_wikipedia_entity_photos(person, max_items=3, context_text=note, expected_entity=person) or []:
+                        wp_blob = f"{wp.get('article_title') or ''} {wp.get('extract') or ''} {wp.get('url') or ''}"
+                        if _find_learned_mismatch_hit(wp_blob, person, ctx_text=note, state_dir=state_dir):
+                            continue
                         u = str(wp.get("url") or "").strip()
                         if u and u not in seen_wurls:
                             seen_wurls.add(u)
@@ -3711,6 +3794,9 @@ def build_verified_person_cutouts(
                     max_articles=4,
                 )
                 for ph in (bundle or {}).get("photo_urls") or []:
+                    ph_blob = f"{ph.get('article_title') or ''} {ph.get('alt') or ''} {ph.get('url') or ''}"
+                    if _find_learned_mismatch_hit(ph_blob, person, ctx_text=note, state_dir=state_dir):
+                        continue
                     u = str(ph.get("url") or "").strip()
                     if u and u not in seen_wurls:
                         seen_wurls.add(u)

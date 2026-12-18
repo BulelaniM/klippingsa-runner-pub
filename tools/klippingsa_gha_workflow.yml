@@ -20,6 +20,11 @@ on:
         required: false
         default: false
         type: boolean
+      force_run:
+        description: 'Bypass 6h upload cooldown for manual verification runs'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: klippingsa-cloud-live
@@ -54,7 +59,7 @@ jobs:
           KLIPPINGSA_CHANNEL_ID: ${{ secrets.KLIPPINGSA_CHANNEL_ID }}
         run: |
           FORCE_FLAG=""
-          if [ "${{ inputs.dry_run }}" = "true" ] || [ -n "${{ inputs.seed_video_id }}" ]; then
+          if [ "${{ inputs.dry_run }}" = "true" ] || [ -n "${{ inputs.seed_video_id }}" ] || [ "${{ inputs.force_run }}" = "true" ]; then
             FORCE_FLAG="--force"
           fi
           python3 -m pip install --quiet google-api-python-client google-auth isodate
@@ -125,6 +130,9 @@ jobs:
           fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ inputs.force_run }}" = "true" ]; then
+            export KLIPPINGSA_IGNORE_COOLDOWN=1
           fi
           python3 -B tools/klippingsa_gha_runner.py $ARGS
 

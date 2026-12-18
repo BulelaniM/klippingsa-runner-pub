@@ -2353,6 +2353,167 @@ def _flush_run_report(
     return run_report
 
 
+_SHORT_REPAIRABLE_WD_FLAGS = frozenset({
+    "WATCHDOG_WRONG_ENTITY_OR_RECEIPT",
+    "WATCHDOG_UI_TRUNCATION_OR_COLLISION",
+    "WATCHDOG_DESYNCED_CAPTIONS_OR_MIDWORD_CUT",
+    "WATCHDOG_BAD_ATTRIBUTION_OR_TONE",
+})
+
+
+def _is_short_watchdog_repairable(wd_res: dict[str, Any] | None) -> bool:
+    """Return True iff Short watchdog failed only on repairable receipt/card/caption/attribution issues."""
+    if not isinstance(wd_res, dict) or wd_res.get("passed"):
+        return False
+    codes = [str(c).strip() for c in (wd_res.get("failure_codes") or []) if str(c).strip()]
+    if not codes or codes == ["WATCHDOG_AUDIT_UNAVAILABLE"]:
+        return False
+    if str(wd_res.get("repair_hint") or "").strip().lower() == "reject_clip":
+        return False
+    return (
+        any(c in _SHORT_REPAIRABLE_WD_FLAGS for c in codes)
+        and all(
+            c in _SHORT_REPAIRABLE_WD_FLAGS or c.startswith("WATCHDOG_LOW_RECEIPTS_QUALITY_")
+            for c in codes
+        )
+    )
+
+
+def _strip_unverified_short_inserts(proj: dict[str, Any]) -> None:
+    """Remove video receipts and unverified social/stock/person inserts on self-repair retry."""
+    if not isinstance(proj, dict):
+        return
+    proj.pop("video_receipts", None)
+    inserts = proj.get("viral_inserts")
+    if isinstance(inserts, list):
+        kept = [
+            ins for ins in inserts
+            if isinstance(ins, dict)
+            and str(ins.get("card_kind") or "").strip().lower()
+            not in {"person_receipt", "tweet_receipt", "tweet", "news_receipt", "stock_photo"}
+            and "account verified" not in str(ins.get("title") or "").casefold()
+        ]
+        proj["viral_inserts"] = kept
+
+
+def _run_short_watchdog_and_repair(
+    *,
+    vid: str,
+    media_path: Path,
+    media_sha: str,
+    verdict_total_dur: float | None,
+    has_verdict_outro: bool,
+    proj: dict[str, Any],
+    seg0: dict[str, Any],
+    cand: dict[str, Any],
+    src0: dict[str, Any],
+    storage: _CloudStorage,
+    state_dir: Path,
+    sl_mem: dict[str, Any],
+    nd_mod: Any,
+    director: Any,
+    audit_fn: Any,
+    repair_render_fn: Any = None,
+) -> tuple[Path, str, float | None, bool, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bool]:
+    """Audit rendered Short via external watchdog, ingest self-learning, and run max-1 autonomous repair pass."""
+    short_wd_title = _enrich_short_title(
+        str(proj.get("clip_headline") or cand.get("search_anchor") or src0.get("public_title") or ""),
+        publisher=str(src0.get("publisher") or ""),
+        source_title=str(src0.get("public_title") or ""),
+    )
+    short_wd_res = audit_fn(
+        media_path,
+        title=short_wd_title,
+        publisher=str(src0.get("publisher") or ""),
+        source_title=str(src0.get("public_title") or ""),
+        temp_dir=storage.temp_dir,
+    )
+    print(
+        f"[short-watchdog] vid={vid} passed={short_wd_res.get('passed')} "
+        f"score={short_wd_res.get('watchability_score')} "
+        f"receipts={short_wd_res.get('receipts_quality_score')} "
+        f"codes={short_wd_res.get('failure_codes')} "
+        f"repair_hint={short_wd_res.get('repair_hint')} "
+        f"summary={str(short_wd_res.get('summary') or '')[:160]}",
+        flush=True,
+    )
+    if hasattr(nd_mod, "ingest_watchdog_learning"):
+        try:
+            nd_mod.ingest_watchdog_learning(state_dir, short_wd_res, kind="short", vid=vid)
+        except Exception as ing_exc:
+            print(f"[short-watchdog] ingest_skip vid={vid} err={type(ing_exc).__name__}", flush=True)
+
+    auto_repaired = False
+    if _is_short_watchdog_repairable(short_wd_res) and repair_render_fn is not None:
+        if hasattr(nd_mod, "load_self_learning_memory"):
+            try:
+                sl_mem = nd_mod.load_self_learning_memory(state_dir)
+            except Exception:
+                pass
+        try:
+            rep = repair_render_fn(sl_mem, short_wd_res)
+            if isinstance(rep, dict) and rep.get("media_path") and Path(str(rep["media_path"])).is_file():
+                auto_repaired = True
+                media_path = Path(str(rep["media_path"]))
+                media_sha = str(rep.get("media_sha") or _file_sha(media_path))
+                verdict_total_dur = rep.get("verdict_total_dur", verdict_total_dur)
+                has_verdict_outro = bool(rep.get("has_verdict_outro", has_verdict_outro))
+                if isinstance(rep.get("proj"), dict):
+                    proj = rep["proj"]
+                if isinstance(rep.get("seg0"), dict):
+                    seg0 = rep["seg0"]
+                rep_title = _enrich_short_title(
+                    str(proj.get("clip_headline") or cand.get("search_anchor") or src0.get("public_title") or ""),
+                    publisher=str(src0.get("publisher") or ""),
+                    source_title=str(src0.get("public_title") or ""),
+                )
+                short_wd_res = audit_fn(
+                    media_path,
+                    title=rep_title,
+                    publisher=str(src0.get("publisher") or ""),
+                    source_title=str(src0.get("public_title") or ""),
+                    temp_dir=storage.temp_dir,
+                )
+                print(
+                    f"[short-self-repair] vid={vid} passed={short_wd_res.get('passed')} "
+                    f"score={short_wd_res.get('watchability_score')} "
+                    f"codes={short_wd_res.get('failure_codes')}",
+                    flush=True,
+                )
+                if hasattr(nd_mod, "ingest_watchdog_learning"):
+                    try:
+                        nd_mod.ingest_watchdog_learning(
+                            state_dir, short_wd_res, kind="short", vid=vid, auto_repaired=True
+                        )
+                    except Exception:
+                        pass
+        except Exception as rep_exc:
+            print(f"[short-self-repair] err vid={vid} {type(rep_exc).__name__}: {str(rep_exc)[:160]}", flush=True)
+
+    if not short_wd_res.get("passed") and short_wd_res.get("failure_codes") != ["WATCHDOG_AUDIT_UNAVAILABLE"]:
+        if director is not None and hasattr(director, "record_render_feedback"):
+            try:
+                director.record_render_feedback(
+                    source_vid=vid,
+                    av_score=short_wd_res.get("watchability_score"),
+                    production_ready=False,
+                )
+            except Exception:
+                pass
+
+    return (
+        media_path,
+        media_sha,
+        verdict_total_dur,
+        has_verdict_outro,
+        proj,
+        seg0,
+        short_wd_res,
+        sl_mem,
+        auto_repaired,
+    )
+
+
 def _attach_short_investigative_receipts(
     proj: dict[str, Any],
     *,
@@ -2363,11 +2524,20 @@ def _attach_short_investigative_receipts(
     publisher: str,
     work_dir: Path,
     api_key: str = "",
+    learned_rules: list[str] | None = None,
+    skip_short_receipts: bool = False,
+    disable_unverified_inserts: bool = False,
     plan_fn=None,
     discover_fn=None,
     cutout_fn=None,
 ) -> dict[str, int]:
     """Attach 1-2 investigative visual receipts (floating person cutout / X card / 2.2-3.0s flashback) to a Short."""
+    if disable_unverified_inserts:
+        proj["disable_unverified_inserts"] = True
+        _strip_unverified_short_inserts(proj)
+    if skip_short_receipts:
+        proj.pop("video_receipts", None)
+        return {"video_receipts": 0, "viral_inserts": 0}
     segs = proj.get("segments") or []
     if not segs or not isinstance(segs[0], dict) or not words:
         return {"video_receipts": 0, "viral_inserts": 0}
@@ -2383,17 +2553,28 @@ def _attach_short_investigative_receipts(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     planner = plan_fn or re_eng.plan_long_editorial_enhancements
-    ed = planner(
-        words,
-        source_start=s0,
-        duration=dur_s,
-        source_meta={"title": source_title or headline, "topic_anchor": headline, "channel_title": publisher, "video_id": vid},
-        api_key=api_key,
-        v3_mode=True,
-        strict_mention_gate=True,
-        max_receipts_override=2,
-        max_cutouts_override=2,
-    ) or {}
+    plan_kwargs: dict[str, Any] = {
+        "source_start": s0,
+        "duration": dur_s,
+        "source_meta": {
+            "title": source_title or headline,
+            "topic_anchor": headline,
+            "channel_title": publisher,
+            "video_id": vid,
+        },
+        "api_key": api_key,
+        "v3_mode": True,
+        "strict_mention_gate": True,
+        "max_receipts_override": 2,
+        "max_cutouts_override": 2,
+    }
+    if learned_rules:
+        plan_kwargs["learned_rules"] = list(learned_rules)
+    try:
+        ed = planner(words, **plan_kwargs) or {}
+    except TypeError:
+        plan_kwargs.pop("learned_rules", None)
+        ed = planner(words, **plan_kwargs) or {}
     reqs = [
         {
             **r,
@@ -2515,13 +2696,46 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
     gem_key_boot = str(os.environ.get("KLIPPINGSA_PAID_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
     clipped_dna = nd.study_clipped_sa_channel(yt, state_dir, api_key=gem_key_boot)
     yt_sync_res = nd.sync_youtube_performance_rewards(yt, CHANNEL_ID, state_dir, dna=clipped_dna)
+    sl_mem: dict[str, Any] = (
+        nd.load_self_learning_memory(state_dir)
+        if hasattr(nd, "load_self_learning_memory")
+        else {
+            "schema": "KLIPPINGSA_SELF_LEARNING_MEMORY_V1",
+            "entity_mismatches": {},
+            "tts_pronunciations": {},
+            "asr_corrections": {},
+            "banned_callout_patterns": [],
+            "editorial_rules": [],
+            "audit_history": [],
+        }
+    )
+    learned_rules: list[str] = list(
+        sl_mem.get("editorial_rules")
+        or (nd.get_learned_editorial_rules(state_dir) if hasattr(nd, "get_learned_editorial_rules") else [])
+    )
+    comment_sync_res: dict[str, Any] = (
+        nd.sync_live_comment_critiques(yt, CHANNEL_ID, state_dir, api_key=gem_key_boot)
+        if hasattr(nd, "sync_live_comment_critiques")
+        else {"checked_videos": 0, "critique_comments": 0, "rules_added": 0}
+    )
+    if (
+        isinstance(comment_sync_res, dict)
+        and int(comment_sync_res.get("rules_added") or 0) > 0
+        and hasattr(nd, "load_self_learning_memory")
+    ):
+        sl_mem = nd.load_self_learning_memory(state_dir)
+        learned_rules = list(sl_mem.get("editorial_rules") or learned_rules)
     director = nd.KlippingSANeuralDirector(state_dir, dna=clipped_dna)
     neural_summary: dict[str, Any] = {
         "clipped_sa_dna_samples": int(clipped_dna.get("sample_count") or 0),
         "yt_rewards_synced": yt_sync_res,
         "director_episodes": director.editorial_mlp.episodes,
+        "self_learning_schema": sl_mem.get("schema"),
+        "learned_rules_count": len(learned_rules),
+        "comment_critiques_synced": comment_sync_res,
     }
-    if not dry_run and not seed_video_id:
+    ignore_cooldown = str(os.environ.get("KLIPPINGSA_IGNORE_COOLDOWN") or "").strip().lower() in {"1", "true", "yes"}
+    if not dry_run and not seed_video_id and not ignore_cooldown:
         hours_since = _hours_since_last_public_upload(yt, ch_item)
         if hours_since is not None and hours_since < 3.0:
             print(f"[cloud] cooldown_skip hours_since_last_public={hours_since:.2f} (< 3.0h)", flush=True)
@@ -2642,172 +2856,189 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                 "source_checks": [{"report_path": str(ev_path)}],
             }
 
-            def _in_container_editor(root, *, manifest, config):
-                if isinstance(manifest, dict):
-                    from klippingsa_source_dialogue import (
-                        enforce_window_word_alignment,
-                        proofread_sa_transcript_words,
-                        snap_short_sentence_window,
-                    )
+            def _make_short_editor(
+                cur_sl_mem: dict[str, Any],
+                cur_rules: list[str],
+                *,
+                skip_short_receipts: bool = False,
+                disable_unverified_inserts: bool = False,
+            ):
+                def _editor_fn(root, *, manifest, config):
+                    if isinstance(manifest, dict):
+                        from klippingsa_source_dialogue import (
+                            enforce_window_word_alignment,
+                            proofread_sa_transcript_words,
+                            snap_short_sentence_window,
+                        )
 
-                    srcs = manifest.get("sources") or []
-                    src_tr_rec = (srcs[0].get("transcript") or {}) if srcs and isinstance(srcs[0], dict) else {}
-                    tr_path_raw = src_tr_rec.get("path")
-                    tr_words_raw = None
-                    tr_payload_raw = None
-                    if tr_path_raw and Path(str(tr_path_raw)).is_file():
-                        try:
-                            tr_payload_raw = json.loads(Path(str(tr_path_raw)).read_text("utf-8"))
-                            tr_words_raw = tr_payload_raw.get("words") if isinstance(tr_payload_raw, dict) else tr_payload_raw
-                        except Exception:
-                            tr_words_raw = None
-                    for p in manifest.get("projects") or []:
-                        if isinstance(p, dict) and p.get("kind") == "short":
-                            segs_p = p.get("segments") or []
-                            slice_words: list[dict[str, Any]] = []
-                            if segs_p and isinstance(segs_p[0], dict):
-                                seg0_p = segs_p[0]
-                                if seg0_p.get("evidence_attribution"):
-                                    seg0_p["evidence_attribution"] = _resolve_short_display_publisher(
-                                        str(seg0_p.get("evidence_attribution") or ""),
-                                        f"{src0.get('public_title', '')} {cand.get('search_anchor', '')}",
-                                    )
-                                s0 = float(seg0_p.get("source_start", 0.0) or 0.0)
-                                e0 = float(seg0_p.get("source_end", 0.0) or 0.0)
-                                if isinstance(tr_words_raw, list) and tr_words_raw and e0 > s0:
-                                    snapped_s, snapped_e, snap_info = snap_short_sentence_window(tr_words_raw, s0, e0)
-                                    if snap_info.get("snapped") and (abs(snapped_s - s0) > 0.02 or abs(snapped_e - e0) > 0.02):
-                                        can_commit_snap = True
-                                        if p.get("reviewed_camera_plan") and srcs and isinstance(srcs[0], dict) and srcs[0].get("path"):
-                                            try:
-                                                from sources.klippingsa_trace_framing import plan_short_camera
-                                                src_media_p = Path(str(srcs[0]["path"]))
-                                                if src_media_p.is_file():
-                                                    anchors_new = [
-                                                        float(w.get("end", 0.0))
-                                                        for w in tr_words_raw
-                                                        if isinstance(w, dict) and snapped_s <= float(w.get("start", -1.0)) <= float(w.get("end", -1.0)) <= snapped_e
-                                                    ]
-                                                    proof_new = storage.output(f"research/story_trace/shorts/{vid}.snapped.framing.json")
-                                                    proof_new.parent.mkdir(parents=True, exist_ok=True)
-                                                    new_framing = plan_short_camera(
-                                                        src_media_p,
-                                                        snapped_s,
-                                                        snapped_e,
-                                                        anchors_new,
-                                                        str(srcs[0].get("sha256") or src0.get("media_sha256") or ""),
-                                                        proof_new,
-                                                        scene_aware=(os.environ.get("SA_BOT_KLIPPINGSA_SPEAKER_FRAMING") == "1"),
-                                                    )
-                                                    if isinstance(new_framing, dict):
-                                                        p["reviewed_camera_plan"] = new_framing
-                                                    else:
-                                                        can_commit_snap = False
-                                            except Exception:
-                                                can_commit_snap = False
-                                        if can_commit_snap:
-                                            s0, e0 = snapped_s, snapped_e
-                                            seg0_p["source_start"] = s0
-                                            seg0_p["source_end"] = e0
-                                            seg0_p["sentence_start"] = s0
-                                            seg0_p["sentence_end"] = e0
-                                            seg0_p["duration"] = round(e0 - s0, 3)
-                                            print(f"[cloud] short_sentence_snap vid={vid} s0={s0:.3f} e0={e0:.3f}", flush=True)
-
-                                if isinstance(tr_words_raw, list) and e0 > s0:
-                                    aligned_slice, align_fixes = enforce_window_word_alignment(tr_words_raw, s0, e0)
-                                    # Build mapping back into tr_words_raw inside [s0, e0]
-                                    slice_words = [dict(w) for w in aligned_slice]
-                                    if p.get("clip_headline"):
-                                        p["clip_headline"] = _cross_check_short_headline_names(
-                                            str(p["clip_headline"]),
-                                            source_title=str(src0.get("public_title") or ""),
-                                            transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
-                                        )
-                                    fixes_s = proofread_sa_transcript_words(
-                                        slice_words,
-                                        title=str(p.get("clip_headline") or src0.get("public_title") or ""),
-                                        topic=str(cand.get("search_anchor") or ""),
-                                        api_key=gem_key_boot,
-                                    )
-                                    if p.get("clip_headline"):
-                                        p["clip_headline"] = _cross_check_short_headline_names(
-                                            str(p["clip_headline"]),
-                                            source_title=str(src0.get("public_title") or ""),
-                                            transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
-                                        )
-                                    if (fixes_s > 0 or align_fixes > 0) and slice_words:
-                                        outside_pre = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("end", 0.0) or 0.0) <= s0]
-                                        outside_post = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("start", 0.0) or 0.0) >= e0]
-                                        tr_words_raw = [*outside_pre, *slice_words, *outside_post]
-                                        proof_tr_path = Path(str(tr_path_raw)).with_name(f"{vid}.slang_proof.json")
-                                        if isinstance(tr_payload_raw, dict):
-                                            rebuilt_segs = [
-                                                {
-                                                    "start": float(tr_words_raw[0].get("start", 0.0)),
-                                                    "end": float(tr_words_raw[-1].get("end", 0.0)),
-                                                    "text": " ".join(str(x.get("word") or x.get("text") or "").strip() for x in tr_words_raw),
-                                                    "words": list(tr_words_raw),
-                                                }
-                                            ] if tr_words_raw else []
-                                            out_tr_obj = {**tr_payload_raw, "words": tr_words_raw, "segments": rebuilt_segs}
-                                        else:
-                                            out_tr_obj = tr_words_raw
-                                        proof_tr_path.write_text(json.dumps(out_tr_obj, ensure_ascii=False), encoding="utf-8")
-                                        proof_sha = _file_sha(proof_tr_path)
-                                        srcs[0]["transcript"]["path"] = str(proof_tr_path)
-                                        srcs[0]["transcript"]["sha256"] = proof_sha
-                                        if isinstance(manifest.get("source"), dict) and isinstance(manifest["source"].get("transcript"), dict):
-                                            manifest["source"]["transcript"]["path"] = str(proof_tr_path)
-                                            manifest["source"]["transcript"]["sha256"] = proof_sha
-                                        seg0_p["text"] = " ".join(str(w.get("word") or "") for w in slice_words).strip()
-                                        if len(slice_words) >= 4:
-                                            seg0_p["evidence_quote"] = " ".join(str(w.get("word") or "") for w in slice_words[:5]).strip()
-                                        print(f"[cloud] short_slang_proofread vid={vid} fixes={fixes_s} align={align_fixes}", flush=True)
-
-                            if p.get("clip_headline"):
-                                p["clip_headline"] = _cross_check_short_headline_names(
-                                    str(p["clip_headline"]),
-                                    source_title=str(src0.get("public_title") or ""),
-                                    transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
-                                )
-                            framing = _build_short_editorial_framing(
-                                str(p.get("clip_headline") or cand["search_anchor"] or ""),
-                                publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),
-                                source_title=str(src0.get("public_title") or ""),
-                                segment_text=" ".join(str(w.get("word") or "") for w in slice_words),
-                            )
-                            p["short_editorial_thesis"] = framing["short_editorial_thesis"]
-                            if os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") == "1":
-                                p.pop("short_debate_prompt", None)
-                            else:
-                                p["short_debate_prompt"] = framing["short_debate_prompt"]
-                            if framing["short_mid_callout"]:
-                                p["short_mid_callout"] = framing["short_mid_callout"]
-                            else:
-                                p.pop("short_mid_callout", None)
+                        srcs = manifest.get("sources") or []
+                        src_tr_rec = (srcs[0].get("transcript") or {}) if srcs and isinstance(srcs[0], dict) else {}
+                        tr_path_raw = src_tr_rec.get("path")
+                        tr_words_raw = None
+                        tr_payload_raw = None
+                        if tr_path_raw and Path(str(tr_path_raw)).is_file():
                             try:
-                                _attach_short_investigative_receipts(
-                                    p,
-                                    vid=vid,
-                                    words=slice_words,
-                                    headline=str(p.get("clip_headline") or cand["search_anchor"] or ""),
-                                    source_title=str(src0.get("public_title") or ""),
+                                tr_payload_raw = json.loads(Path(str(tr_path_raw)).read_text("utf-8"))
+                                tr_words_raw = tr_payload_raw.get("words") if isinstance(tr_payload_raw, dict) else tr_payload_raw
+                            except Exception:
+                                tr_words_raw = None
+                        extra_asr = cur_sl_mem.get("asr_corrections") if isinstance(cur_sl_mem, dict) else None
+                        for p in manifest.get("projects") or []:
+                            if isinstance(p, dict) and p.get("kind") == "short":
+                                segs_p = p.get("segments") or []
+                                slice_words: list[dict[str, Any]] = []
+                                if segs_p and isinstance(segs_p[0], dict):
+                                    seg0_p = segs_p[0]
+                                    if seg0_p.get("evidence_attribution"):
+                                        seg0_p["evidence_attribution"] = _resolve_short_display_publisher(
+                                            str(seg0_p.get("evidence_attribution") or ""),
+                                            f"{src0.get('public_title', '')} {cand.get('search_anchor', '')}",
+                                        )
+                                    s0 = float(seg0_p.get("source_start", 0.0) or 0.0)
+                                    e0 = float(seg0_p.get("source_end", 0.0) or 0.0)
+                                    if isinstance(tr_words_raw, list) and tr_words_raw and e0 > s0:
+                                        snapped_s, snapped_e, snap_info = snap_short_sentence_window(tr_words_raw, s0, e0)
+                                        if snap_info.get("snapped") and (abs(snapped_s - s0) > 0.02 or abs(snapped_e - e0) > 0.02):
+                                            can_commit_snap = True
+                                            if p.get("reviewed_camera_plan") and srcs and isinstance(srcs[0], dict) and srcs[0].get("path"):
+                                                try:
+                                                    from sources.klippingsa_trace_framing import plan_short_camera
+                                                    src_media_p = Path(str(srcs[0]["path"]))
+                                                    if src_media_p.is_file():
+                                                        anchors_new = [
+                                                            float(w.get("end", 0.0))
+                                                            for w in tr_words_raw
+                                                            if isinstance(w, dict) and snapped_s <= float(w.get("start", -1.0)) <= float(w.get("end", -1.0)) <= snapped_e
+                                                        ]
+                                                        proof_new = storage.output(f"research/story_trace/shorts/{vid}.snapped.framing.json")
+                                                        proof_new.parent.mkdir(parents=True, exist_ok=True)
+                                                        new_framing = plan_short_camera(
+                                                            src_media_p,
+                                                            snapped_s,
+                                                            snapped_e,
+                                                            anchors_new,
+                                                            str(srcs[0].get("sha256") or src0.get("media_sha256") or ""),
+                                                            proof_new,
+                                                            scene_aware=(os.environ.get("SA_BOT_KLIPPINGSA_SPEAKER_FRAMING") == "1"),
+                                                        )
+                                                        if isinstance(new_framing, dict):
+                                                            p["reviewed_camera_plan"] = new_framing
+                                                        else:
+                                                            can_commit_snap = False
+                                                except Exception:
+                                                    can_commit_snap = False
+                                            if can_commit_snap:
+                                                s0, e0 = snapped_s, snapped_e
+                                                seg0_p["source_start"] = s0
+                                                seg0_p["source_end"] = e0
+                                                seg0_p["sentence_start"] = s0
+                                                seg0_p["sentence_end"] = e0
+                                                seg0_p["duration"] = round(e0 - s0, 3)
+                                                print(f"[cloud] short_sentence_snap vid={vid} s0={s0:.3f} e0={e0:.3f}", flush=True)
+
+                                    if isinstance(tr_words_raw, list) and e0 > s0:
+                                        aligned_slice, align_fixes = enforce_window_word_alignment(tr_words_raw, s0, e0)
+                                        slice_words = [dict(w) for w in aligned_slice]
+                                        if p.get("clip_headline"):
+                                            p["clip_headline"] = _cross_check_short_headline_names(
+                                                str(p["clip_headline"]),
+                                                source_title=str(src0.get("public_title") or ""),
+                                                transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
+                                            )
+                                        fixes_s = proofread_sa_transcript_words(
+                                            slice_words,
+                                            title=str(p.get("clip_headline") or src0.get("public_title") or ""),
+                                            topic=str(cand.get("search_anchor") or ""),
+                                            api_key=gem_key_boot,
+                                            extra_asr_corrections=extra_asr if isinstance(extra_asr, dict) else None,
+                                        )
+                                        if p.get("clip_headline"):
+                                            p["clip_headline"] = _cross_check_short_headline_names(
+                                                str(p["clip_headline"]),
+                                                source_title=str(src0.get("public_title") or ""),
+                                                transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
+                                            )
+                                        if (fixes_s > 0 or align_fixes > 0) and slice_words:
+                                            outside_pre = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("end", 0.0) or 0.0) <= s0]
+                                            outside_post = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("start", 0.0) or 0.0) >= e0]
+                                            tr_words_raw = [*outside_pre, *slice_words, *outside_post]
+                                            proof_tr_path = Path(str(tr_path_raw)).with_name(f"{vid}.slang_proof.json")
+                                            if isinstance(tr_payload_raw, dict):
+                                                rebuilt_segs = [
+                                                    {
+                                                        "start": float(tr_words_raw[0].get("start", 0.0)),
+                                                        "end": float(tr_words_raw[-1].get("end", 0.0)),
+                                                        "text": " ".join(str(x.get("word") or x.get("text") or "").strip() for x in tr_words_raw),
+                                                        "words": list(tr_words_raw),
+                                                    }
+                                                ] if tr_words_raw else []
+                                                out_tr_obj = {**tr_payload_raw, "words": tr_words_raw, "segments": rebuilt_segs}
+                                            else:
+                                                out_tr_obj = tr_words_raw
+                                            proof_tr_path.write_text(json.dumps(out_tr_obj, ensure_ascii=False), encoding="utf-8")
+                                            proof_sha = _file_sha(proof_tr_path)
+                                            srcs[0]["transcript"]["path"] = str(proof_tr_path)
+                                            srcs[0]["transcript"]["sha256"] = proof_sha
+                                            if isinstance(manifest.get("source"), dict) and isinstance(manifest["source"].get("transcript"), dict):
+                                                manifest["source"]["transcript"]["path"] = str(proof_tr_path)
+                                                manifest["source"]["transcript"]["sha256"] = proof_sha
+                                            seg0_p["text"] = " ".join(str(w.get("word") or "") for w in slice_words).strip()
+                                            if len(slice_words) >= 4:
+                                                seg0_p["evidence_quote"] = " ".join(str(w.get("word") or "") for w in slice_words[:5]).strip()
+                                            print(f"[cloud] short_slang_proofread vid={vid} fixes={fixes_s} align={align_fixes}", flush=True)
+
+                                if p.get("clip_headline"):
+                                    p["clip_headline"] = _cross_check_short_headline_names(
+                                        str(p["clip_headline"]),
+                                        source_title=str(src0.get("public_title") or ""),
+                                        transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
+                                    )
+                                framing = _build_short_editorial_framing(
+                                    str(p.get("clip_headline") or cand["search_anchor"] or ""),
                                     publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),
-                                    work_dir=storage.output(f"research/short_receipts_{vid}"),
-                                    api_key=gem_key_boot,
+                                    source_title=str(src0.get("public_title") or ""),
+                                    segment_text=" ".join(str(w.get("word") or "") for w in slice_words),
                                 )
-                            except Exception as sr_exc:
-                                print(f"[cloud] short_receipts_skip vid={vid} err={type(sr_exc).__name__}: {str(sr_exc)[:180]}", flush=True)
-                return story_first.run(
-                    root,
-                    manifest=manifest,
-                    config={**config, "output_root": "renders", "render": {**(config.get("render") or {}), "encoder_threads": 4}},
-                )
+                                p["short_editorial_thesis"] = framing["short_editorial_thesis"]
+                                if os.environ.get("SA_BOT_KLIPPINGSA_SHORT_VERDICT_OUTRO", "1") == "1":
+                                    p.pop("short_debate_prompt", None)
+                                else:
+                                    p["short_debate_prompt"] = framing["short_debate_prompt"]
+                                if framing["short_mid_callout"]:
+                                    p["short_mid_callout"] = framing["short_mid_callout"]
+                                else:
+                                    p.pop("short_mid_callout", None)
+                                try:
+                                    _attach_short_investigative_receipts(
+                                        p,
+                                        vid=vid,
+                                        words=slice_words,
+                                        headline=str(p.get("clip_headline") or cand["search_anchor"] or ""),
+                                        source_title=str(src0.get("public_title") or ""),
+                                        publisher=str(src0.get("publisher") or cand["publisher_hint"] or ""),
+                                        work_dir=storage.output(f"research/short_receipts_{vid}"),
+                                        api_key=gem_key_boot,
+                                        learned_rules=cur_rules,
+                                        skip_short_receipts=skip_short_receipts,
+                                        disable_unverified_inserts=disable_unverified_inserts,
+                                    )
+                                except Exception as sr_exc:
+                                    print(f"[cloud] short_receipts_skip vid={vid} err={type(sr_exc).__name__}: {str(sr_exc)[:180]}", flush=True)
+                    return story_first.run(
+                        root,
+                        manifest=manifest,
+                        config={
+                            **config,
+                            "output_root": "renders",
+                            **({"disable_unverified_inserts": True} if disable_unverified_inserts else {}),
+                            "render": {**(config.get("render") or {}), "encoder_threads": 4},
+                        },
+                    )
+                return _editor_fn
 
             selection_attempts += 1
             print(f"[cloud] review_short_start vid={vid}", flush=True)
-            res = review_short(APP_ROOT, trace, editor=_in_container_editor)
+            res = review_short(APP_ROOT, trace, editor=_make_short_editor(sl_mem, learned_rules))
             rendered = res.get("rendered") or []
             if rendered:
                 render_attempts += 1
@@ -2951,18 +3182,83 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
             )
             import klippingsa_external_watchdog as _short_wd
 
-            short_wd_title = _enrich_short_title(
-                str(proj.get("clip_headline") or cand.get("search_anchor") or src0.get("public_title") or ""),
-                publisher=str(src0.get("publisher") or ""),
-                source_title=str(src0.get("public_title") or ""),
-            )
-            short_wd_res = _short_wd.audit_rendered_short_video(
+            def _repair_short_render(updated_mem: dict[str, Any], _prior_wd: dict[str, Any]) -> dict[str, Any] | None:
+                nonlocal learned_rules
+                rep_rules = list(
+                    updated_mem.get("editorial_rules")
+                    or learned_rules
+                )
+                learned_rules = rep_rules
+                rep_res = review_short(
+                    APP_ROOT,
+                    trace,
+                    editor=_make_short_editor(
+                        updated_mem,
+                        rep_rules,
+                        skip_short_receipts=True,
+                        disable_unverified_inserts=True,
+                    ),
+                )
+                rep_rendered = rep_res.get("rendered") or []
+                if not rep_rendered or rep_res.get("production_ready") is not True:
+                    return None
+                rep_edl = json.loads((Path(rep_res["run_dir"]) / "edl.json").read_text("utf-8"))
+                rep_proj = rep_edl["projects"][0]
+                rep_seg0 = rep_proj["segments"][0]
+                rep_mp, rep_sha, rep_tot_dur, rep_has_outro = _append_short_verdict_outro_card(
+                    Path(rep_rendered[0]["path"]),
+                    vid=vid,
+                    headline=str(rep_proj.get("clip_headline") or cand.get("search_anchor") or ""),
+                    source_title=str(src0.get("public_title") or ""),
+                    segment_text=str(rep_seg0.get("text") or ""),
+                    storage=storage,
+                    api_key=gem_key_boot,
+                )
+                return {
+                    "media_path": rep_mp,
+                    "media_sha": rep_sha,
+                    "verdict_total_dur": rep_tot_dur,
+                    "has_verdict_outro": rep_has_outro,
+                    "proj": rep_proj,
+                    "seg0": rep_seg0,
+                }
+
+            (
                 media_path,
-                title=short_wd_title,
-                publisher=str(src0.get("publisher") or ""),
-                source_title=str(src0.get("public_title") or ""),
-                temp_dir=storage.temp_dir,
+                media_sha,
+                verdict_total_dur,
+                has_verdict_outro,
+                proj,
+                seg0,
+                short_wd_res,
+                sl_mem,
+                auto_repaired,
+            ) = _run_short_watchdog_and_repair(
+                vid=vid,
+                media_path=media_path,
+                media_sha=media_sha,
+                verdict_total_dur=verdict_total_dur,
+                has_verdict_outro=has_verdict_outro,
+                proj=proj,
+                seg0=seg0,
+                cand=cand,
+                src0=src0,
+                storage=storage,
+                state_dir=state_dir,
+                sl_mem=sl_mem,
+                nd_mod=nd,
+                director=director,
+                audit_fn=_short_wd.audit_rendered_short_video,
+                repair_render_fn=_repair_short_render,
             )
+            neural_summary["learned_rules_count"] = len(learned_rules)
+            neural_summary["short_watchdog_last"] = {
+                "vid": vid,
+                "passed": short_wd_res.get("passed"),
+                "score": short_wd_res.get("watchability_score"),
+                "receipts_quality_score": short_wd_res.get("receipts_quality_score"),
+                "auto_repaired": auto_repaired,
+            }
             if (
                 not short_wd_res.get("passed")
                 and short_wd_res.get("failure_codes") != ["WATCHDOG_AUDIT_UNAVAILABLE"]
@@ -2975,9 +3271,13 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                     "reason": wd_reason,
                     "av_score": av_score,
                     "watchdog_score": short_wd_res.get("watchability_score"),
+                    "receipts_quality_score": short_wd_res.get("receipts_quality_score"),
+                    "failure_codes": short_wd_res.get("failure_codes"),
+                    "repair_hint": short_wd_res.get("repair_hint"),
+                    "auto_repair_attempted": auto_repaired,
                 })
                 _record_recent_hold(persist, recent_holds, vid=vid, reason=wd_reason, av_score=av_score)
-                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token)
+                _flush_run_report(persist=persist, stamp=stamp, dry_run=dry_run, published_receipt=None, attempts=attempts, creds=creds, vol_token=vol_token, neural_summary=neural_summary)
                 continue
             try:
                 preview_path = persist / "state/latest_short_preview.jpg"

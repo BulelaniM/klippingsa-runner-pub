@@ -724,6 +724,45 @@ def is_ambiguous_sa_nickname_query(query: str) -> bool:
     return len(tokens) == 1 and tokens[0] in _AMBIGUOUS_SA_SINGLE_NICKNAMES
 
 
+def _get_sl_memory(state_dir: Path | None = None) -> dict[str, Any]:
+    try:
+        from klippingsa_neural_director import load_self_learning_memory
+
+        eff_sd = state_dir or (Path(os.environ["KLIPPINGSA_STATE_DIR"]) if os.environ.get("KLIPPINGSA_STATE_DIR") else None)
+        return load_self_learning_memory(eff_sd)
+    except Exception:
+        return {}
+
+
+def _matches_learned_entity_mismatch(
+    cand_text: str,
+    entity_text: str,
+    *,
+    ctx_text: str = "",
+    state_dir: Path | None = None,
+) -> str | None:
+    mem = _get_sl_memory(state_dir)
+    em_map = mem.get("entity_mismatches") if isinstance(mem, dict) else None
+    if not isinstance(em_map, dict) or not em_map:
+        return None
+    ent_low = re.sub(r"\s+", " ", str(entity_text or "")).strip().casefold()
+    ent_toks = set(re.findall(r"[a-z0-9]{3,}", ent_low))
+    cand_low = str(cand_text or "").casefold()
+    ctx_low = str(ctx_text or "").casefold()
+    for key, bad_list in em_map.items():
+        k_low = re.sub(r"\s+", " ", str(key or "")).strip().casefold()
+        if not k_low:
+            continue
+        k_toks = set(re.findall(r"[a-z0-9]{3,}", k_low))
+        if not (k_low == "*" or k_low in ent_low or (k_toks and (k_toks & ent_toks))):
+            continue
+        for bad in (bad_list if isinstance(bad_list, list) else [bad_list]):
+            b_low = re.sub(r"\s+", " ", str(bad or "")).strip().casefold()
+            if b_low and b_low in cand_low and b_low not in ctx_low:
+                return b_low
+    return None
+
+
 def _wikipedia_candidate_matches_context(
     title: str,
     extract: str,
@@ -731,6 +770,7 @@ def _wikipedia_candidate_matches_context(
     *,
     expected_entity: str = "",
     context_text: str = "",
+    state_dir: Path | None = None,
 ) -> bool:
     """Reject overseas namesakes, cross-entity collisions, disambiguations, and non-matching bios."""
     t_str = str(title or "").strip()
@@ -755,6 +795,8 @@ def _wikipedia_candidate_matches_context(
     if "kaybee" in target_low and "akeem" not in ctx_low:
         if "prince akeem" in comb_low or "coming to america" in comb_low:
             return False
+    if _matches_learned_entity_mismatch(comb_low, target_src, ctx_text=ctx_low, state_dir=state_dir):
+        return False
 
     # Require multi-token named entities to match ALL distinctive name tokens cleanly in title+extract
     name_toks = [
@@ -779,6 +821,7 @@ def _is_web_snippet_relevant(
     *,
     entity_q: str,
     topic_blob: str,
+    state_dir: Path | None = None,
 ) -> bool:
     """Require press/web snippets to match entity AND topic context (rejecting off-topic promo or unrelated people)."""
     comb = re.sub(r"\s+", " ", f"{title_s or ''} {snippet_s or ''}").strip()
@@ -790,6 +833,13 @@ def _is_web_snippet_relevant(
         return False
     if _FOREIGN_NAMESAKE_RE.search(comb_low) and not _FOREIGN_NAMESAKE_RE.search(f"{entity_q} {topic_low}"):
         return False
+    if _matches_learned_entity_mismatch(comb_low, entity_q, ctx_text=topic_low, state_dir=state_dir):
+        return False
+    mem = _get_sl_memory(state_dir)
+    for bp in (mem.get("banned_callout_patterns") or []):
+        bp_low = re.sub(r"\s+", " ", str(bp or "")).strip().casefold()
+        if bp_low and bp_low in comb_low and bp_low not in topic_low:
+            return False
 
     ent_str = str(entity_q or "").strip()
     ent_toks = [
