@@ -1623,7 +1623,14 @@ def _sync_and_write_transcript_json(
         if not isinstance(row, dict):
             continue
         tok = str(row.get("word") or row.get("text") or "").strip()
-        if not tok or not re.search(r"[\w']", tok):
+        if not tok:
+            continue
+        if not re.search(r"[^\W_]", tok):
+            if clean_words and tok in {".", ",", "!", "?", ";", ":"}:
+                prev_tok = str(clean_words[-1].get("word") or "").strip()
+                if prev_tok and not prev_tok.endswith(tok):
+                    clean_words[-1]["word"] = f"{prev_tok}{tok}"
+                    clean_words[-1]["text"] = clean_words[-1]["word"]
             continue
         w_copy = dict(row)
         w_copy["word"] = tok
@@ -1750,7 +1757,7 @@ _SA_TTS_LEXICON: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bShabba\b", re.I), "Shah-bah"),
     (re.compile(r"\bTyla\b", re.I), "Tie-lah"),
     (re.compile(r"\bSy['’]Rai\b", re.I), "Sigh-Rye"),
-    (re.compile(r"\bMacG\b", re.I), "Mac-Gee"),
+    (re.compile(r"\bMacG\b", re.I), "Mac G"),
     (re.compile(r"\bSonwabile\b", re.I), "Son-wah-bee-leh"),
     (re.compile(r"\bMaphorisa\b", re.I), "Mah-poh-ree-sah"),
     (re.compile(r"\bPhori\b", re.I), "Poh-ree"),
@@ -2285,7 +2292,7 @@ def _split_passage_into_three_acts(
 
     def _pick_end_idx(start_idx: int, target_dur: float, min_d: float, max_d: float, max_allowed_idx: int) -> int | None:
         s0 = float(sents[start_idx]["start"])
-        cands: list[tuple[tuple[int, int, int, float], int]] = []
+        cands: list[tuple[tuple[int, int, float], int]] = []
         for idx_j in range(start_idx + 1, min(len(sents), max_allowed_idx + 1)):
             e0 = float(sents[idx_j]["end"])
             dur = e0 - s0
@@ -2293,13 +2300,14 @@ def _split_passage_into_three_acts(
                 continue
             if is_inside_word(s0, raw_words_all) or is_inside_word(e0, raw_words_all):
                 continue
-            term = 1 if _is_terminal_sent(sents[idx_j]) else 0
-            if term == 0 and _ends_dangling_tok(sents[idx_j]):
+            # Require strict terminal sentence punctuation (. ! ?) so hosts are never cut mid-sentence
+            if not _is_terminal_sent(sents[idx_j]):
                 continue
             gap = _next_word_gap(sents[idx_j])
-            breath_ok = 1 if gap >= 0.30 else (0 if gap >= 0.14 else -1)
-            if term == 1 or gap >= 0.30:
-                cands.append(((term, 1 if (term == 1 and gap >= 0.25) else 0, breath_ok, -abs(dur - target_dur)), idx_j))
+            if gap < 0.08:
+                continue
+            breath_rank = 2 if gap >= 0.25 else (1 if gap >= 0.15 else 0)
+            cands.append(((breath_rank, 1 if not _ends_dangling_tok(sents[idx_j]) else 0, -abs(dur - target_dur)), idx_j))
         if not cands:
             return None
         return max(cands, key=lambda item: item[0])[1]
@@ -2323,10 +2331,11 @@ def _split_passage_into_three_acts(
         act_w = [w for s in sents[si : ei + 1] for w in (s.get("words") or [])]
         a_s = _snap_outside_word(float(act_w[0]["start"]) if act_w else float(sents[si]["start"]), forward=True)
         a_e = _snap_outside_word(float(act_w[-1]["end"]) if act_w else float(sents[ei]["end"]), forward=False)
-        # Preserve up to 0.25s natural trailing breath when free of the next word
+        # Preserve natural trailing silence (>=0.15s preferred, up to 0.25s) cleanly before next word
         gap_after = _next_word_gap(sents[ei])
-        if gap_after >= 0.28:
-            pad_e = round(a_e + min(0.25, max(0.0, gap_after - 0.04)), 3)
+        if gap_after >= 0.15:
+            want_pad = min(0.25, max(0.15 if gap_after >= 0.19 else 0.08, gap_after - 0.04))
+            pad_e = round(a_e + want_pad, 3)
             if not is_inside_word(pad_e, raw_words_all):
                 a_e = pad_e
         act_text = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in act_w)
@@ -2833,11 +2842,28 @@ def _render_host_commentary_card_png(
     in_x = cx + int(cw * 0.07)
     in_w = int(cw * 0.86)
     y_cur = cy + int(ch * 0.10)
-    f_pill = _fnt(max(16, int(height * 0.021)), True)
-    pill_w = min(in_w, int(draw.textlength(card_heading, font=f_pill) + 34))
+    pill_start_sz = max(16, int(height * 0.021))
+    pill_min_sz = max(10, int(height * 0.012))
+    pill_sz = pill_start_sz
+    pill_pad_x = 16
+    f_pill = _fnt(pill_sz, True)
+    for try_psz in range(pill_start_sz, pill_min_sz - 1, -1):
+        cand_f = _fnt(try_psz, True)
+        cand_pad = 16 if try_psz >= 14 else 11
+        if (draw.textlength(card_heading, font=cand_f) + (2 * cand_pad)) <= in_w:
+            pill_sz = try_psz
+            pill_pad_x = cand_pad
+            f_pill = cand_f
+            break
+        pill_sz = try_psz
+        pill_pad_x = cand_pad
+        f_pill = cand_f
+    pill_text_w = draw.textlength(card_heading, font=f_pill)
+    pill_w = min(in_w, int(pill_text_w + (2 * pill_pad_x)))
     pill_h = max(34, int(height * 0.042))
     draw.rounded_rectangle([in_x, y_cur, in_x + pill_w, y_cur + pill_h], radius=10, fill="#FFD047")
-    draw.text((in_x + 16, y_cur + int(pill_h * 0.20)), card_heading, font=f_pill, fill="#090D18")
+    pill_ty = y_cur + max(4, (pill_h - pill_sz) // 2 - 1)
+    draw.text((in_x + pill_pad_x, pill_ty), card_heading, font=f_pill, fill="#090D18")
     y_cur += pill_h + int(ch * 0.07)
 
     y_box_max = cy + ch - int(ch * 0.08)
@@ -2912,6 +2938,8 @@ def _render_host_commentary_card_png(
         "body_font_size": chosen_sz,
         "wrapped_lines": len(wrapped_lines),
         "body_overflow": bool(y_cur > y_box_max + 2),
+        "pill_font_size": pill_sz,
+        "pill_overflow": bool(pill_text_w + (2 * pill_pad_x) > in_w + 2),
     }
 
 
@@ -5576,6 +5604,119 @@ def _select_multi_clip_story_acts(
     }
 
 
+def _prepare_and_hash_story_clip_transcript(
+    src_entry: dict[str, Any],
+    raw_words: list[dict[str, Any]],
+    *,
+    vid: str,
+    title: str = "",
+    topic: str = "",
+    api_key: str = "",
+    extra_asr_corrections: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Strip empty punctuation-only tokens and run SA proofreading, syncing src_entry transcript path/sha256."""
+    import inspect
+    from klippingsa_source_dialogue import proofread_sa_transcript_words
+
+    has_bad_tok = any(
+        not isinstance(w, dict)
+        or not str(w.get("word") or w.get("text") or "").strip()
+        or not re.search(r"[^\W_]", str(w.get("word") or w.get("text") or ""))
+        or "text" not in w
+        for w in raw_words
+    )
+    work_words = [dict(w) for w in raw_words if isinstance(w, dict)]
+    pr_kw: dict[str, Any] = {"title": title, "topic": topic, "api_key": api_key}
+    if extra_asr_corrections and "extra_asr_corrections" in inspect.signature(proofread_sa_transcript_words).parameters:
+        pr_kw["extra_asr_corrections"] = dict(extra_asr_corrections)
+    pr_fixes = 0
+    try:
+        pr_fixes = proofread_sa_transcript_words(work_words, **pr_kw)
+    except Exception:
+        pr_fixes = 0
+    if has_bad_tok or pr_fixes > 0:
+        src_tr = Path(src_entry["transcript_path"])
+        sync_tr = src_tr.with_name(f"{vid}.story_sync.json")
+        sync_sha = _sync_and_write_transcript_json(src_tr, sync_tr, work_words)
+        src_entry["transcript_path"] = str(sync_tr)
+        src_entry["transcript_sha256"] = sync_sha
+        return _extract_word_list(sync_tr)
+    return raw_words
+
+
+def _bind_story_act_to_source_transcript(
+    act: dict[str, Any],
+    *,
+    clip_words: list[dict[str, Any]],
+) -> tuple[float, float, list[dict[str, Any]], str, str]:
+    """Verify & snap one trending_multi_clip act cleanly to its own source transcript words and sentence bounds."""
+    from cut_scorer import is_inside_word, sentence_completeness
+
+    a_s = float(act["start"])
+    a_e = float(act["end"])
+    act_w = [
+        w for w in clip_words
+        if float(w.get("end", 0.0)) > float(w.get("start", 0.0))
+        and float(w.get("end", 0.0)) > a_s
+        and float(w.get("start", 0.0)) < a_e
+        and re.search(r"[^\W_]", str(w.get("word") or w.get("text") or ""))
+    ]
+    if not act_w:
+        return a_s, a_e, [], str(act.get("text") or ""), str(act.get("evidence_quote") or "")
+    while len(act_w) > 6:
+        cand_txt = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in act_w)
+        if sentence_completeness(cand_txt)[0]:
+            break
+        act_w.pop()
+    a_s = min(a_s, float(act_w[0]["start"]))
+    a_e = float(act_w[-1]["end"])
+    if is_inside_word(a_s, clip_words):
+        ov_s = [float(w["end"]) for w in clip_words if float(w.get("start", 0.0)) < a_s < float(w.get("end", 0.0))]
+        if ov_s:
+            a_s = max(ov_s) + 0.015
+            act_w = [w for w in act_w if float(w.get("start", 0.0)) >= a_s - 0.002]
+    nxt_starts = [float(w["start"]) for w in clip_words if float(w.get("start", 0.0)) >= a_e - 0.001]
+    gap_after = (min(nxt_starts) - a_e) if nxt_starts else 0.40
+    if gap_after >= 0.16:
+        pad_e = round(a_e + min(0.20, max(0.08, gap_after - 0.04)), 3)
+        if not is_inside_word(pad_e, clip_words):
+            a_e = pad_e
+    if is_inside_word(a_e, clip_words):
+        ov_e = [float(w["start"]) for w in clip_words if float(w.get("start", 0.0)) < a_e < float(w.get("end", 0.0))]
+        if ov_e:
+            a_e = round(min(ov_e) - 0.015, 3)
+    bound_txt = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in act_w)
+    return round(a_s, 3), round(a_e, 3), act_w, bound_txt, _pick_evidence_quote(act_w)
+
+
+def _deduplicate_social_cards(social_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove duplicate tweet/fan/callout cards by (sha256, card_path) and normalized text signature."""
+    deduped: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    seen_sigs: set[tuple[str, str, str, str]] = set()
+    for sc in (social_cards or []):
+        if not isinstance(sc, dict):
+            continue
+        c_sha = str(sc.get("sha256") or "").strip().lower()
+        c_path = str(sc.get("card_path") or "").strip().lower()
+        if (c_sha and c_sha in seen_paths) or (c_path and c_path in seen_paths):
+            continue
+        c_kind = re.sub(r"\s+", " ", str(sc.get("card_kind") or "")).strip().casefold()
+        c_auth = re.sub(r"\s+", " ", str(sc.get("author") or sc.get("headline") or "")).strip().casefold()
+        c_badge = re.sub(r"\s+", " ", str(sc.get("badge_tag") or "")).strip().casefold()
+        c_txt = re.sub(r"[^a-z0-9]+", " ", str(sc.get("text") or sc.get("body") or "").casefold()).strip()
+        sig = (c_kind, c_auth, c_badge, c_txt)
+        if sig in seen_sigs and any(sig):
+            continue
+        if c_sha:
+            seen_paths.add(c_sha)
+        if c_path:
+            seen_paths.add(c_path)
+        seen_sigs.add(sig)
+        deduped.append(sc)
+    return deduped
+
+
 def _build_trending_story_job(
     cand: dict[str, Any],
     *,
@@ -5587,6 +5728,7 @@ def _build_trending_story_job(
     gem_key_boot: str,
     v2_receipts: bool,
     v3_masterclass: bool,
+    extra_asr_corrections: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Acquire 2-3 distinct-creator clips for a trending topic and assemble a trending_multi_clip job."""
     from sources.klippingsa_trace_short import SPINE
@@ -5654,6 +5796,15 @@ def _build_trending_story_job(
         if cl_eval["hard_reject_reason"] or cl_eval["source_score"] < 0.45:
             continue
         cl_words = _extract_word_list(Path(src_entry["transcript_path"]))
+        cl_words = _prepare_and_hash_story_clip_transcript(
+            src_entry,
+            cl_words,
+            vid=cl_vid,
+            title=str(src_entry.get("public_title") or cl_title_hint),
+            topic=str(cand.get("topic") or ""),
+            api_key=gem_key_boot,
+            extra_asr_corrections=extra_asr_corrections,
+        )
         cl_sents = _sentence_spans(cl_words)
         if len(cl_sents) < 3:
             continue
@@ -5714,15 +5865,16 @@ def _build_trending_story_job(
                     "source_sha256": a_src["media_sha256"],
                 },
             }
-        a_s = float(act["start"])
-        a_e = float(act["end"])
+        a_s, a_e, bound_act_words, bound_act_text, bound_ev_quote = _bind_story_act_to_source_transcript(
+            act,
+            clip_words=clip["words"],
+        )
         a_dur = max(0.5, a_e - a_s)
         act_spans.append((cum_t, cum_t + a_dur, Path(a_src["path"]), a_s))
-        for w in clip["words"]:
-            if float(w.get("end", 0.0)) >= a_s - 0.1 and float(w.get("start", 0.0)) <= a_e + 0.1:
-                w_s = max(0.0, round(cum_t + (float(w["start"]) - a_s), 3))
-                w_e = max(w_s + 0.04, round(cum_t + (float(w["end"]) - a_s), 3))
-                passage_words.append({**w, "start": w_s, "end": w_e})
+        for w in bound_act_words:
+            w_s = max(0.0, round(cum_t + (float(w["start"]) - a_s), 3))
+            w_e = max(w_s + 0.04, round(cum_t + (float(w["end"]) - a_s), 3))
+            passage_words.append({**w, "start": w_s, "end": w_e})
         ev_id = f"{a_vid}-story-act-{act_idx + 1}"
         seg: dict[str, Any] = {
             "id": ev_id,
@@ -5733,8 +5885,8 @@ def _build_trending_story_job(
             "sentence_start": a_s,
             "sentence_end": a_e,
             "evidence_ids": [ev_id],
-            "text": act["text"],
-            "evidence_quote": _pick_evidence_quote(act["words"]),
+            "text": bound_act_text,
+            "evidence_quote": bound_ev_quote,
             "quote_verified": True,
             "quote_verification_basis": "EXACT_HASH_BOUND_ASR_MATCH_NOT_LISTENING_VERIFICATION",
             "quote_audio_verified": False,
@@ -6462,6 +6614,7 @@ def execute_long_cloud_cycle(
                     gem_key_boot=gem_key_boot,
                     v2_receipts=v2_receipts,
                     v3_masterclass=v3_masterclass,
+                    extra_asr_corrections=(sl_mem.get("asr_corrections") if isinstance(sl_mem, dict) else None),
                 )
                 print(
                     f"[cloud-long] story_acquire_done bundle={bundle_id} ok={story_job is not None} "
@@ -7197,6 +7350,7 @@ def execute_long_cloud_cycle(
                             if isinstance(sc, dict)
                             and (sc.get("card_kind") != "editorial_callout" or sc.get("is_investigative") is True)
                         ]
+                    social_cards = _deduplicate_social_cards(social_cards)
                     if act_spans and cand_story_mode == "single_clip":
                         for sc_row in social_cards:
                             if isinstance(sc_row, dict) and sc_row.get("source_trigger_s") is None:

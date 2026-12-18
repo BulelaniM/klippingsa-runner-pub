@@ -1,6 +1,6 @@
 {
   "schema": "KLIPPINGSA_SELF_LEARNING_MEMORY_V1",
-  "updated_at": "2026-12-18T00:00:00+00:00",
+  "updated_at": "2026-12-18T12:15:00+00:00",
   "entity_mismatches": {
     "shabba": [
       "shabba ranks",
@@ -19,13 +19,23 @@
     "sol": [
       "chillers lager",
       "namibia beer launch"
+    ],
+    "phil": [
+      "the da outsmarted",
+      "da outsmarted everyone",
+      "botswana"
+    ],
+    "*": [
+      "the da outsmarted",
+      "da outsmarted everyone",
+      "botswana"
     ]
   },
   "tts_pronunciations": {
     "Shabba": "Shah-bah",
     "Tyla": "Tie-lah",
     "Sy'Rai": "Sigh-Rye",
-    "MacG": "Mac-Gee",
+    "MacG": "Mac G",
     "Sol Phenduka": "Sol Pen-doo-kah",
     "Sonwabile": "Son-wah-bee-leh",
     "Maphorisa": "Mah-poh-ree-sah",
@@ -43,14 +53,19 @@
     "what happened next",
     "did you catch what",
     "chillers lager",
-    "notice how the key claims"
+    "notice how the key claims",
+    "the da outsmarted"
   ],
   "editorial_rules": [
     "Block ambiguous single-token SA nicknames (shabba, sol, ghost, zille, yanda, mohau, seemo, bonita) from unpaired Wikipedia image search.",
     "Require press snippets and investigative callouts to share entity and topic keywords with topic_anchor/transcript and ban circular questions.",
     "Strip unsupported emojis before Pillow draw.text() and place Tweet cards away from busy embedded-tweet halves.",
     "Suppress hallucinated Account Verified badges and unverified stock protest inserts.",
-    "Finish Analyst Desk commentary cards cleanly on full sentences with automatic font step-down."
+    "Finish Analyst Desk commentary cards cleanly on full sentences with automatic font step-down.",
+    "Block unrelated clickbait YouTube thumbnails (the da outsmarted, botswana politics/sports) and require topic keyword overlap before Ken-Burns fallback.",
+    "Deduplicate verified_social_cards and viral_inserts strictly by sha256/path/normalized content so no fan comment or slang card repeats.",
+    "Lock show host identities (Phil Mphela is Read The Room co-host; MacG/Sol/Shabba are Podcast And Chill hosts) so hosts are never framed as outsiders.",
+    "Suppress KlippingSA body word captions whenever a Short already has burned-in bottom-third subtitles to prevent double subtitles."
   ],
   "audit_history": []
 }

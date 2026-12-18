@@ -379,11 +379,16 @@ def _remap_jump_cut_time(t: float, keep_spans: list[tuple[float, float]] | list[
     return round(cursor, 4)
 
 
+_EXTRA_EXPLICIT_PROFANITY_STEMS = (
+    "fuck", "shit", "bitch", "bullshit", "motherfuck", "asshole", "dickhead", "fokken", "poes", "naai", "kak",
+)
+
+
 def _mask_caption_profanity(text: str, extra_terms: tuple[str, ...] = ()) -> str:
     """Mask profanity words in caption lines when profanity audio dips are active."""
     from klippingsa_audio_dips import DEFAULT_TERMS
 
-    terms = DEFAULT_TERMS | {str(term).casefold() for term in extra_terms}
+    terms = DEFAULT_TERMS | set(_EXTRA_EXPLICIT_PROFANITY_STEMS) | {str(term).casefold() for term in extra_terms}
     match = _WORD_PUNCT_RE.match(str(text))
     if not match:
         return str(text)
@@ -397,7 +402,7 @@ def _mask_caption_profanity(text: str, extra_terms: tuple[str, ...] = ()) -> str
             if not cand:
                 continue
             for term in terms:
-                if len(term) >= 4 and cand.startswith(term) and cand[len(term):] in suffixes:
+                if len(term) >= 4 and (cand.startswith(term) and (cand[len(term):] in suffixes or term in _EXTRA_EXPLICIT_PROFANITY_STEMS)):
                     matched = True
                     break
             if matched:
@@ -737,35 +742,38 @@ def write_story_ass(project: dict[str, Any], output_path: str | Path, *,
                                 word["end"] = new_e
                     mask_profanity = bool(
                         project.get("audio_dips_enabled") is True
+                        or project.get("mask_profanity") is True
                         or os.environ.get("SA_BOT_KLIPPINGSA_AUDIO_DIPS") == "1"
                     )
                     extra_dip_terms = tuple(project.get("audio_dip_extra_terms") or ())
                     smart_captions = os.environ.get("SA_BOT_KLIPPINGSA_SMART_CAPTIONS") == "1"
+                    suppress_body_captions = bool(project.get("suppress_body_captions") is True)
                     if smart_captions:
                         words = _dedupe_caption_stutters(words)
                     viral_style = smart_captions and os.environ.get("SA_BOT_KLIPPINGSA_VIRAL_CAPTION_STYLE") == "1"
-                    chars_limit = 16 if viral_style else ((24 if smart_captions else 22) if profile else 34)
-                    anchor_y_ratio = 0.61 if smart_captions else 0.76
-                    if smart_captions and isinstance(project.get("reviewed_camera_plan"), dict):
-                        plan_y = _num(project["reviewed_camera_plan"].get("caption_safe_y_ratio"))
-                        if plan_y is not None and 0.58 <= plan_y <= 0.74:
-                            anchor_y_ratio = float(plan_y)
-                    groups = _word_groups(words, max_chars=chars_limit, smart=smart_captions)
-                    for g_idx, group in enumerate(groups):
-                        # Fixed bottom safe zone: above the lower app/UI area.
-                        anchor = (w // 2, int(h * anchor_y_ratio)) if profile and profile.get("high_contrast") else None
-                        cap_events = _caption_events(
-                            group, width=w, height=h, accent=accent, anchor=anchor,
-                            mask_profanity=mask_profanity, extra_dip_terms=extra_dip_terms,
-                            viral_style=viral_style,
-                        )
-                        if smart_captions and cap_events and (cap_events[-1][1] - cap_events[0][0]) < 0.55:
-                            next_limit = (float(groups[g_idx + 1][0]["start"]) - 0.04) if g_idx + 1 < len(groups) else output_end
-                            target_end = min(output_end, next_limit, float(group[0]["start"]) + 0.55)
-                            if target_end > cap_events[-1][1]:
-                                cap_events[-1] = (cap_events[-1][0], round(target_end, 3), cap_events[-1][2])
-                        for start, end, text in cap_events:
-                            events.append((start, 0, f"Dialogue: 0,{_time(start)},{_time(end)},Caption,,0,0,0,,{text}"))
+                    if not suppress_body_captions:
+                        chars_limit = 16 if viral_style else ((24 if smart_captions else 22) if profile else 34)
+                        anchor_y_ratio = 0.61 if smart_captions else 0.76
+                        if smart_captions and isinstance(project.get("reviewed_camera_plan"), dict):
+                            plan_y = _num(project["reviewed_camera_plan"].get("caption_safe_y_ratio"))
+                            if plan_y is not None and 0.58 <= plan_y <= 0.74:
+                                anchor_y_ratio = float(plan_y)
+                        groups = _word_groups(words, max_chars=chars_limit, smart=smart_captions)
+                        for g_idx, group in enumerate(groups):
+                            # Fixed bottom safe zone: above the lower app/UI area.
+                            anchor = (w // 2, int(h * anchor_y_ratio)) if profile and profile.get("high_contrast") else None
+                            cap_events = _caption_events(
+                                group, width=w, height=h, accent=accent, anchor=anchor,
+                                mask_profanity=mask_profanity, extra_dip_terms=extra_dip_terms,
+                                viral_style=viral_style,
+                            )
+                            if smart_captions and cap_events and (cap_events[-1][1] - cap_events[0][0]) < 0.55:
+                                next_limit = (float(groups[g_idx + 1][0]["start"]) - 0.04) if g_idx + 1 < len(groups) else output_end
+                                target_end = min(output_end, next_limit, float(group[0]["start"]) + 0.55)
+                                if target_end > cap_events[-1][1]:
+                                    cap_events[-1] = (cap_events[-1][0], round(target_end, 3), cap_events[-1][2])
+                            for start, end, text in cap_events:
+                                events.append((start, 0, f"Dialogue: 0,{_time(start)},{_time(end)},Caption,,0,0,0,,{text}"))
                     thesis_raw = _safe_text(project.get("short_editorial_thesis"), 46) if smart_captions else ""
                     label = _safe_text(project.get("source_context_label"), 65)
                     if label:

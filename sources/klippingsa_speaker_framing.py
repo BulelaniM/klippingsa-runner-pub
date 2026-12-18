@@ -865,6 +865,65 @@ def reject_zero_face_desk_crops(observations, width, height):
     return observations
 
 
+def clamp_tail_empty_desk_crops(observations, width, height, *, tail_window_s=2.5):
+    """Hold the last active speaker's crop across zero-face tail frames in the final 2.5s instead of drifting to an empty desk/bottle."""
+    if not observations:
+        return observations
+    try:
+        clip_end = max(float(row.get("end", 0.0) or 0.0) for row in observations)
+    except (TypeError, ValueError):
+        return observations
+    if clip_end <= 0.0:
+        return observations
+    tail_cutoff = max(0.0, clip_end - float(tail_window_s))
+
+    last_active_crop = None
+    last_active_panes = None
+    last_active_faces = []
+    for row in observations:
+        if float(row.get("start", 0.0) or 0.0) >= tail_cutoff:
+            break
+        faces, _ = _extract_row_candidate_faces(row, height)
+        has_valid_crop = bool(row.get("crop_pixels") or row.get("pane_crops"))
+        is_empty_recovery = row.get("recovery") in {"BROLL_CENTER_PORTRAIT", "TAIL_ACTIVE_SPEAKER_HOLD"}
+        if faces and has_valid_crop and not is_empty_recovery:
+            if row.get("pane_crops"):
+                last_active_panes = [list(p) for p in row["pane_crops"]]
+                last_active_crop = None
+            else:
+                last_active_crop = list(row["crop_pixels"])
+                last_active_panes = None
+            last_active_faces = list(row.get("tracked_faces") or [faces[0]])
+
+    if last_active_crop is None and last_active_panes is None:
+        return observations
+
+    for row in observations:
+        r_start = float(row.get("start", 0.0) or 0.0)
+        r_end = float(row.get("end", 0.0) or 0.0)
+        if r_end <= tail_cutoff and r_start < tail_cutoff:
+            continue
+        faces, _ = _extract_row_candidate_faces(row, height)
+        if faces:
+            if row.get("pane_crops"):
+                last_active_panes = [list(p) for p in row["pane_crops"]]
+                last_active_crop = None
+            elif row.get("crop_pixels") and row.get("recovery") != "BROLL_CENTER_PORTRAIT":
+                last_active_crop = list(row["crop_pixels"])
+                last_active_panes = None
+                last_active_faces = list(row.get("tracked_faces") or [faces[0]])
+            continue
+        # Zero faces in tail window: hold last active speaker's crop rather than empty desk/bottle
+        if r_end > tail_cutoff and (not faces or row.get("recovery") == "BROLL_CENTER_PORTRAIT"):
+            if last_active_panes is not None:
+                row.pop("crop_pixels", None)
+                row.update(pane_crops=[list(p) for p in last_active_panes], recovery="TAIL_ACTIVE_SPEAKER_HOLD")
+            elif last_active_crop is not None:
+                row.pop("pane_crops", None)
+                row.update(crop_pixels=list(last_active_crop), tracked_faces=list(last_active_faces), recovery="TAIL_ACTIVE_SPEAKER_HOLD")
+    return observations
+
+
 def _recover_active_intervals(observations, width, height):
     """Opt-in recovery for multi-person studio shots without wall-poster interference."""
     for _ in range(2):
@@ -1903,6 +1962,7 @@ def plan_speaker_camera(media, start, end, word_edges, source_sha, receipt_path)
             _consolidate_crops_to_limit(observations, width, height, max_crops=4)
             _retarget_long_silent_locks(observations, width, height, max_silent_s=2.4)
             reject_zero_face_desk_crops(observations, width, height)
+            clamp_tail_empty_desk_crops(observations, width, height, tail_window_s=2.5)
     shots = [{"start": row["start"], "end": row["end"],
               **({"pane_crops": row["pane_crops"]} if row.get("pane_crops")
                  else {"crop_pixels": row["crop_pixels"]})}

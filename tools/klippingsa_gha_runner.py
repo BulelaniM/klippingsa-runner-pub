@@ -1032,8 +1032,16 @@ _WHISPER_CACHE: dict[str, Any] = {}
 
 _SHORT_KNOWN_ENTITIES: tuple[tuple[str, str], ...] = (
     ("open chats", "Open Chats"),
-    ("macg", "MacG"),
-    ("podcast and chill", "Podcast & Chill"),
+    ("podcast and chill", "Podcast And Chill"),
+    ("tol ass mo", "Tol Ass Mo"),
+    ("tall ass mo", "Tol Ass Mo"),
+    ("tallassmo", "Tol Ass Mo"),
+    ("kabza de small", "Kabza De Small"),
+    ("dj maphorisa", "DJ Maphorisa"),
+    ("big zulu", "Big Zulu"),
+    ("sol phenduka", "Sol Phenduka"),
+    ("phil mphela", "Phil Mphela"),
+    ("macg", "Podcast And Chill"),
     ("l-tido", "L-Tido"),
     ("cyan boujee", "Cyan Boujee"),
     ("naqueeda", "Naqueeda"),
@@ -1047,7 +1055,6 @@ _SHORT_KNOWN_ENTITIES: tuple[tuple[str, str], ...] = (
     ("nota", "Nota Baloyi"),
     ("lasizwe", "Lasizwe"),
     ("penuel", "The Penuel Show"),
-    ("dj maphorisa", "DJ Maphorisa"),
     ("kabza", "Kabza De Small"),
     ("black coffee", "Black Coffee"),
     ("minnie dlamini", "Minnie Dlamini"),
@@ -1216,16 +1223,231 @@ _SHORT_COMMERCIAL_MUSIC_RE = re.compile(
 _SHORT_MUSIC_CUE_RE = re.compile(r"(?:\[\s*(?:music|singing|song|instrumental)\s*\]|\(\s*(?:music|singing)\s*\)|♪)", re.IGNORECASE)
 
 
+_MULTI_WORD_SA_NAMES: tuple[str, ...] = (
+    "Podcast And Chill With MacG",
+    "Podcast And Chill",
+    "Kabza De Small",
+    "Tol Ass Mo",
+    "Tall Ass Mo",
+    "Spreading Humours",
+    "Open Chats Podcast",
+    "The Penuel Show",
+    "New Gen Podcast",
+    "Read The Room",
+    "DJ Maphorisa",
+    "Big Zulu",
+    "Ghost Hlubi",
+    "Cyan Boujee",
+    "Sol Phenduka",
+    "Phil Mphela",
+    "Naledi Mallela",
+    "Minnie Dlamini",
+    "Black Coffee",
+    "Lasizwe Dambuza",
+    "King Oumar",
+    "Nota Baloyi",
+    "Chillers Punch",
+    "Music Pulse",
+    "TallAssMo",
+)
+
+_EXPLICIT_SHORT_PROFANITY_STEMS: tuple[str, ...] = (
+    "fuck", "shit", "bitch", "bullshit", "motherfuck", "asshole", "dickhead", "fokken", "poes", "naai", "kak",
+)
+
+
+def _mask_short_profanity_token(raw_tok: str) -> str:
+    """Mask explicit profanity in Short caption tokens (e.g. f***, s***, b****) while preserving punctuation."""
+    txt = str(raw_tok or "")
+    m = re.match(r"^([^A-Za-z0-9'*’]*)(.+?)([^A-Za-z0-9'*’]*)$", txt)
+    if not m:
+        return txt
+    lead, core, trail = m.groups()
+    alpha = re.sub(r"[^a-z]", "", core.casefold())
+    if not alpha:
+        return txt
+    suffixes = {"", "s", "es", "ed", "ing", "er", "ers", "y", "z", "in", "a", "as", "az"}
+    matched = any(
+        alpha == stem or (len(stem) >= 4 and alpha.startswith(stem) and (alpha[len(stem):] in suffixes or stem in _EXPLICIT_SHORT_PROFANITY_STEMS))
+        for stem in _EXPLICIT_SHORT_PROFANITY_STEMS
+    )
+    if not matched:
+        return txt
+    return f"{lead}{core[0]}{'*' * max(3, len(core) - 1)}{trail}"
+
+
+def _mask_short_profanity_words(words: list[dict[str, Any]]) -> int:
+    """Mask explicit profanity across Short transcript word tokens in-place, returning replacement count."""
+    masked = 0
+    for row in words:
+        if not isinstance(row, dict):
+            continue
+        old = str(row.get("word") or row.get("text") or "").strip()
+        if not old:
+            continue
+        new_tok = _mask_short_profanity_token(old)
+        if new_tok != old:
+            row["word"] = new_tok
+            row["text"] = new_tok
+            masked += 1
+    return masked
+
+
+def _detect_short_burned_in_captions(
+    mp4_path: Path,
+    s0: float,
+    e0: float,
+    *,
+    num_samples: int = 7,
+) -> bool:
+    """Sample 6-8 frames across [s0, e0] to detect existing white/yellow burned-in captions in y=0.58..0.92."""
+    if not mp4_path or not Path(mp4_path).is_file() or float(e0) <= float(s0):
+        return False
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return False
+
+    cap = cv2.VideoCapture(str(mp4_path))
+    if not cap.isOpened():
+        return False
+    n_samples = min(8, max(6, int(num_samples or 7)))
+    span = max(0.2, float(e0) - float(s0))
+    ts_list = [
+        float(s0) + span * (0.08 + 0.84 * idx / max(1, n_samples - 1))
+        for idx in range(n_samples)
+    ]
+    decoded = 0
+    caption_hits = 0
+    try:
+        for ts in ts_list:
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                continue
+            decoded += 1
+            fh, fw = frame.shape[:2]
+            y1, y2 = int(fh * 0.58), int(fh * 0.92)
+            x1, x2 = int(fw * 0.10), int(fw * 0.90)
+            if y2 <= y1 + 12 or x2 <= x1 + 24:
+                continue
+            roi = frame[y1:y2, x1:x2]
+            rh, rw = roi.shape[:2]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            white_mask = (hsv[:, :, 2] >= 205) & (hsv[:, :, 1] <= 65)
+            yellow_mask = (hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 180)
+            mask = ((white_mask | yellow_mask).astype("uint8")) * 255
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_gh = max(5, int(fh * 0.012))
+            max_gh = max(min_gh + 4, int(fh * 0.075))
+            max_gw = max(12, int(fw * 0.14))
+            glyphs: list[tuple[int, int, int, int]] = []
+            for cnt in contours:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                if not (4 <= bw <= max_gw and min_gh <= bh <= max_gh):
+                    continue
+                if cv2.contourArea(cnt) < 16.0:
+                    continue
+                # Verify dark high-contrast outline / local surround around text glyph (filters white shirts)
+                px1, py1 = max(0, bx - 3), max(0, by - 3)
+                px2, py2 = min(rw, bx + bw + 3), min(rh, by + bh + 3)
+                patch_g = gray[py1:py2, px1:px2]
+                patch_m = mask[py1:py2, px1:px2] > 0
+                ring_m = ~patch_m
+                if not np.any(patch_m) or not np.any(ring_m):
+                    continue
+                if float(patch_g[patch_m].mean()) - float(patch_g[ring_m].mean()) < 45.0:
+                    continue
+                glyphs.append((bx, by, bw, bh))
+            if len(glyphs) < 5:
+                continue
+            # Check horizontal alignment into 1-2 tight text baseline bands spanning >=16% ROI width
+            row_buckets: dict[int, list[tuple[int, int, int, int]]] = {}
+            band_step = max(10, int(fh * 0.04))
+            for g in glyphs:
+                bk = int((g[1] + g[3] * 0.5) // band_step)
+                row_buckets.setdefault(bk, []).append(g)
+            has_text_line = False
+            for bk_glyphs in row_buckets.values():
+                if len(bk_glyphs) >= 5:
+                    span_w = max(g[0] + g[2] for g in bk_glyphs) - min(g[0] for g in bk_glyphs)
+                    if span_w >= rw * 0.16:
+                        has_text_line = True
+                        break
+            if has_text_line:
+                caption_hits += 1
+    finally:
+        cap.release()
+    if decoded == 0:
+        return False
+    return caption_hits >= 3 and (caption_hits / float(decoded)) >= 0.40
+
+
+def _extend_short_punchline_end(
+    words: list[dict[str, Any]],
+    s0: float,
+    e0: float,
+    *,
+    max_extend_s: float = 2.5,
+    max_clip_s: float = 58.0,
+) -> float:
+    """Extend source_end up to +2.5s (<= 58s clip span) when needed to finish a closing sentence or punchline."""
+    if not words or float(e0) <= float(s0):
+        return float(e0)
+    ws = sorted(
+        [w for w in words if isinstance(w, dict) and float(w.get("end", 0.0) or 0.0) > float(w.get("start", 0.0) or 0.0)],
+        key=lambda item: float(item["start"]),
+    )
+    if not ws:
+        return float(e0)
+    ceil_t = min(float(e0) + float(max_extend_s), float(s0) + float(max_clip_s))
+    if ceil_t <= float(e0) + 0.05:
+        return float(e0)
+
+    def _tok(w: dict[str, Any]) -> str:
+        return str(w.get("word") or w.get("text") or "").strip().rstrip("\"'”’)]}")
+
+    in_win = [w for w in ws if float(w["end"]) > float(s0) and float(w["start"]) < float(e0)]
+    after = [w for w in ws if float(w["start"]) >= float(e0) - 0.05 and float(w["end"]) <= ceil_t]
+    if not after:
+        return float(e0)
+
+    cur_ends_terminal = bool(in_win and _tok(in_win[-1]).endswith((".", "!", "?")))
+    # 1) Finish incomplete trailing sentence if e0 ended mid-clause
+    if not cur_ends_terminal:
+        for idx, w in enumerate(after):
+            if _tok(w).endswith((".", "!", "?")):
+                nxt_s = float(after[idx + 1]["start"]) if idx + 1 < len(after) else float(w["end"]) + 0.25
+                pad = min(0.16, max(0.0, (nxt_s - float(w["end"])) * 0.5))
+                return round(min(ceil_t, float(w["end"]) + pad), 3)
+        return round(min(ceil_t, float(after[-1]["end"]) + 0.10), 3)
+
+    # 2) Capture a quick closing punchline sentence (<= 8 words ending cleanly in !/?/.) right after e0
+    follow_clause: list[dict[str, Any]] = []
+    for idx, w in enumerate(after):
+        if not follow_clause and float(w["start"]) - float(e0) > 0.85:
+            break
+        follow_clause.append(w)
+        if _tok(w).endswith((".", "!", "?")) and len(follow_clause) <= 8:
+            nxt_s = float(after[idx + 1]["start"]) if idx + 1 < len(after) else float(w["end"]) + 0.35
+            if (nxt_s - float(w["end"])) >= 0.25 or _tok(w).endswith(("!", "?")):
+                pad = min(0.16, max(0.0, (nxt_s - float(w["end"])) * 0.5))
+                return round(min(ceil_t, float(w["end"]) + pad), 3)
+            break
+        if len(follow_clause) > 8:
+            break
+    return float(e0)
+
+
 def _resolve_short_display_publisher(publisher: str, title_ctx: str = "") -> str:
-    """Resolve umbrella networks (e.g. MacG) to the real SA sub-show without misattributing Podcast & Chill."""
+    """Resolve umbrella networks (e.g. MacG -> Podcast And Chill or SA sub-show) without misattributing."""
     pub = re.sub(r"\s+", " ", str(publisher or "")).strip() or "KlippingSA"
     low = str(title_ctx or "").casefold()
     is_macg_umbrella = pub.casefold() in {
         "macg", "podcast and chill", "podcast and chill with macg", "podcast and chill network",
     }
-    if is_macg_umbrella or pub.casefold() == "spreading humours":
-        if re.search(r"\b(?:podcast\s*(?:and|&)\s*chill|roast|macg|sol(?:\s+phenduka)?)\b", low):
-            return "Podcast And Chill With MacG"
     if is_macg_umbrella:
         if re.search(r"\b(?:music\s+pulse|zaba|dlala\s+thukzin)\b", low) and "music pulse" in low:
             return "Music Pulse"
@@ -1235,13 +1457,33 @@ def _resolve_short_display_publisher(publisher: str, title_ctx: str = "") -> str
             return "Spreading Humours"
         if re.search(r"\b(?:read\s+the\s+room|somizi)\b", low):
             return "Read The Room"
+        return "Podcast And Chill"
+    if pub.casefold() == "spreading humours":
+        if re.search(r"\b(?:podcast\s*(?:and|&)\s*chill|roast|macg|sol(?:\s+phenduka)?)\b", low):
+            return "Podcast And Chill"
     return pub
+
+
+_SINGLE_WORD_SA_ENTITIES: tuple[str, ...] = (
+    "L-Tido", "Shabba", "Sonwabile", "Tyla", "Zaba", "MacG", "Bonita", "Dudu", "Naqueeda",
+    "Seemah", "Lasizwe", "Penuel", "Nota", "Shebeshxt", "Kabza", "MaWhoo", "Phiwe",
+    "Ngizwe", "AmaHle", "Somizi", "Yanda", "Mohau", "Seemo", "Maphorisa",
+)
+
+_HEADLINE_ACTION_STOP_WORDS = frozenset({
+    "post", "posts", "posted", "reacts", "reacted", "breaks", "broke", "speaks", "spoke",
+    "drops", "dropped", "claps", "calls", "called", "exposes", "exposed", "slams", "slammed",
+    "admits", "denies", "denied", "misses", "missed", "almost", "wild", "says", "said",
+    "goes", "gets", "got", "helping", "helps", "helped", "leaves", "left", "opens", "opened",
+    "explains", "explained", "claims", "claimed", "roasts", "roast", "responded", "responds",
+    "defends", "apologizes", "his", "her", "their", "our", "your", "my", "its", "for", "with",
+    "over", "about", "after", "before", "into", "onto", "online", "live", "back", "out", "off",
+})
 
 
 def _extract_short_subject_and_focus(clean_head: str, source_title: str, publisher: str) -> tuple[str, str]:
     base_txt = clean_head or re.split(r"\s*[|—–]\s*", str(source_title or ""), 1)[0].strip() or str(publisher or "Mzansi")
     base_txt = re.split(r"\s*[|—–]\s*", base_txt, 1)[0].strip()
-    entities = re.findall(r"\b[A-Z][A-Za-z0-9%'’-]{1,18}(?:\s+[A-Z][A-Za-z0-9%'’-]{1,18})?", base_txt)
     stop_ent = {
         "the", "this", "that", "why", "who", "what", "how", "when", "where", "watch", "live",
         "shorts", "mzansi", "south", "africa", "will", "would", "can", "could", "did", "does",
@@ -1249,17 +1491,37 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
         "shall", "let", "here", "there", "never", "always", "every",
     }
     picked_ent = ""
-    for ent in entities:
-        parts = ent.strip().split()
-        while parts and parts[0].casefold() in stop_ent:
-            parts.pop(0)
-        if not parts:
-            continue
-        cand_ent = " ".join(parts).strip()
-        if cand_ent.casefold() in stop_ent:
-            continue
-        picked_ent = cand_ent
-        break
+    for mw in _MULTI_WORD_SA_NAMES:
+        m_mw = re.search(rf"\b{re.escape(mw)}(?:['’]s)?\b", base_txt, flags=re.IGNORECASE)
+        if m_mw:
+            picked_ent = "Tol Ass Mo" if mw.casefold() in {"tall ass mo", "tallassmo"} else mw
+            break
+
+    if not picked_ent:
+        for sw in _SINGLE_WORD_SA_ENTITIES:
+            m_sw = re.search(rf"\b{re.escape(sw)}(?:['’]s)?\b", base_txt, flags=re.IGNORECASE)
+            if m_sw:
+                picked_ent = sw
+                break
+
+    if not picked_ent:
+        entities = re.findall(
+            r"\b[A-Z][A-Za-z0-9%'’-]{1,18}(?:\s+(?:De|And|The|Van|La|[A-Z])[A-Za-z0-9%'’-]{0,18})?",
+            base_txt,
+        )
+        for ent in entities:
+            parts = ent.strip().split()
+            while parts and parts[0].casefold() in stop_ent:
+                parts.pop(0)
+            while len(parts) > 1 and re.sub(r"['’]s$", "", parts[-1].casefold()) in _HEADLINE_ACTION_STOP_WORDS:
+                parts.pop()
+            if not parts:
+                continue
+            cand_ent = re.sub(r"['’]s$", "", " ".join(parts).strip(), flags=re.I)
+            if cand_ent.casefold() in stop_ent:
+                continue
+            picked_ent = cand_ent
+            break
     if not picked_ent:
         picked_ent = re.sub(r"\s+", " ", str(publisher or "Mzansi")).strip() or "Mzansi"
 
@@ -1267,15 +1529,18 @@ def _extract_short_subject_and_focus(clean_head: str, source_title: str, publish
         t for t in re.findall(r"[A-Za-z0-9%'’-]+", base_txt)
         if t.casefold() not in {"the", "a", "an", "to", "for", "of", "on", "in", "over", "about", "and", "with", "shorts"}
     ]
-    ent_lows = {p.casefold() for p in picked_ent.split()}
-    focus_toks = [t for t in tokens if t.casefold() not in ent_lows][:3]
+    ent_lows = {re.sub(r"['’]s$", "", p.casefold()) for p in picked_ent.split()}
+    focus_toks = [
+        t for t in tokens
+        if re.sub(r"['’]s$", "", t.casefold()) not in ent_lows
+    ][:3]
     if not focus_toks:
         src_toks = [
             t for t in re.findall(r"[A-Za-z0-9%'’-]+", str(source_title or ""))
-            if t.casefold() not in ent_lows and len(t) >= 3
+            if re.sub(r"['’]s$", "", t.casefold()) not in ent_lows and len(t) >= 3
         ]
         focus_toks = src_toks[:3]
-    return picked_ent[:20].strip(), " ".join(focus_toks)[:24].strip()
+    return picked_ent[:28].strip(), " ".join(focus_toks)[:24].strip()
 
 
 _DANGLING_TRIM_WORDS = frozenset({
@@ -1381,9 +1646,9 @@ def _build_short_editorial_framing(
 
     if focus_up:
         thesis_cand = f"{subj_up}: {focus_up} • {lens}"
-        if len(thesis_cand) > 46:
+        if len(thesis_cand) > 48:
             thesis_cand = f"{subj_up} • {focus_up}"
-        if len(thesis_cand) > 46:
+        if len(thesis_cand) > 48:
             thesis_cand = f"{subj_up} • {lens}"
     else:
         thesis_cand = f"{subj_up} • {lens}"
@@ -1394,10 +1659,42 @@ def _build_short_editorial_framing(
     else:
         short_mid_callout = _trim_phrase_cap(f"KEY TAKEAWAY: {callout_src}", 44)
     return {
-        "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 46),
+        "short_editorial_thesis": _trim_phrase_cap(thesis_cand, 48),
         "short_debate_prompt": _trim_phrase_cap(debate_raw, 52),
         "short_mid_callout": short_mid_callout,
     }
+
+
+def _pick_non_sensitive_short_cta(vid: str, clean_head: str) -> str:
+    """Return a varied, context-appropriate CTA prompt (never defaulting to repetitive FAIR OR CAP?)."""
+    low = str(clean_head or "").casefold()
+    if any(k in low for k in ("receipt", "expose", "exposed", "lie", "lied", "proof", "scam")):
+        pool = (
+            "RECEIPTS VALID OR REACH? COMMENT",
+            "DO YOU BUY THESE RECEIPTS? COMMENT",
+            "WHAT'S YOUR VERDICT? DROP IT BELOW",
+        )
+    elif any(k in low for k in ("airport", "flight", "story", "wild", "crazy", "trip")):
+        pool = (
+            "WHAT WOULD YOU DO? DROP YOUR TAKE",
+            "WHO WAS IN THE WRONG? COMMENT",
+            "WOULD YOU LET THIS SLIDE? COMMENT",
+        )
+    elif any(k in low for k in ("beef", "feud", "clash", "clap", "roast", "callout")):
+        pool = (
+            "WHO WON THIS EXCHANGE? COMMENT BELOW",
+            "OVERREACTING OR VALID? DROP YOUR TAKE",
+            "CO-SIGN OR NAH? LET'S HEAR IT",
+        )
+    else:
+        pool = (
+            "WHO'S RIGHT HERE? COMMENT BELOW",
+            "OVERREACTING OR VALID? COMMENT",
+            "WHAT'S YOUR TAKE? DROP A COMMENT",
+            "CO-SIGN OR NAH? LET'S HEAR IT",
+        )
+    digest = hashlib.sha256(f"{vid}|{clean_head}".encode("utf-8")).digest()
+    return pool[int.from_bytes(digest[:4], "big") % len(pool)]
 
 
 def _append_short_verdict_outro_card(
@@ -1434,9 +1731,9 @@ def _append_short_verdict_outro_card(
         tag_s = "KLIPPING SA  •  STORY CONTEXT"
         cta_s = "SENSITIVE STORY • SHARE THOUGHTS RESPECTFULLY"
     else:
-        verdict_line = f"{topic_short} — what do you think? Drop your verdict below."
+        verdict_line = f"{topic_short} — what's your take? Drop your thoughts below."
         tag_s = "KLIPPING SA  •  YOUR VERDICT"
-        cta_s = "FAIR OR CAP? COMMENT BELOW"
+        cta_s = _pick_non_sensitive_short_cta(vid, clean_head)
     txt_sha = hashlib.sha256(f"{verdict_line}|{cta_s}".encode("utf-8")).hexdigest()[:10]
     card_dur = 1.20
     wav_path = out_dir / f"swoosh_{txt_sha}.wav"
@@ -2852,6 +3149,10 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                 "topic": cand["search_anchor"],
                 "search_anchor": cand["search_anchor"],
                 "short_context_label": f"Credit: {disp_pub} | {pub_date}",
+                "attribution_note": (
+                    f"Show={disp_pub}; SourceTitle={src0.get('public_title', '')}. "
+                    "Distinguish who is ACTUALLY telling the story vs who is merely mentioned so non-speaking guests are never misidentified as the speaker."
+                ),
                 "queries": [{"match_terms": []}],
                 "source_checks": [{"report_path": str(ev_path)}],
             }
@@ -2897,7 +3198,10 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                     s0 = float(seg0_p.get("source_start", 0.0) or 0.0)
                                     e0 = float(seg0_p.get("source_end", 0.0) or 0.0)
                                     if isinstance(tr_words_raw, list) and tr_words_raw and e0 > s0:
-                                        snapped_s, snapped_e, snap_info = snap_short_sentence_window(tr_words_raw, s0, e0)
+                                        ext_e0 = _extend_short_punchline_end(tr_words_raw, s0, e0, max_extend_s=2.5, max_clip_s=58.0)
+                                        snapped_s, snapped_e, snap_info = snap_short_sentence_window(
+                                            tr_words_raw, s0, ext_e0, max_duration=58.0
+                                        )
                                         if snap_info.get("snapped") and (abs(snapped_s - s0) > 0.02 or abs(snapped_e - e0) > 0.02):
                                             can_commit_snap = True
                                             if p.get("reviewed_camera_plan") and srcs and isinstance(srcs[0], dict) and srcs[0].get("path"):
@@ -2936,6 +3240,12 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                                 seg0_p["duration"] = round(e0 - s0, 3)
                                                 print(f"[cloud] short_sentence_snap vid={vid} s0={s0:.3f} e0={e0:.3f}", flush=True)
 
+                                    if srcs and isinstance(srcs[0], dict) and srcs[0].get("path"):
+                                        src_media_chk = Path(str(srcs[0]["path"]))
+                                        if src_media_chk.is_file() and _detect_short_burned_in_captions(src_media_chk, s0, e0):
+                                            p["suppress_body_captions"] = True
+                                            print(f"[cloud] short_burned_in_captions_detected vid={vid} s0={s0:.2f} e0={e0:.2f} suppress_body_captions=True", flush=True)
+
                                     if isinstance(tr_words_raw, list) and e0 > s0:
                                         aligned_slice, align_fixes = enforce_window_word_alignment(tr_words_raw, s0, e0)
                                         slice_words = [dict(w) for w in aligned_slice]
@@ -2952,13 +3262,16 @@ def execute_cloud_cycle(*, seed_video_id: str | None = None, dry_run: bool = Fal
                                             api_key=gem_key_boot,
                                             extra_asr_corrections=extra_asr if isinstance(extra_asr, dict) else None,
                                         )
+                                        prof_masked = _mask_short_profanity_words(slice_words)
+                                        p["mask_profanity"] = True
+                                        p["audio_dips_enabled"] = True
                                         if p.get("clip_headline"):
                                             p["clip_headline"] = _cross_check_short_headline_names(
                                                 str(p["clip_headline"]),
                                                 source_title=str(src0.get("public_title") or ""),
                                                 transcript_text=" ".join(str(w.get("word") or "") for w in slice_words),
                                             )
-                                        if (fixes_s > 0 or align_fixes > 0) and slice_words:
+                                        if (fixes_s > 0 or align_fixes > 0 or prof_masked > 0) and slice_words:
                                             outside_pre = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("end", 0.0) or 0.0) <= s0]
                                             outside_post = [w for w in tr_words_raw if isinstance(w, dict) and float(w.get("start", 0.0) or 0.0) >= e0]
                                             tr_words_raw = [*outside_pre, *slice_words, *outside_post]

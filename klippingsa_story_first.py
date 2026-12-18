@@ -1495,6 +1495,7 @@ def _render(project: dict, source_path: Path, root: Path, run_dir: Path, config:
             active_receipt_spans.append((vs, ve))
     long_inserts_active = kind == "long" and os.environ.get("SA_BOT_KLIPPINGSA_LONG_INSERTS") == "1"
     if (kind == "short" or long_inserts_active) and isinstance(project.get("viral_inserts"), list):
+        _deduplicate_social_cards_and_inserts(project)
         for i, ins in enumerate(project["viral_inserts"]):
             if not isinstance(ins, dict) or not ins.get("path"):
                 continue
@@ -1808,6 +1809,48 @@ def _suppress_duplicate_card_labels(project: dict) -> None:
             segment["suppress_display_label"] = True
 
 
+def _deduplicate_social_cards_and_inserts(project: dict) -> None:
+    """Deduplicate verified_social_cards and viral_inserts by (sha256, card_path) and normalized (card_kind, title/author/text)."""
+    if not isinstance(project, dict):
+        return
+    for field, path_key in (("verified_social_cards", "card_path"), ("viral_inserts", "path")):
+        rows = project.get(field)
+        if not isinstance(rows, list):
+            continue
+        deduped: list[dict] = []
+        seen_sha: set[str] = set()
+        seen_paths: set[str] = set()
+        seen_sigs: set[tuple[str, str]] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sha_v = str(row.get("sha256") or "").strip().lower()
+            path_v = str(row.get(path_key) or row.get("path") or row.get("card_path") or "").strip().lower()
+            c_kind = str(row.get("card_kind") or "card").strip().lower()
+            ident_raw = row.get("headline") or row.get("title") or row.get("author") or row.get("badge_tag") or ""
+            body_raw = row.get("body") or row.get("text") or ""
+            ident_norm = re.sub(r"[^a-z0-9]+", " ", str(ident_raw).casefold()).strip()
+            body_norm = re.sub(r"[^a-z0-9]+", " ", str(body_raw).casefold()).strip()
+            if sha_v and sha_v in seen_sha:
+                continue
+            if path_v and path_v in seen_paths:
+                continue
+            if ident_norm and (c_kind, f"id:{ident_norm}") in seen_sigs:
+                continue
+            if body_norm and (c_kind, f"bd:{body_norm}") in seen_sigs:
+                continue
+            if sha_v:
+                seen_sha.add(sha_v)
+            if path_v:
+                seen_paths.add(path_v)
+            if ident_norm:
+                seen_sigs.add((c_kind, f"id:{ident_norm}"))
+            if body_norm:
+                seen_sigs.add((c_kind, f"bd:{body_norm}"))
+            deduped.append(row)
+        project[field] = deduped
+
+
 def run(root: str | Path, manifest: str | Path | dict | None = None,
         config: dict | None = None) -> dict:
     """Build gated paired local review renders. Never performs network or publication work."""
@@ -1991,6 +2034,9 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
             if project["kind"] == "short":
                 edl_project["caption_profile"] = {"channel": "klippingsa", "font_size": 92, "high_contrast": True,
                                                   **(project.get("caption_profile") or {})}
+                if project.get("suppress_body_captions") is True or data.get("suppress_body_captions") is True:
+                    edl_project["suppress_body_captions"] = True
+                    edl_project["caption_profile"]["suppress_body_captions"] = True
                 if not edl_project.get("source_context_label"):
                     edl_project["source_context_label"] = enriched[0]["display_label"]
             elif montage:
@@ -2045,9 +2091,10 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                 body_seg = max(act_segs, key=lambda s: float(s.get("source_end", 0)) - float(s.get("source_start", 0)))
             body_offset = float(act_segs[0].get("output_start", 0.0))
             total_proj_dur = max(float(s.get("output_end", 0.0)) for s in enriched)
-            for copy_k in ("source_thumb_path", "source_title", "source_channel", "verified_person_cutouts", "verified_social_cards", "shock_moments", "editorial_brief", "emphasis_zoom_windows", "neural_director_params", "neural_thumbnail_style", "thumbnail_badge"):
+            for copy_k in ("source_thumb_path", "source_title", "source_channel", "verified_person_cutouts", "verified_social_cards", "shock_moments", "editorial_brief", "emphasis_zoom_windows", "neural_director_params", "neural_thumbnail_style", "thumbnail_badge", "suppress_body_captions"):
                 if data.get(copy_k) is not None and edl_project.get(copy_k) is None:
                     edl_project[copy_k] = data[copy_k]
+            _deduplicate_social_cards_and_inserts(edl_project)
             long_keep: list[list[float]] = []
             if (
                 os.environ.get("SA_BOT_KLIPPINGSA_LONG_V3") == "1"
@@ -2400,6 +2447,7 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                     merged_inserts.append(ins_n)
                 if merged_inserts:
                     edl_project["viral_inserts"] = merged_inserts
+                _deduplicate_social_cards_and_inserts(edl_project)
                 if sfx_list:
                     edl_project["viral_sfx"] = sfx_list
             except Exception:
@@ -2450,7 +2498,8 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
         for project in edl_projects:
             kind = project["kind"]
             _suppress_duplicate_card_labels(project)
-            if kind == "short" and not render_cfg.get("short_colored_word_captions", True):
+            _deduplicate_social_cards_and_inserts(project)
+            if kind == "short" and not render_cfg.get("short_colored_word_captions", True) and not project.get("suppress_body_captions"):
                 continue
             width, height = _target_dimensions(render_cfg, kind)
             ass_path = run_dir / f"{project['project_id']}.ass"
@@ -2459,6 +2508,11 @@ def run(root: str | Path, manifest: str | Path | dict | None = None,
                                       root=base, data_root=storage.data_root)
             if overlay.get("status") != "PASS":
                 raise RuntimeError(f"{kind} attribution/caption overlay held: {'; '.join(overlay.get('issues', []))}")
+            if kind == "short" and project.get("suppress_body_captions") is True and ass_path.is_file():
+                ass_lines = ass_path.read_text(encoding="utf-8").splitlines()
+                filtered_ass = [ln for ln in ass_lines if not re.match(r"^Dialogue:\s*\d+,[^,]+,[^,]+,Default,", ln)]
+                if len(filtered_ass) != len(ass_lines):
+                    ass_path.write_text("\n".join(filtered_ass) + "\n", encoding="utf-8")
             overlay_receipts[project["project_id"]] = overlay
             project["overlay_ass_path"] = str(ass_path)
     except Exception as exc:

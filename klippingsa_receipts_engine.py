@@ -363,6 +363,66 @@ def _is_callout_topic_relevant(
     return bool(ctx_toks) and topic_hits >= min(2, len(ctx_toks))
 
 
+_SHOW_HOSTS_BY_CHANNEL: dict[str, tuple[str, ...]] = {
+    "read the room": ("Phil Mphela", "Somizi", "Somizi Mhlongo"),
+    "podcast and chill": ("MacG", "Sol Phenduka", "Ghost Lady", "Shabba"),
+    "macg": ("MacG", "Sol Phenduka", "Shabba"),
+    "spreading humours": ("Yanda Woods", "Seemah", "Mohau"),
+    "open chats": ("Mtho", "Sino"),
+    "penuel": ("Penuel Mlotshwa",),
+}
+
+_CLICKBAIT_OFFTOPIC_BANNER_RE = re.compile(
+    r"\b(?:the\s+da\s+outsmarted|da\s+outsmarted|botswana|general\s+election|parliament\s+vote|"
+    r"anc\s+coalition|mk\s+party|springboks|bafana\s+bafana|kaizer\s+chiefs|orlando\s+pirates|"
+    r"premier\s+league\s+table)\b",
+    re.IGNORECASE,
+)
+
+_HOST_OUTSIDER_FRAMING_RE = re.compile(
+    r"\b(?:outsider|outside\s+(?:critic|source|guest|commentator)|rival\s+host|external\s+(?:guest|host))\b",
+    re.IGNORECASE,
+)
+
+
+def _resolve_show_hosts(source_meta: dict[str, Any] | str | None, *, publishers: list[str] | None = None) -> list[str]:
+    blobs: list[str] = []
+    explicit_hosts: list[str] = []
+    if isinstance(source_meta, dict):
+        for k in ("channel_title", "publisher", "source_channel", "title"):
+            if source_meta.get(k):
+                blobs.append(str(source_meta[k]))
+        for h in (source_meta.get("hosts") or []):
+            if str(h or "").strip():
+                explicit_hosts.append(str(h).strip())
+    elif isinstance(source_meta, str) and source_meta.strip():
+        blobs.append(source_meta)
+    for p in (publishers or []):
+        if str(p or "").strip():
+            blobs.append(str(p))
+    joined = " ".join(blobs).casefold()
+    hosts: list[str] = list(explicit_hosts)
+    seen = {h.casefold() for h in hosts}
+    for chan_key, host_names in _SHOW_HOSTS_BY_CHANNEL.items():
+        if chan_key in joined:
+            for hn in host_names:
+                if hn.casefold() not in seen:
+                    seen.add(hn.casefold())
+                    hosts.append(hn)
+    return hosts
+
+
+def _violates_host_identity_lock(text: str, *, show_hosts: list[str]) -> bool:
+    if not text or not show_hosts or not _HOST_OUTSIDER_FRAMING_RE.search(text):
+        return False
+    low = text.casefold()
+    for h in show_hosts:
+        toks = [t for t in re.findall(r"[a-z0-9]{3,}", h.casefold()) if t not in {"the", "and", "with"}]
+        if toks and any(re.search(rf"\b{re.escape(t)}\b", low) for t in toks):
+            return True
+    return False
+
+
 def _clamp_editorial_plan(
     raw: dict[str, Any],
     duration: float,
@@ -372,6 +432,8 @@ def _clamp_editorial_plan(
     max_bass_drops: int = MAX_BASS_DROPS_PER_EPISODE,
     min_bass_drop_gap_s: float = MIN_BASS_DROP_GAP_S,
     topic_anchor: str = "",
+    state_dir: Path | None = None,
+    show_hosts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Normalize, deduplicate, space, and cap planned receipts, cutouts, and bass drops."""
     safe_dur = max(12.0, float(duration or 0.0))
@@ -493,7 +555,9 @@ def _clamp_editorial_plan(
         body_c = _clean_text(item.get("body") or "", 165)
         if len(headline_c) < 3 or len(body_c) < 12:
             continue
-        if _is_circular_callout_question(body_c, topic_anchor=topic_anchor, claim=headline_c):
+        if _is_circular_callout_question(body_c, topic_anchor=topic_anchor, claim=headline_c, state_dir=state_dir):
+            continue
+        if _violates_host_identity_lock(f"{headline_c} {body_c}", show_hosts=list(show_hosts or [])):
             continue
         h_key = re.sub(r"[^a-z0-9]+", " ", headline_c.lower()).strip()
         if h_key in seen_ed_heads:
@@ -528,7 +592,9 @@ def _clamp_editorial_plan(
         lore_c = _clean_text(item.get("lore_caption") or "", 64)
         if not (tgt_p and sq_c and (claim_c or q_c)):
             continue
-        if q_c and _is_circular_callout_question(q_c, topic_anchor=topic_anchor, claim=claim_c):
+        if _violates_host_identity_lock(f"{tgt_p} {claim_c} {q_c}", show_hosts=list(show_hosts or [])):
+            continue
+        if q_c and _is_circular_callout_question(q_c, topic_anchor=topic_anchor, claim=claim_c, state_dir=state_dir):
             q_c = ""
             if not claim_c:
                 continue
@@ -894,6 +960,14 @@ def plan_long_editorial_enhancements(
         em_str = "; ".join(f"{k} != {'/'.join(v[:3])}" for k, v in list(em_items.items())[:6] if v)
         if em_str:
             merged_rules.append(f"Avoid known entity mismatches ({em_str}).")
+    show_hosts = _resolve_show_hosts(meta)
+    host_lock_block = ""
+    if show_hosts:
+        host_lock_block = (
+            "\nSHOW HOST IDENTITY LOCK (MANDATORY): "
+            + ", ".join(show_hosts)
+            + " are HOSTS of this exact source show — NEVER treat them as outsiders, rival guests, or external sources.\n"
+        )
     rules_block = ""
     if merged_rules:
         rules_block = "\nSELF-IMPROVING LEARNED LESSONS FROM PAST CRITIQUES:\n- " + "\n- ".join(merged_rules[:8]) + "\n"
@@ -904,7 +978,7 @@ def plan_long_editorial_enhancements(
         f"Topic Focus: {_clean_text(meta.get('topic_anchor', ''), 80)}\n"
         f"Source Channel: {_clean_text(meta.get('channel_title', ''), 60)}\n"
         f"Body Duration: {float(duration):.1f}s\n\n"
-        f"{rules_block}"
+        f"{host_lock_block}{rules_block}"
         "From the timestamped transcript below:\n"
         "0. investigative_angles (MANDATORY 3 to 5 specific investigative angles grounded in claims, mysteries, nicknames, boasts, or drama in the transcript):\n"
         "   Each angle MUST pick `angle_type` in {'contradiction', 'backstory', 'lore_callback'}:\n"
@@ -945,6 +1019,8 @@ def plan_long_editorial_enhancements(
         max_receipts=r_cap,
         max_cutouts=p_cap,
         topic_anchor=str(meta.get("topic_anchor") or meta.get("title") or ""),
+        state_dir=state_dir,
+        show_hosts=show_hosts,
     )
     safe_dur = max(12.0, float(duration or 0.0))
     # Build sentence buckets from timeline to enforce >= 2 distinct sentence mentions (or title/topic grounding)
@@ -2216,8 +2292,28 @@ def _try_verify_video_candidate(
     slice_path = base_dir / f"cand_{tag}_{idx}_{c_idx}.mp4"
     dl_path = downloader(cand, slice_path)
     if dl_path is None or not Path(dl_path).exists():
+        cand_meta_txt = f"{cand.get('title', '')} {cand.get('description', '')} {cand.get('channel', '')}".casefold()
+        ent_drop = {
+            t
+            for t in re.findall(r"[a-z0-9]{3,}", str(req.get("display_label") or "").casefold())
+        } | {"south", "africa", "mzansi", "podcast", "chill", "macg", "read", "room", "show", "story", "clip", "video", "Drama".lower(), "drama", "spoke", "reacts"}
+        req_topic_src = " ".join(str(req.get(k) or "") for k in ("claim_summary", "verification_question", "topic_anchor", "badge_context"))
+        topic_kw = [
+            t
+            for t in re.findall(r"[a-z0-9]{4,}", req_topic_src.casefold())
+            if t not in ent_drop and t not in {"what", "when", "where", "which", "with", "from", "about", "does", "this", "that", "during", "mentioned", "sparked"}
+        ]
+        if _CLICKBAIT_OFFTOPIC_BANNER_RE.search(cand_meta_txt) and not _CLICKBAIT_OFFTOPIC_BANNER_RE.search(req_blob_low):
+            return None
+        if _find_learned_mismatch_hit(cand_meta_txt, str(req.get("display_label") or ""), ctx_text=req_blob_low):
+            return None
+        has_topic_overlap = (not topic_kw) or any(
+            re.search(rf"\b{re.escape(tk[:5] if len(tk) >= 6 else tk)}", cand_meta_txt)
+            for tk in topic_kw
+        )
         yt_thumb_allowed = (
             bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", cid))
+            and has_topic_overlap
             and (allow_yt_thumb_fallback or os.environ.get("SA_BOT_KLIPPINGSA_YT_THUMB_FALLBACK") == "1")
         )
         if yt_thumb_allowed:
@@ -2225,7 +2321,7 @@ def _try_verify_video_candidate(
 
             thumb_img_p: Path | None = None
             t_conf = 0.0
-            for t_name in ("maxresdefault.jpg", "hqdefault.jpg", "1.jpg", "2.jpg", "3.jpg"):
+            for t_name in ("1.jpg", "2.jpg", "3.jpg", "maxresdefault.jpg", "hqdefault.jpg"):
                 t_url = f"https://i.ytimg.com/vi/{cid}/{t_name}"
                 cand_img = _default_fetch_image(t_url, base_dir / f"yt_thumb_{idx}_{cid}_{t_name}")
                 if cand_img is None or not cand_img.is_file():
@@ -2235,14 +2331,23 @@ def _try_verify_video_candidate(
                 if photo_verifier is not None:
                     tv_verdict = photo_verifier(cand_img, req, cand) or {}
                 elif strict_live:
+                    q_note = (
+                        f"{req.get('verification_question') or req.get('claim_summary') or ''} "
+                        "(STRICT: Reject thumbnails with unrelated political/clickbait text banners like THE DA OUTSMARTED or BOTSWANA.)"
+                    )
                     tv_verdict = _default_verify_person_image(
                         cand_img,
                         str(req.get("display_label") or "STORY"),
-                        str(req.get("verification_question") or req.get("claim_summary") or ""),
+                        q_note,
                         api_key=api_key,
                     )
                 else:
                     tv_verdict = verifier(cand_img, req, cand) or {}
+                tv_reason_low = str(tv_verdict.get("reason") or "").casefold()
+                if _CLICKBAIT_OFFTOPIC_BANNER_RE.search(tv_reason_low) and not _CLICKBAIT_OFFTOPIC_BANNER_RE.search(req_blob_low):
+                    continue
+                if _find_learned_mismatch_hit(tv_reason_low, str(req.get("display_label") or ""), ctx_text=req_blob_low):
+                    continue
                 t_match = bool(tv_verdict.get("verified_match", False)) and tv_verdict.get("topic_relevant") is not False
                 try:
                     t_conf = float(tv_verdict.get("confidence", 0.0) or 0.0)
@@ -2887,6 +2992,7 @@ def ensure_transformative_pacing_coverage(
     investigative_dossier: dict[str, Any] | None = None,
     allow_generic_callouts: bool = True,
     transcript_text: str = "",
+    show_hosts: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Ensure no continuous stretch > max_gap_s lacks a visual/editorial transformation (receipt, investigative card, or cutout)."""
     dur = max(0.0, float(duration or 0.0))
@@ -2906,15 +3012,19 @@ def ensure_transformative_pacing_coverage(
         overlay_spans.append((s0, s0 + max(1.5, float(item.get("duration_s", 3.0) or 3.0))))
 
     overlay_spans.sort(key=lambda pair: (pair[0], pair[1]))
+    resolved_hosts = list(show_hosts or _resolve_show_hosts(None, publishers=publishers))
     out_cards = [
         c
         for c in (social_cards or ())
         if not (
             str(c.get("card_kind") or "") == "editorial_callout"
-            and _is_circular_callout_question(
-                str(c.get("body") or ""),
-                topic_anchor=topic_anchor,
-                claim=str(c.get("headline") or ""),
+            and (
+                _is_circular_callout_question(
+                    str(c.get("body") or ""),
+                    topic_anchor=topic_anchor,
+                    claim=str(c.get("headline") or ""),
+                )
+                or _violates_host_identity_lock(f"{c.get('headline', '')} {c.get('body', '')}", show_hosts=resolved_hosts)
             )
         )
     ]
@@ -2948,6 +3058,8 @@ def ensure_transformative_pacing_coverage(
             claim_c = _clean_text(ang.get("claim_in_clip") or "", 155)
             if body_s and _is_circular_callout_question(body_s, topic_anchor=topic_anchor, claim=claim_c):
                 body_s = claim_c
+            if _violates_host_identity_lock(f"{head_s} {body_s} {claim_c}", show_hosts=resolved_hosts):
+                continue
             if head_s and body_s and _is_callout_topic_relevant(
                 f"{head_s} {body_s}",
                 entity=str(ang.get("target_person") or ""),

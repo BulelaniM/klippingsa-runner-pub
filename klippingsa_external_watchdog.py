@@ -212,11 +212,11 @@ def audit_rendered_long_video(
                 "10) title_matches_content (boolean): true if the spoken clip matches the Published Short Title hook (ignore '#Shorts' tag).\n"
                 "11) receipts_quality_score (integer 0-10): score graphic cards, B-roll/photo receipts, emojis/fonts, and overlay clarity (0-5 = sloppy/off-topic/broken tofu glyphs/wrong faces; 6-10 = clean/accurate).\n"
                 "ADVERSARIAL QUALITY & ENTITY DEFECT GATES (set true + explain in findings + suggest learned fixes whenever spotted):\n"
-                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY photo/cutout/badge/insert shows the wrong person/namesake (e.g. Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, random unidentified man, fake 'Account Verified' badge, generic stock protest).\n"
-                "13) has_truncated_ui_or_text_collision (boolean): true if card/banner text clips mid-word/box edge, contains '[]' tofu emoji boxes, or collides over embedded source tweets/faces.\n"
-                "14) has_bad_attribution_or_tone_mismatch (boolean): true if show attribution is wrong (e.g. 'Spreading Humours' on a MacG Podcast and Chill/Roast clip), tautology card repeats headline verbatim, or sensitive abuse/assault story has jokey 'FAIR OR CAP?' outro.\n"
+                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY photo/cutout/badge/insert/card shows the wrong person/namesake (e.g. Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, random unidentified man, fake 'Account Verified' badge, generic stock protest), DUPLICATE cards/comments appearing more than once, OR unrelated clickbait YouTube flashback thumbnails (e.g. political/sports banners like THE DA OUTSMARTED or BOTSWANA on entertainment drama).\n"
+                "13) has_truncated_ui_or_text_collision (boolean): true if card/banner text clips mid-word/box edge, contains '[]' tofu emoji boxes, collides over embedded tweets/faces, OR shows double/stacked subtitles (burning KlippingSA body captions over burned-in source captions).\n"
+                "14) has_bad_attribution_or_tone_mismatch (boolean): true if show attribution or host identity is wrong (e.g. 'Spreading Humours' on a MacG Podcast and Chill/Roast clip, framing show host as an outsider, calling non-speaker Shabba the speaker), tautology card repeats headline verbatim, or sensitive story has jokey 'FAIR OR CAP?' outro.\n"
                 "15) has_desynced_captions_or_midword_cut (boolean): true if subtitles are out-of-sync, misspell SA names (e.g. Shaba vs Shabba, Juju vs Dudu, Melisa vs Moet), or audio starts/ends mid-thought or mid-word.\n"
-                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if 9:16 crop focuses on empty desk/table logo instead of the active speaker's face, or narrator/VO mispronounces SA names.\n"
+                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if 9:16 crop drifts onto empty desk/table logo instead of the active speaker's face (especially tail frames), or narrator/VO mispronounces SA names.\n"
                 "17) watchability_score (integer 0-100): score harshly as a real Mzansi Shorts viewer (>=76 ONLY if sharp hook, clean framing on active speaker, synced accurate captions, accurate attribution/outro, and clean inserts).\n"
                 "Required JSON keys: approved (boolean), watchability_score (integer), receipts_quality_score (integer 0-10), "
                 "has_copyright_network_or_netflix_footage (boolean), has_copyrighted_music_or_song_playback (boolean), "
@@ -263,11 +263,11 @@ def audit_rendered_long_video(
                 "10) title_matches_content (boolean): true ONLY if the video actually delivers what the Published Title promises.\n"
                 "11) receipts_quality_score (integer 0-10): score cutaway receipts, cutouts, tweet cards, and press snippets (0-5 if off-topic promo like Chillers Lager, wrong person like Shabba Ranks or random yellow-tie man, circular filler questions, tofu boxes, or colliding overlays; >=6 if accurate and grounded).\n"
                 "ADVERSARIAL QUALITY & ENTITY DEFECT GATES (set true + explain + suggest learned fixes whenever spotted):\n"
-                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY receipt/cutout/card shows the wrong person/namesake (Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, wrong Eddie Murphy headshot), off-topic promo snippets, fake 'Account Verified', or unrelated stock protest photos.\n"
-                "13) has_truncated_ui_or_text_collision (boolean): true if Analyst Desk card text truncates mid-sentence or overflows its box, tweet cards have '[]' tofu emojis, or cards collide over embedded tweets/faces.\n"
-                "14) has_bad_attribution_or_tone_mismatch (boolean): true if publisher attribution is wrong or editorial cards ask empty circular questions.\n"
-                "15) has_desynced_captions_or_midword_cut (boolean): true if captions desync, misspell SA names, or 3-act splits slice mid-word before commentary bridges.\n"
-                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if host commentary TTS mispronounces SA names/titles (e.g. 'Whitney Y AI', 'leddy', broken SA names) or focus crops miss speakers.\n"
+                "12) has_wrong_entity_or_bad_receipt (boolean): true if ANY receipt/cutout/card shows the wrong person/namesake (Shabba Ranks for SA Shabba, Prince Kaybee for Prince Akeem, wrong Eddie Murphy headshot), DUPLICATE fan comments or duplicate slang/callout cards appearing twice in the video (WATCHDOG_WRONG_ENTITY_OR_RECEIPT), off-topic promo snippets, unrelated clickbait YouTube flashback thumbnails (e.g. 'THE DA OUTSMARTED EVERYONE!', 'BOTSWANA', political/sports banners on entertainment drama), fake 'Account Verified', or stock protest photos.\n"
+                "13) has_truncated_ui_or_text_collision (boolean): true if Analyst Desk card text truncates mid-sentence or overflows its box, tweet cards have '[]' tofu emojis, cards collide over embedded tweets/faces, OR double/stacked subtitles appear.\n"
+                "14) has_bad_attribution_or_tone_mismatch (boolean): true if publisher attribution is wrong, show hosts are misidentified/treated as outsiders (e.g. treating Read The Room host Phil Mphela as an outsider), or editorial cards ask empty circular questions.\n"
+                "15) has_desynced_captions_or_midword_cut (boolean): true if captions desync, misspell SA names, or speakers are cut mid-sentence / mid-word before commentary bridge chapter breaks.\n"
+                "16) has_tts_mispronunciation_or_bad_crop (boolean): true if host commentary TTS mispronounces SA names/titles (e.g. 'Mackie' for 'MacG', 'Whitney Y AI', 'leddy') or focus crops drift onto empty desk/miss speakers.\n"
                 "17) watchability_score (integer 0-100): harsh score as a real Mzansi viewer clicking from Home/Browse "
                 "(>=78 ONLY if sharp hook, zero promos, zero broadcast copyright footage, transformative multi-source/receipt breakdown with accurate entities & crisp TTS/captions, and receipts_quality_score >= 6).\n"
                 "Required JSON keys: approved (boolean), watchability_score (integer), receipts_quality_score (integer 0-10), "
@@ -298,8 +298,28 @@ def audit_rendered_long_video(
                 "model_used": None,
             }
 
-        if avoid_key:
-            pairs = sorted(pairs, key=lambda row: 0 if row[1] != avoid_key else 1)
+        _WD_MODEL_ORDER = (
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash",
+        )
+
+        def _wd_pair_rank(row: tuple[str, str, int]) -> tuple[int, int]:
+            m_low = str(row[0] or "").strip().lower()
+            k_rank = 1 if (avoid_key and row[1] == avoid_key) else 0
+            if "flash-lite" in m_low:
+                return (7, k_rank)
+            for m_idx, pref in enumerate(_WD_MODEL_ORDER):
+                if m_low == pref:
+                    return (m_idx, k_rank)
+            if "flash" in m_low:
+                return (6, k_rank)
+            return (8, k_rank)
+
+        pairs = sorted(pairs, key=_wd_pair_rank)
 
         n_keys = max(1, len(klippingsa_gemini_pool.get_api_keys()))
         parsed_resp: dict[str, Any] | None = None
