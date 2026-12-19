@@ -448,6 +448,7 @@ def _list_kaggle_dataset_files(dataset_id: str, kaggle_bin: str) -> list[str]:
 
 def _download_kaggle_dataset_per_file(dataset_id: str, persist: Path, kaggle_bin: str) -> int:
     import concurrent.futures
+    import random
     import zipfile
 
     file_list = _list_kaggle_dataset_files(dataset_id, kaggle_bin)
@@ -472,8 +473,11 @@ def _download_kaggle_dataset_per_file(dataset_id: str, persist: Path, kaggle_bin
         try:
             proc_f = None
             last_err = ""
-            backoffs = (2, 5)
-            for tries in range(3):
+            rate_backoffs = (10.0, 22.0, 40.0)
+            other_backoffs = (2.0, 5.0, 10.0)
+            if idx > 0:
+                time.sleep(0.3)
+            for tries in range(4):
                 shutil.rmtree(tmp_fdir, ignore_errors=True)
                 tmp_fdir.mkdir(parents=True, exist_ok=True)
                 proc_f = subprocess.run(
@@ -484,9 +488,22 @@ def _download_kaggle_dataset_per_file(dataset_id: str, persist: Path, kaggle_bin
                 )
                 if proc_f.returncode == 0:
                     break
-                last_err = f"rc={proc_f.returncode} {(proc_f.stderr or proc_f.stdout or '').strip()[:240]}"
-                if tries < 2:
-                    time.sleep(backoffs[tries])
+                err_txt = (proc_f.stderr or proc_f.stdout or "").strip()
+                last_err = f"rc={proc_f.returncode} {err_txt[:240]}"
+                if tries < 3:
+                    err_cf = err_txt.casefold()
+                    is_rate_lim = (
+                        "429" in err_txt
+                        or "rate" in err_cf
+                        or "too many" in err_cf
+                        or "getdatasetmetadata" in err_cf
+                    )
+                    wait_s = (
+                        rate_backoffs[tries] + random.uniform(0.5, 3.0)
+                        if is_rate_lim
+                        else other_backoffs[tries]
+                    )
+                    time.sleep(wait_s)
             if proc_f is None or proc_f.returncode != 0:
                 return False, f"{rel_path}: {last_err or 'subprocess_failed'}"
             dl_candidates = [p for p in tmp_fdir.rglob("*") if p.is_file()]
@@ -522,7 +539,7 @@ def _download_kaggle_dataset_per_file(dataset_id: str, persist: Path, kaggle_bin
 
     downloaded = 0
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             futs = {pool.submit(_dl_one, idx, rp): rp for idx, rp in enumerate(file_list)}
             for fut in concurrent.futures.as_completed(futs):
                 rp = futs[fut]
