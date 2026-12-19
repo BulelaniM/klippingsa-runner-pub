@@ -288,7 +288,13 @@ def _review_av(media, reviewer, *, soft_polish=False, deadline=None):
         harsh_min = max(60, min(95, int(float(os.environ.get('SA_BOT_KLIPPINGSA_HARSH_AV_MIN_SCORE') or 80))))
     except (TypeError, ValueError):
         harsh_min = 80
-    harsh_quality_ok = (complete and total >= harsh_min and response.get('status') == 'PASS'
+    status_ok = (response.get('status') == 'PASS') or (
+        harsh_min < 80
+        and complete
+        and response.get('status') == 'HOLD'
+        and all(row['score'] >= row['maximum'] * .65 for row in rubric.values())
+    )
+    harsh_quality_ok = (complete and total >= harsh_min and status_ok
                         and not any(o.get('severity') in ('critical', 'major') for o in observations))
     passed = ((independent_hard_pass and harsh_quality_ok) if (soft_polish and harsh_gate)
               else (independent_hard_pass if soft_polish else quality_passed))
