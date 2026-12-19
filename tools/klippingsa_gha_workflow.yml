@@ -123,6 +123,7 @@ jobs:
           KLIPPINGSA_YT_CLIENT_SECRET_JSON: ${{ secrets.KLIPPINGSA_YT_CLIENT_SECRET_JSON }}
           KLIPPINGSA_CHANNEL_ID: ${{ secrets.KLIPPINGSA_CHANNEL_ID }}
           KLIPPINGSA_YT_COOKIES_TXT: ${{ secrets.KLIPPINGSA_YT_COOKIES_TXT }}
+          KLIPPINGSA_SAVE_AUDIT_PROXY: /tmp/klippingsa_persist/preview/latest_short_audit_proxy.mp4
         run: |
           ARGS=""
           if [ -n "${{ inputs.seed_video_id }}" ]; then
@@ -153,6 +154,15 @@ jobs:
             /tmp/klippingsa_persist/state/latest_short_preview.jpg
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Upload short audit proxy video artifact
+        if: ${{ always() && steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: klippingsa-short-audit-proxy-${{ github.run_id }}
+          path: /tmp/klippingsa_persist/preview/latest_short_audit_proxy.mp4
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Alert on Queue Empty / YouTube Bot Check
         if: ${{ failure() && steps.preflight.outputs.should_run == 'true' }}

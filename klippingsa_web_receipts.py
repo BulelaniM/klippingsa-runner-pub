@@ -1214,7 +1214,8 @@ def _verify_photo_receipt(
         "unmistakably depicting the exact person, gender/role, game, artist, show, house/property, venue, car, or incident requested in Card Display Label and Verification question.\n"
         "Accept clean authentic live performance, interview, studio, event, lifestyle, or portrait photographs of the named South African public figure. "
         + (
-            "IMPORTANT HUMAN PORTRAIT RULE: Because Card Display Label is a named human public figure, a clean, unwatermarked single-subject studio, portrait, event, interview, or lifestyle photograph unmistakably showing THAT exact named person IS a valid match (set verified_match=true, confidence>=0.90) even when the photo itself does not literally depict the legal letter, lawsuit, quote, or specific incident described in Verification question.\n"
+            "IMPORTANT HUMAN PORTRAIT RULE: Because Card Display Label is a named human public figure, a clean, unwatermarked single-subject studio, portrait, event, interview, or lifestyle photograph unmistakably showing THAT exact named person IS a valid match (set verified_match=true, confidence>=0.90) even when the photo itself does not literally depict the legal letter, lawsuit, quote, or specific incident described in Verification question. "
+            "CRITICAL OVERRIDE — YOUTUBE THUMBNAIL & HEADLINE BANNER RULE: If the image is a YouTube video thumbnail or graphic bearing big embedded episode numbers (e.g. 'EPISODE 806'), podcast banner text, or a headline about a DIFFERENT topic unrelated to Referenced claim (e.g. 'SA ASYLUM CRISIS' on an extortion episode), STRICTLY REJECT it (set verified_match=false, topic_relevant=false, confidence<=0.10).\n"
             if req.get("is_person") is not False
             else ""
         )
@@ -1414,6 +1415,33 @@ def build_verified_photo_receipt(
                 continue
         if _STOCK_PROTEST_RE.search(f"{url} {cand.get('article_title', '')} {cand.get('alt', '')}") and not _STOCK_PROTEST_RE.search(req_blob_pre):
             continue
+        url_low = url.casefold()
+        is_yt_thumb_cand = bool(
+            cand.get("is_yt_thumb")
+            or any(h in url_low for h in ("i.ytimg.com/vi/", "img.youtube.com/vi/"))
+        )
+        if is_yt_thumb_cand:
+            yt_meta_low = f"{cand.get('article_title', '')} {cand.get('alt', '')}".casefold()
+            claim_stop = frozenset({
+                "this", "that", "with", "from", "what", "when", "where", "which", "about",
+                "podcast", "chill", "macg", "south", "africa", "mzansi", "episode", "show",
+                "video", "clip", "story", "drama", "live", "update", "news", "discussion",
+            })
+            ent_toks_yt = {t for t in re.findall(r"[a-z0-9]{3,}", lbl_low_req) if t not in claim_stop}
+            topic_toks_yt = {
+                t for t in re.findall(r"[a-z0-9]{4,}", f"{claim_low_req} {req.get('topic_anchor', '')}".casefold())
+                if t not in claim_stop and t not in ent_toks_yt
+            }
+            if re.search(r"\bepisode\s+\d+\b|\bep\.?\s*\d+\b", yt_meta_low):
+                has_topic_overlap = bool(topic_toks_yt) and any(
+                    re.search(rf"\b{re.escape(tk[:5] if len(tk) >= 6 else tk)}", yt_meta_low) for tk in topic_toks_yt
+                )
+                if not has_topic_overlap:
+                    continue
+            elif topic_toks_yt and not any(
+                re.search(rf"\b{re.escape(tk[:5] if len(tk) >= 6 else tk)}", yt_meta_low) for tk in topic_toks_yt
+            ):
+                continue
         raw_p = fetcher(url, base_dir / f"photo_raw_{abs(hash(url)) & 0xFFFF:04x}_{idx}.jpg")
         if raw_p is None or not Path(raw_p).is_file():
             continue

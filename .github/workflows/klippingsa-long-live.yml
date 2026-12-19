@@ -180,6 +180,7 @@ jobs:
           KLIPPINGSA_ALLOW_SINGLE_CLIP_FALLBACK: "1"
           SA_BOT_KLIPPINGSA_CACHED_CLONED_VOICE: "1"
           SA_BOT_KLIPPINGSA_LWAZI_VOICE: "1"
+          KLIPPINGSA_SAVE_AUDIT_PROXY: /tmp/klippingsa_persist/preview/latest_long_audit_proxy.mp4
         run: |
           ARGS=""
           if [ -n "${{ inputs.seed_video_id }}" ]; then
@@ -225,6 +226,15 @@ jobs:
         with:
           name: klippingsa-dryrun-video-${{ github.run_id }}
           path: /tmp/klippingsa_persist/preview/latest_long_review_720p.mp4
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Upload long audit proxy video artifact
+        if: ${{ always() && steps.preflight.outputs.should_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: klippingsa-long-audit-proxy-${{ github.run_id }}
+          path: /tmp/klippingsa_persist/preview/latest_long_audit_proxy.mp4
           if-no-files-found: ignore
           retention-days: 3
 

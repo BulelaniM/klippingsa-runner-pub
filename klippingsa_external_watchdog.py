@@ -765,6 +765,16 @@ def audit_rendered_long_video(
             "model_used": used_model,
         }
     finally:
+        save_proxy_dst = str(os.environ.get("KLIPPINGSA_SAVE_AUDIT_PROXY") or "").strip()
+        if save_proxy_dst and proxy_path is not None and proxy_path.is_file():
+            try:
+                import shutil as _shutil
+
+                dst_p = Path(save_proxy_dst)
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                _shutil.copy2(str(proxy_path), str(dst_p))
+            except Exception:
+                pass
         _cleanup_uploaded_files(uploaded_by_key)
         if owns_proxy and proxy_path is not None:
             proxy_path.unlink(missing_ok=True)
